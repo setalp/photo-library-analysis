@@ -23,7 +23,7 @@ jobs:
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Prepare the selected Xcode Metal compiler
         run: xcodebuild -downloadComponent MetalToolchain
       - name: Prepare pinned dependencies without model weights
@@ -53,7 +53,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           name: Library-Atlas-macOS-arm64

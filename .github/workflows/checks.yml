@@ -15,7 +15,7 @@ jobs:
   engine:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install SQLite development files
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Install the pinned Rust toolchain
@@ -27,6 +27,6 @@ jobs:
   desktop:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check desktop state and integration
         run: sh scripts/check_desktop.sh
