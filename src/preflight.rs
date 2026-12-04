@@ -61,7 +61,10 @@ pub fn available_bytes(path: &Path) -> Result<u64> {
             "Cannot check workspace free storage"
         );
         let stat = unsafe { stat.assume_init() };
-        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize))
+        // statvfs field widths differ between Unix platforms.
+        #[allow(clippy::unnecessary_cast)]
+        let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+        Ok(available)
     }
     #[cfg(not(unix))]
     {
