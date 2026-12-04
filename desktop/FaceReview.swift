@@ -1,0 +1,633 @@
+import AppKit
+import ImageIO
+import SwiftUI
+
+struct MergeSuggestion: Decodable {
+    let personId: String
+    let referenceFace: String
+    let candidateFace: String
+}
+struct MergeSuggestionResponse: Decodable {
+    let suggestions: [MergeSuggestion]
+    let ranked: [MergeSuggestion]
+}
+
+actor FaceThumbnailCache {
+    static let shared = FaceThumbnailCache()
+    private let cache = NSCache<NSString, CGImage>()
+    init() {
+        cache.totalCostLimit = 32 * 1024 * 1024
+        cache.countLimit = 512
+    }
+    func image(for face: Person.Face) -> CGImage? {
+        if let image = cache.object(forKey: face.thumbnailKey as NSString) { return image }
+        guard let data = Data(base64Encoded: face.thumbnail),
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let image = CGImageSourceCreateThumbnailAtIndex(
+                source, 0,
+                [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 224,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ] as CFDictionary)
+        else { return nil }
+        cache.setObject(
+            image, forKey: face.thumbnailKey as NSString, cost: image.bytesPerRow * image.height)
+        return image
+    }
+}
+
+struct FaceThumbnail: View, Equatable {
+    let face: Person.Face
+    var size: CGFloat = 64
+    @State private var image: CGImage?
+    static func == (left: Self, right: Self) -> Bool {
+        left.face.thumbnailKey == right.face.thumbnailKey && left.size == right.size
+    }
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: 1).resizable().scaledToFill()
+            } else {
+                Image(systemName: "person.crop.square").resizable().scaledToFit().padding(12)
+                    .foregroundStyle(.secondary)
+            }
+        }.frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: 10))
+            .task(id: face.thumbnailKey) {
+                let loaded = await FaceThumbnailCache.shared.image(for: face)
+                guard !Task.isCancelled else { return }
+                image = loaded
+            }
+    }
+}
+
+struct FaceGroupPreview: View, Equatable {
+    let person: Person
+    var preferredFace: String?
+    private var examples: [Person.Face] {
+        let faces = person.faces
+        guard !faces.isEmpty else { return [] }
+        var selected: [Person.Face] = []
+        if let face = faces.first(where: { $0.id == preferredFace }) { selected.append(face) }
+        for index in [0, faces.count / 2, faces.count - 1] {
+            let face = faces[index]
+            if !selected.contains(where: { $0.id == face.id }) { selected.append(face) }
+        }
+        return Array(selected.prefix(3))
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                ForEach(examples) { FaceThumbnail(face: $0, size: 54).equatable() }
+            }.frame(height: 54)
+            HStack(spacing: 6) {
+                Text(person.label ?? (person.owner ? "You" : "Unnamed person")).font(.headline)
+                    .lineLimit(1)
+                if person.owner && person.label != nil {
+                    Text("You").font(.caption.weight(.medium)).foregroundStyle(.tint)
+                }
+            }
+            Text("\(person.distinctAssets) sampled photos").font(.caption).foregroundStyle(
+                .secondary)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct HidePersonButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).frame(
+                width: 24, height: 24
+            ).background(.regularMaterial, in: Circle())
+        }
+        .buttonStyle(.plain).help("Ignore this group. You can undo this.")
+        .accessibilityLabel("Ignore group").accessibilityHint(
+            "Removes this group from people, recommendations and the relationship graph")
+    }
+}
+
+struct PeopleReviewSection: View {
+    private enum Scope: String, CaseIterable {
+        case all = "All groups"
+        case named = "Named & You"
+        case unnamed = "Unnamed"
+    }
+
+    let model: AtlasModel
+    @ObservedObject private var review: FaceReviewState
+    @State private var ordered: [Person] = []
+    @State private var query = ""
+    @State private var limit = 36
+    @State private var namedLimit = 8
+    @State private var scope = Scope.all
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+
+    init(model: AtlasModel) {
+        self.model = model
+        review = model.faceReview
+    }
+
+    private var groups: [Person] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty
+            ? ordered
+            : ordered.filter {
+                ($0.label ?? ($0.owner ? "You" : "Unnamed person"))
+                    .localizedCaseInsensitiveContains(term)
+                    || ($0.owner && "You".localizedCaseInsensitiveContains(term))
+            }
+    }
+    private var named: [Person] { ReviewData.namedGroups(groups, recent: review.recentPerson) }
+    private var unnamed: [Person] { groups.filter { !ReviewData.isNamed($0) } }
+
+    private var selectedGroups: [Person] { ordered.filter { selected.contains($0.id) } }
+
+    private var conflicting: Bool {
+        selectedGroups.contains { !selected.isDisjoint(with: $0.differentFrom) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    if (scope == .named || scope == .all) && !named.isEmpty {
+                        groupSection("Named & You", groups: named, limit: $namedLimit)
+                    }
+                    if (scope == .unnamed || scope == .all) && !unnamed.isEmpty {
+                        groupSection("Unnamed groups", groups: unnamed, limit: $limit)
+                    }
+                    if groups.isEmpty || (scope == .named && named.isEmpty)
+                        || (scope == .unnamed && unnamed.isEmpty)
+                    {
+                        ContentUnavailableView(
+                            query.isEmpty ? "No groups here yet" : "No matching groups",
+                            systemImage: query.isEmpty ? "person.crop.circle" : "magnifyingglass"
+                        )
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 1200)
+                .frame(maxWidth: .infinity)
+            }
+            if selecting { selectionBar }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: review.people, initial: true) { _, people in
+            ordered = ReviewData.reviewPriority(people)
+            let previous = selected
+            selected.formIntersection(ordered.map(\.id))
+            if selected != previous && model.personToEdit == nil { clearSelection() }
+        }
+        .onChange(of: query) { _, _ in resetLimits() }
+        .onChange(of: scope) { _, _ in resetLimits() }
+    }
+
+    private func groupSection(_ title: String, groups: [Person], limit: Binding<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
+                ForEach(groups.prefix(limit.wrappedValue)) { person in
+                    MergeGroupCard(
+                        person: person, preferredFace: nil, selected: selected.contains(person.id),
+                        incompatible: false, enabled: review.allowed, showsCheckbox: selecting,
+                        toggle: { selectOrOpen(person) },
+                        hide: selecting ? nil : { model.hidePerson(person) }
+                    ).equatable()
+                }
+            }
+            if groups.count > limit.wrappedValue {
+                Button(
+                    title == "Named & You" ? "Show more named groups" : "Show more unnamed groups"
+                ) {
+                    limit.wrappedValue += 36
+                }
+            }
+        }
+    }
+
+    private func resetLimits() {
+        limit = 36
+        namedLimit = scope == .named || !query.isEmpty ? 36 : 8
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("People").font(.largeTitle.weight(.semibold))
+                Spacer()
+                Button("Undo", systemImage: "arrow.uturn.backward", action: model.undo)
+                    .disabled(!review.canSave)
+                Button(selecting ? "Cancel selection" : "Select groups") {
+                    if selecting { clearSelection() } else { selecting = true }
+                }
+                .disabled(!review.allowed || (!selecting && ordered.count < 2))
+            }
+            Text(
+                selecting
+                    ? "Select two or more groups showing the same person."
+                    : "Open a group to edit its name, mark it as you, or find matches."
+            )
+            .foregroundStyle(.secondary)
+            if let error = review.error, model.personToEdit == nil {
+                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            } else if !model.reviewNotice.isEmpty {
+                Label(model.reviewNotice, systemImage: "checkmark.circle")
+                    .font(.callout).foregroundStyle(.tint)
+            }
+            if !ordered.isEmpty {
+                HStack {
+                    Picker("Group filter", selection: $scope) {
+                        ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 340)
+                    Spacer()
+                    TextField("Search people", text: $query, prompt: Text("Search by name"))
+                        .textFieldStyle(.roundedBorder).frame(maxWidth: 260)
+                }
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 18)
+    }
+
+    private var selectionBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack {
+                Text(
+                    conflicting
+                        ? "Some groups were marked as different people."
+                        : "\(selected.count) groups selected"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                Spacer()
+                Button("Review merge") {
+                    guard let primary = ReviewData.mainGroup(in: selectedGroups) else { return }
+                    model.openPersonReview(primary, merging: selected.subtracting([primary.id]))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selected.count < 2 || conflicting || !review.allowed)
+            }.padding(18)
+        }.background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private func clearSelection() {
+        selecting = false
+        selected.removeAll()
+    }
+
+    private func selectOrOpen(_ person: Person) {
+        if selecting {
+            if selected.remove(person.id) == nil { selected.insert(person.id) }
+        } else {
+            model.openPersonReview(person)
+        }
+    }
+}
+
+struct PersonReviewView: View, Equatable {
+    let model: AtlasModel
+    let person: Person
+    @ObservedObject private var review: FaceReviewState
+    @State private var name = ""
+    @State private var owner = false
+    @State private var editedName = false
+    @State private var editedOwner = false
+    @State private var selected: Set<String>
+    @State private var ranking: MergeSuggestionResponse?
+    @State private var bestFaces: [String: String] = [:]
+    @State private var browse = MergeBrowseIndex()
+    @State private var loading = true
+    @State private var rankingUnavailable = false
+    @State private var query = ""
+    @State private var limit = 36
+    @State private var faceLimit = 36
+    @State private var showingPhotos = false
+
+    init(model: AtlasModel, person: Person) {
+        self.model = model
+        self.person = person
+        review = model.faceReview
+        let initial = model.preselectedMergeGroups
+        _selected = State(initialValue: initial)
+        let merging = review.people.filter { initial.contains($0.id) }
+        _name = State(
+            initialValue: person.label ?? merging.first(where: { $0.label != nil })?.label ?? "")
+        _owner = State(initialValue: person.owner || merging.contains(where: \.owner))
+    }
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.model === right.model && left.person == right.person
+    }
+
+    private var primary: Person { review.people.first(where: { $0.id == person.id }) ?? person }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSave: Bool {
+        review.canSave && !conflictingSelection && trimmedName.unicodeScalars.count <= 120
+            && (!selected.isEmpty || trimmedName != (primary.label ?? "") || owner != primary.owner)
+    }
+    private var conflictingSelection: Bool {
+        selected.contains { id in
+            browse.byID[id].map { !selected.isDisjoint(with: $0.differentFrom) } ?? false
+        }
+    }
+    private var hasDifferentNames: Bool {
+        let names = ([primary] + selected.compactMap { browse.byID[$0] }).compactMap(\.label)
+            .map { $0.lowercased() }
+        return Set(names).count > 1
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            identityFields
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    groupPhotos
+                    if !browse.eligible.isEmpty { matchingGroups }
+                }
+                .padding(22)
+            }
+            saveBar
+        }
+        .frame(width: 850, height: 690)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: review.people, initial: true) { _, _ in updateBrowse() }
+        .task(id: primary.faces.map(\.id)) { await loadRanking() }
+        .onChange(of: query) { _, _ in limit = 36 }
+    }
+
+    private var identityFields: some View {
+        HStack(alignment: .center, spacing: 24) {
+            FaceGroupPreview(person: primary).equatable().frame(width: 195)
+            VStack(alignment: .leading, spacing: 9) {
+                Text("Review person").font(.title2.weight(.semibold))
+                TextField(
+                    "Name or nickname",
+                    text: Binding(
+                        get: { name },
+                        set: {
+                            name = $0
+                            editedName = true
+                        }
+                    )
+                ).textFieldStyle(.roundedBorder)
+                Toggle(
+                    "This is me",
+                    isOn: Binding(
+                        get: { owner },
+                        set: {
+                            owner = $0
+                            editedOwner = true
+                        }
+                    )
+                ).toggleStyle(.checkbox)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(22)
+    }
+
+    private var groupPhotos: some View {
+        DisclosureGroup("Photos in this group", isExpanded: $showingPhotos) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 12)], spacing: 12) {
+                ForEach(primary.faces.prefix(faceLimit)) { face in
+                    VStack(spacing: 6) {
+                        FaceThumbnail(face: face, size: 78).equatable()
+                        if primary.faces.count > 1 {
+                            Button("Separate") {
+                                model.editIdentity("split", ["face": face.id], dismissReview: false)
+                            }.font(.caption).disabled(!review.canSave)
+                        }
+                    }
+                }
+            }.padding(.vertical, 10)
+            if primary.faces.count > faceLimit { Button("Show more photos") { faceLimit += 36 } }
+        }
+        .font(.callout)
+    }
+
+    private var matchingGroups: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Select matching groups").font(.headline)
+                Spacer()
+                TextField("Search groups", text: $query, prompt: Text("Search by name"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 215)
+            }
+            if loading {
+                Text("Finding closest matches…").font(.callout).foregroundStyle(.secondary)
+            } else if rankingUnavailable {
+                Text("Match ranking is unavailable. You can still select groups.").font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if query.isEmpty && !browse.recommended.isEmpty {
+                Text("Suggested matches").font(.subheadline.weight(.semibold))
+                cards(browse.recommended)
+            }
+            let other = browse.search(query)
+            if !other.isEmpty {
+                Text(query.isEmpty ? "Other groups" : "Search results")
+                    .font(.subheadline.weight(.semibold))
+                cards(Array(other.prefix(limit)))
+                if other.count > limit { Button("Show more groups") { limit += 36 } }
+            } else if !query.isEmpty {
+                Text("No matching names").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func cards(_ people: [Person]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+            ForEach(people) { group in
+                MergeGroupCard(
+                    person: group, preferredFace: bestFaces[group.id],
+                    selected: selected.contains(group.id),
+                    incompatible: !selected.contains(group.id)
+                        && !selected.isDisjoint(with: group.differentFrom),
+                    enabled: review.allowed,
+                    toggle: { toggle(group.id) },
+                    reject: review.canSave
+                        ? {
+                            model.editIdentity(
+                                "reject", ["left": primary.id, "right": group.id],
+                                dismissReview: false)
+                        } : nil,
+                    hide: { model.hidePerson(group) }
+                ).equatable()
+            }
+        }
+    }
+
+    private var saveBar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
+                if !selected.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            ForEach(browse.eligible.filter { selected.contains($0.id) }) { group in
+                                Button {
+                                    toggle(group.id)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if let face = group.faces.first {
+                                            FaceThumbnail(face: face, size: 25).equatable()
+                                        }
+                                        Text(group.label ?? "Unnamed person").lineLimit(1)
+                                        Image(systemName: "xmark.circle.fill").foregroundStyle(
+                                            .secondary)
+                                    }
+                                    .font(.caption)
+                                    .padding(5)
+                                    .background(.quaternary, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!review.allowed)
+                                .help("Remove from the merge")
+                            }
+                        }
+                    }.scrollIndicators(.never)
+                }
+                if let error = review.error {
+                    Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                } else if conflictingSelection {
+                    Text("Some selected groups were marked as different people.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if hasDifferentNames {
+                    Text("Selected groups have different names. Check the name to keep.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    if !selected.isEmpty {
+                        Text("\(selected.count + 1) groups will be merged")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Discard changes") { model.personToEdit = nil }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(review.busy)
+                    Button(selected.isEmpty ? "Save changes" : "Merge and save") {
+                        model.savePersonReview(
+                            keep: primary.id, merging: selected, name: trimmedName, owner: owner)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+                }
+            }.padding(16)
+        }.background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private func toggle(_ id: String) {
+        if selected.remove(id) == nil { selected.insert(id) }
+        updateDraftDefaults()
+    }
+
+    private func updateDraftDefaults() {
+        let merging = review.people.filter { selected.contains($0.id) }
+        if !editedName {
+            name = primary.label ?? merging.first(where: { $0.label != nil })?.label ?? ""
+        }
+        if !editedOwner { owner = primary.owner || merging.contains(where: \.owner) }
+    }
+
+    private func updateBrowse() {
+        browse = MergeBrowseIndex(
+            people: review.people, primary: primary,
+            recommendedIDs: ranking?.suggestions.map(\.personId) ?? [],
+            rankedIDs: ranking?.ranked.map(\.personId) ?? [])
+        selected.formIntersection(browse.byID.keys)
+        updateDraftDefaults()
+    }
+
+    private func loadRanking() async {
+        loading = true
+        rankingUnavailable = false
+        do {
+            let response = try await model.mergeCandidates(for: primary.id)
+            guard !Task.isCancelled else { return }
+            ranking = response
+            bestFaces = Dictionary(
+                uniqueKeysWithValues: response.ranked.map { ($0.personId, $0.candidateFace) })
+            updateBrowse()
+        } catch {
+            guard !Task.isCancelled else { return }
+            rankingUnavailable = true
+        }
+        loading = false
+    }
+}
+
+/// Equatable cards leave unchanged face previews alone during selection.
+struct MergeGroupCard: View, Equatable {
+    let person: Person
+    let preferredFace: String?
+    let selected: Bool
+    let incompatible: Bool
+    let enabled: Bool
+    var showsCheckbox = true
+    let toggle: () -> Void
+    var reject: (() -> Void)?
+    var hide: (() -> Void)?
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.person == right.person && left.preferredFace == right.preferredFace
+            && left.selected == right.selected && left.incompatible == right.incompatible
+            && left.enabled == right.enabled && left.showsCheckbox == right.showsCheckbox
+            && (left.reject != nil) == (right.reject != nil)
+            && (left.hide != nil) == (right.hide != nil)
+    }
+
+    var body: some View {
+        Button(action: toggle) {
+            FaceGroupPreview(person: person, preferredFace: preferredFace)
+                .equatable()
+                .padding(12)
+                .padding(.top, 15)
+                .frame(maxWidth: .infinity)
+                .background(
+                    selected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12).strokeBorder(
+                        selected ? Color.accentColor : Color.secondary.opacity(0.12),
+                        lineWidth: selected ? 2 : 1
+                    )
+                )
+                .overlay(alignment: .topTrailing) {
+                    if showsCheckbox {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                            .padding(8)
+                            .accessibilityHidden(true)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled || incompatible)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(
+            incompatible
+                ? "Marked as a different person from a selected group"
+                : showsCheckbox ? "Select group" : "Review person"
+        )
+        .overlay(alignment: .topTrailing) {
+            if !showsCheckbox, let hide {
+                HidePersonButton(action: hide).padding(7).disabled(!enabled)
+            }
+        }
+        .contextMenu {
+            if let reject {
+                Button("Different person", action: reject).disabled(
+                    !enabled || selected || incompatible)
+            }
+            if showsCheckbox, let hide { Button("Ignore group", action: hide).disabled(!enabled) }
+        }
+    }
+}

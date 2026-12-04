@@ -1,0 +1,26 @@
+{
+  "type":"object","additionalProperties":false,
+  "properties":{
+    "medium":{"type":"string","enum":["photograph","screenshot","document","illustration","mixed_or_unclear"]},
+    "layout":{"type":"string","enum":["single_scene","multiple_panels","text_dominant","unclear"]},
+    "visible":{"type":"array","maxItems":6,"items":{
+      "type":"object","additionalProperties":false,
+      "properties":{
+        "subject":{"type":"string","maxLength":120},
+        "detail":{"type":"string","maxLength":320},
+        "face_id":{"anyOf":[{"type":"null"},{"type":"string"}]}
+      },"required":["subject","detail","face_id"]
+    }},
+    "documentary":{"type":"array","maxItems":8,"items":{
+      "type":"object","additionalProperties":false,
+      "properties":{
+        "subject":{"type":"string","maxLength":120},
+        "role":{"type":"string","maxLength":80},
+        "value":{"type":"string","maxLength":240},
+        "quote":{"anyOf":[{"type":"null"},{"type":"string","maxLength":350}]},
+        "ocr_ids":{"type":"array","maxItems":8,"items":{"type":"string"}}
+      },"required":["subject","role","value","quote","ocr_ids"]
+    }},
+    "uncertainties":{"type":"array","maxItems":4,"items":{"type":"string","maxLength":240}}
+  },"required":["medium","layout","visible","documentary","uncertainties"]
+}

@@ -1,0 +1,32 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite development files
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Check repository, lint, and engine tests
+        run: sh scripts/check.sh
+  desktop:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check desktop state and integration
+        run: sh scripts/check_desktop.sh

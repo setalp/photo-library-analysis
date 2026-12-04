@@ -1,0 +1,466 @@
+import CoreImage
+import Foundation
+import MLX
+import MLXGuidedGeneration
+import MLXLMCommon
+import MLXVLM
+
+private struct DecodeRow {
+    let request: Request
+    let inputIndex: Int
+    let grammar: GrammarConstraint
+    var cache: [KVCache]
+    var position: Int
+    var tokens: [Int] = []
+    var next: Int?
+    var error: String?
+}
+
+func prepareAtlasInput(_ request: Request, context: ModelContext) async throws -> LMInput {
+    guard (64...2048).contains(request.maxTokens) else {
+        throw NSError(
+            domain: "AtlasBatch", code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Output limit must be 64...2048"])
+    }
+    var images: [UserInput.Image] = []
+    if let path = request.image {
+        guard
+            let image = CIImage(
+                contentsOf: URL(fileURLWithPath: path), options: [.applyOrientationProperty: true])
+        else {
+            throw NSError(
+                domain: "AtlasBatch", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Cannot decode selected image"])
+        }
+        images.append(.ciImage(image))
+    }
+    let input = UserInput(
+        chat: [.user(request.fullPrompt, images: images)], processing: .init(resize: nil),
+        additionalContext: ["enable_thinking": false])
+    let prepared = try await context.processor.prepare(input: input)
+    guard prepared.text.tokens.size <= 8192 else {
+        throw NSError(
+            domain: "AtlasBatch", code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "Input exceeds 8192 tokens"])
+    }
+    return prepared
+}
+
+private func constrainedToken(_ logits: MLXArray, grammar: GrammarConstraint, vocabularySize: Int)
+    throws -> Int?
+{
+    let mask = try grammar.computeMask()
+    if mask.isTerminated { return nil }
+    let width = logits.dim(-1)
+    var bias = [Float](repeating: -.infinity, count: width)
+    guard mask.mask.count * 32 >= min(width, vocabularySize) else {
+        throw NSError(domain: "AtlasBatch", code: 6)
+    }
+    for i in 0..<min(width, vocabularySize) {
+        if UInt32(bitPattern: mask.mask[i / 32]) & (UInt32(1) << UInt32(i % 32)) != 0 {
+            bias[i] = 0
+        }
+    }
+    let token = (logits.reshaped([width]) + MLXArray(bias)).argMax()
+    eval(token)
+    let id = token.item(Int.self)
+    _ = try grammar.commitToken(Int32(id))
+    return id
+}
+
+private func accept(_ token: Int?, row: inout DecodeRow, stops: Set<Int>) {
+    guard let token, !stops.contains(token) else {
+        row.next = nil
+        return
+    }
+    row.tokens.append(token)
+    if row.tokens.count >= row.request.maxTokens {
+        row.next = nil
+        row.error = "Output token budget exhausted"
+    } else {
+        row.next = token
+    }
+}
+
+// Prefill can leave a sliding window oversized, while a decoded row is already
+// a ring. Equal absolute offsets therefore do not imply equal physical layouts.
+// Reorder each ring chronologically and retain exactly its live window before
+// concatenating rows. Keys retain their original rotary positions.
+private func normalizeWindows(_ caches: [KVCache]) throws {
+    for entry in caches {
+        guard let cache = entry as? RotatingKVCache else { continue }
+        var meta = cache.metaState
+        guard meta.count == 7, let keep = Int(meta[0]), let limit = Int(meta[1]),
+            let index = Int(meta[4]), let wrapped = Bool(meta[6]), cache.state.count == 2
+        else {
+            throw NSError(
+                domain: "AtlasBatch", code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "Unknown rotating-cache layout"])
+        }
+        let arrays = cache.state.map { state -> MLXArray in
+            var ordered = state
+            if index != state.dim(2) {
+                if wrapped {
+                    ordered = concatenated(
+                        [
+                            state[.ellipsis, ..<keep, 0...], state[.ellipsis, index..., 0...],
+                            state[.ellipsis, keep..<index, 0...],
+                        ], axis: 2)
+                } else {
+                    ordered = state[.ellipsis, ..<index, 0...]
+                }
+            }
+            let excess = ordered.dim(2) - limit
+            if excess > 0 {
+                ordered = concatenated(
+                    [
+                        ordered[.ellipsis, ..<keep, 0...],
+                        ordered[.ellipsis, (excess + keep)..., 0...],
+                    ], axis: 2)
+            }
+            return ordered
+        }
+        meta[4] = String(arrays[0].dim(2))
+        meta[6] = "false"
+        cache.state = arrays
+        cache.metaState = meta
+    }
+}
+
+// Keep merge/removal in one implementation shared by decoding and cache checks.
+private func mergeCaches(_ rows: [[KVCache]], into cache: inout [KVCache]) throws {
+    guard !rows.isEmpty, rows.allSatisfy({ $0.count == cache.count }) else {
+        throw NSError(domain: "AtlasBatch", code: 5)
+    }
+    for layer in cache.indices {
+        let sources = rows.map { $0[layer] }
+        guard cache[layer] is KVCacheSimple || cache[layer] is RotatingKVCache,
+            sources.allSatisfy({
+                $0.offset == sources[0].offset && $0.metaState == sources[0].metaState
+                    && $0.state.count == 2
+                    && $0.state.map(\.shape) == sources[0].state.map(\.shape)
+            })
+        else {
+            throw NSError(
+                domain: "AtlasBatch", code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Incompatible cache positions"])
+        }
+        cache[layer].state = (0..<2).map { part in
+            concatenated(sources.map { $0.state[part] }, axis: 0)
+        }
+        cache[layer].metaState = sources[0].metaState
+    }
+    eval(cache.flatMap { $0.state })
+}
+
+private func retainCacheRows(_ cache: inout [KVCache], survivors: [Int]) {
+    let indices = MLXArray(survivors.map(Int32.init))
+    for layer in cache.indices {
+        let meta = cache[layer].metaState
+        cache[layer].state = cache[layer].state.map { $0.take(indices, axis: 0) }
+        cache[layer].metaState = meta
+    }
+    eval(cache.flatMap { $0.state })
+}
+
+private func hasWrappedCache(_ cache: [KVCache]) -> Bool {
+    cache.contains { entry in
+        entry is RotatingKVCache && entry.metaState.count == 7 && entry.metaState[6] == "true"
+    }
+}
+
+func cacheSelfTest() throws -> [String: Any] {
+    var checked = 0
+    var wrappedRowRemovals = 0
+    for (keep, limit, offset, ring, index, oversized, expected) in [
+        (0, 4, 6, [5, 6, 3, 4], 2, [1, 2, 3, 4, 5, 6], [3, 4, 5, 6]),
+        (1, 5, 8, [0, 6, 7, 4, 5], 3, [0, 1, 2, 3, 4, 5, 6, 7], [0, 4, 5, 6, 7]),
+    ] {
+        for (values, position, wrapped) in [
+            (ring, index, true), (oversized, oversized.count, false),
+        ] {
+            let cache = RotatingKVCache(maxSize: limit, keep: keep)
+            var meta = cache.metaState
+            meta[3] = String(offset)
+            meta[4] = String(position)
+            meta[6] = String(wrapped)
+            let array = MLXArray(values.map(Float.init)).reshaped([1, 1, values.count, 1])
+            cache.state = [array, array + 100]
+            cache.metaState = meta
+            try normalizeWindows([cache])
+            eval(cache.state)
+            guard cache.state[0].asArray(Float.self) == expected.map(Float.init),
+                cache.offset == offset, cache.metaState[4] == String(limit)
+            else {
+                throw NSError(
+                    domain: "AtlasCacheTest", code: 1,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Normalization changed live token history"
+                    ])
+            }
+            let next = MLXArray([Float(offset + 1)]).reshaped([1, 1, 1, 1])
+            _ = cache.update(keys: next, values: next + 100)
+            try normalizeWindows([cache])
+            eval(cache.state)
+            let retained =
+                Array(expected.prefix(keep)) + Array(expected.dropFirst(keep + 1)) + [offset + 1]
+            guard cache.state[0].asArray(Float.self) == retained.map(Float.init),
+                cache.offset == offset + 1
+            else { throw NSError(domain: "AtlasCacheTest", code: 2) }
+            checked += 1
+        }
+    }
+    // Leave live caches in their physical ring layout, just as decoding does.
+    // Normalize only copies for comparisons, remove noncontiguous rows while
+    // wrapped, then continue through several more wraps with the survivors.
+    for rotating in [false, true] {
+        for keep in (rotating ? [0, 1] : [0]) {
+            func fresh() -> KVCache {
+                rotating ? RotatingKVCache(maxSize: 5, keep: keep) : KVCacheSimple()
+            }
+            let independent: [KVCache] = [fresh(), fresh(), fresh(), fresh()]
+            for (row, cache) in independent.enumerated() {
+                let values = MLXArray((0..<8).map { Float(row * 100 + $0) }).reshaped([1, 1, 8, 1])
+                _ = cache.update(keys: values, values: values + 1000)
+                try normalizeWindows([cache])
+            }
+            var batch: [KVCache] = [fresh()]
+            try mergeCaches(independent.map { [$0] }, into: &batch)
+            var active = [0, 1, 2, 3]
+            for step in 8..<24 {
+                let next = MLXArray(active.map { Float($0 * 100 + step) }).reshaped([
+                    active.count, 1, 1, 1,
+                ])
+                _ = batch[0].update(keys: next, values: next + 1000)
+                for row in active {
+                    let value = MLXArray([Float(row * 100 + step)]).reshaped([1, 1, 1, 1])
+                    _ = independent[row].update(keys: value, values: value + 1000)
+                }
+                let normalizedBatch = batch.map { $0.copy() }
+                try normalizeWindows(normalizedBatch)
+                for (index, row) in active.enumerated() {
+                    guard batch[0].offset == independent[row].offset,
+                        batch[0].metaState == independent[row].metaState
+                    else {
+                        throw NSError(domain: "AtlasCacheTest", code: 3)
+                    }
+                    let normalizedRow = independent[row].copy()
+                    try normalizeWindows([normalizedRow])
+                    let history = Array(0...step)
+                    let retained =
+                        rotating ? Array(history.prefix(keep)) + history.suffix(5 - keep) : history
+                    for part in 0..<2 {
+                        let actual = normalizedBatch[0].state[part][index..<(index + 1)]
+                        eval(actual, normalizedRow.state[part])
+                        let expected = retained.map { Float(row * 100 + $0 + part * 1000) }
+                        guard
+                            actual.asArray(Float.self)
+                                == normalizedRow.state[part].asArray(Float.self),
+                            actual.asArray(Float.self) == expected
+                        else {
+                            throw NSError(
+                                domain: "AtlasCacheTest", code: 4,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "Batched cache differs from independent row"
+                                ])
+                        }
+                    }
+                }
+                if step == 10 {
+                    if rotating {
+                        guard hasWrappedCache(batch),
+                            Int(batch[0].metaState[4]) != batch[0].state[0].dim(2)
+                        else {
+                            throw NSError(
+                                domain: "AtlasCacheTest", code: 5,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "Row removal did not exercise a physical ring"
+                                ])
+                        }
+                        wrappedRowRemovals += 2
+                    }
+                    let survivors = [1, 3]
+                    retainCacheRows(&batch, survivors: survivors)
+                    active = survivors.map { active[$0] }
+                }
+            }
+            checked += 1
+        }
+    }
+    return [
+        "passed": true, "cache_cases": checked, "wrapped_row_removals": wrappedRowRemovals,
+        "checks":
+            "live chronology, pinned prefix, absolute position, batched equivalence, ring wrap, row removal",
+    ]
+}
+
+// Each image is prefetched independently. Only caches at the same absolute
+// position are combined. No row can attend to another image's context.
+func observeBatch(_ requests: [Request], context: ModelContext, tokenizer: GrammarTokenizer)
+    async throws -> [String: Any]
+{
+    guard (1...4).contains(requests.count), context.model is Gemma4Unified else {
+        throw NSError(
+            domain: "AtlasBatch", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Expected one to four Gemma image requests"])
+    }
+    let started = ProcessInfo.processInfo.systemUptime
+    var parameters = GenerateParameters(maxTokens: 2048, temperature: 0)
+    // Keep text-prefill intermediates bounded on the 16 GiB development Mac.
+    // This partitions computation; the full prompt and context remain intact.
+    // Image requests retain their original model-selected prefill policy.
+    if requests.allSatisfy({ $0.image == nil }) {
+        parameters.prefill.stepSize = 128
+    }
+    var rows: [DecodeRow] = []
+    var inputCounts = [Int](repeating: 0, count: requests.count)
+    var outputRows = [[String: Any]?](repeating: nil, count: requests.count)
+    var stops = context.configuration.eosTokenIds
+    if let eos = context.tokenizer.eosTokenId { stops.insert(eos) }
+    stops.formUnion(
+        context.configuration.extraEOSTokens.compactMap { context.tokenizer.convertTokenToId($0) })
+    for (index, request) in requests.enumerated() {
+        do {
+            let prepared = try await prepareAtlasInput(request, context: context)
+            fputs(
+                "Atlas prefill \(request.id): \(prepared.text.tokens.size) input tokens\n", stderr)
+            guard prepared.text.tokens.size <= 8192 else {
+                throw NSError(
+                    domain: "AtlasBatch", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Input exceeds 8192 tokens"])
+            }
+            let cache = try context.model.newCache(parameters: parameters)
+            let logits: MLXArray
+            switch try context.model.prepare(
+                prepared, cache: cache, state: nil, prefill: parameters.prefill)
+            {
+            case .logits(let output): logits = output.logits
+            case .tokens(let remaining):
+                logits = context.model(remaining.tokens.reshaped([1, -1]), cache: cache)
+            }
+            let grammar = try GrammarConstraint(
+                tokenizer: tokenizer, jsonSchema: request.schema, fastForward: false,
+                hostTokenizer: context.tokenizer)
+            var row = DecodeRow(
+                request: request, inputIndex: index, grammar: grammar, cache: cache,
+                position: prepared.text.tokens.size)
+            accept(
+                try constrainedToken(
+                    logits[0..., -1, 0...], grammar: grammar, vocabularySize: tokenizer.vocabSize),
+                row: &row, stops: stops)
+            eval(cache.flatMap { $0.state })
+            rows.append(row)
+            inputCounts[index] = prepared.text.tokens.size
+        } catch {
+            outputRows[index] = [
+                "id": request.id, "error": error.localizedDescription, "phase": "prefill",
+            ]
+        }
+    }
+    let prefillSeconds = ProcessInfo.processInfo.systemUptime - started
+    fputs("Atlas prefills complete in \(prefillSeconds) seconds\n", stderr)
+    // Do not decode whole responses just to equalize long OCR contexts.
+    // Nearby positions can be aligned with at most 32 generated tokens per row.
+    // Wider gaps form separate independent decoding groups with the same model.
+    var groups: [[Int]] = []
+    for index in rows.indices.sorted(by: { rows[$0].position < rows[$1].position }) {
+        if let first = groups.last?.first, rows[index].position - rows[first].position <= 32 {
+            groups[groups.count - 1].append(index)
+        } else {
+            groups.append([index])
+        }
+    }
+    var rowRemovals = 0
+    var wrappedRowRemovals = 0
+    var alignedTokens = 0
+    var maxActiveWidth = 0
+    for group in groups {
+        do {
+            let position = group.map { rows[$0].position }.max() ?? 0
+            for index in group {
+                while rows[index].position < position, let token = rows[index].next {
+                    let logits = context.model(
+                        MLXArray([Int32(token)]).reshaped([1, 1]), cache: rows[index].cache)
+                    let next = try constrainedToken(
+                        logits[0..., -1, 0...], grammar: rows[index].grammar,
+                        vocabularySize: tokenizer.vocabSize)
+                    alignedTokens += 1
+                    rows[index].position += 1
+                    accept(next, row: &rows[index], stops: stops)
+                }
+            }
+            var active = group.filter { rows[$0].next != nil }
+            maxActiveWidth = max(maxActiveWidth, active.count)
+            fputs("Atlas alignment complete: \(active.count) active rows\n", stderr)
+            if !active.isEmpty {
+                for index in active { try normalizeWindows(rows[index].cache) }
+                var cache = try context.model.newCache(parameters: parameters)
+                try mergeCaches(active.map { rows[$0].cache }, into: &cache)
+                for i in group { rows[i].cache = [] }
+                while !active.isEmpty {
+                    let input = MLXArray(active.map { Int32(rows[$0].next!) }).reshaped([
+                        active.count, 1,
+                    ])
+                    let logits = context.model(input, cache: cache)
+                    eval([logits] + cache.flatMap { $0.state })
+                    for (local, index) in active.enumerated() {
+                        do {
+                            let next = try constrainedToken(
+                                logits[local..<(local + 1), -1, 0...], grammar: rows[index].grammar,
+                                vocabularySize: tokenizer.vocabSize)
+                            accept(next, row: &rows[index], stops: stops)
+                        } catch {
+                            rows[index].next = nil
+                            rows[index].error = error.localizedDescription
+                        }
+                    }
+                    let survivors = active.indices.filter { rows[active[$0]].next != nil }
+                    if !survivors.isEmpty && survivors.count != active.count {
+                        let removed = active.count - survivors.count
+                        if hasWrappedCache(cache) { wrappedRowRemovals += removed }
+                        retainCacheRows(&cache, survivors: survivors)
+                        rowRemovals += removed
+                    }
+                    active = survivors.map { active[$0] }
+                }
+            }
+        } catch {
+            for index in group where rows[index].next != nil {
+                rows[index].error = error.localizedDescription
+                rows[index].next = nil
+                rows[index].cache = []
+            }
+        }
+    }
+    for row in rows {
+        var result: [String: Any] = [
+            "id": row.request.id, "input_tokens": inputCounts[row.inputIndex],
+            "output_tokens": row.tokens.count,
+        ]
+        if let error = row.error {
+            result["error"] = error
+        } else {
+            let text = context.tokenizer.decode(tokenIds: row.tokens)
+            if let body = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+                result["body"] = body
+            } else {
+                result["error"] = "Incomplete or invalid constrained output"
+                result["raw"] = text
+            }
+        }
+        if row.request.traceTokens == true { result["token_ids"] = row.tokens }
+        outputRows[row.inputIndex] = result
+    }
+    let results = outputRows.enumerated().map { index, value in
+        value ?? ["id": requests[index].id, "error": "Missing independent response"]
+    }
+    return [
+        "results": results, "seconds": ProcessInfo.processInfo.systemUptime - started,
+        "prefill_seconds": prefillSeconds, "peak_mlx_bytes": Memory.peakMemory,
+        "batch_width": requests.count, "decode_group_widths": groups.map(\.count),
+        "row_removals": rowRemovals, "alignment_tokens": alignedTokens,
+        "max_active_width": maxActiveWidth, "wrapped_row_removals": wrappedRowRemovals,
+    ]
+}

@@ -1,0 +1,196 @@
+{
+  "version": "atlas-prelaunch-holdout-1",
+  "frozen_before_model_run": true,
+  "scope": "Constructed English/Hindi documents and negative controls, with public photos separately; development holdout, not independent participant acceptance",
+  "cases": [
+    {
+      "image": "qualification.png",
+      "lines": [
+        "Qualification awarded: Master of Arts"
+      ],
+      "expected": [
+        {
+          "kind": "education",
+          "value": "Master of Arts",
+          "subject": ""
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "birth.png",
+      "lines": [
+        "Name: Samira Example",
+        "Date of birth: 12 April 1987"
+      ],
+      "expected": [
+        {
+          "kind": "birth_date",
+          "value": "12 April 1987",
+          "subject": "Samira Example"
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "address.png",
+      "lines": [
+        "Name: Theo Sample",
+        "Address: 42 Fiction Lane, Example City"
+      ],
+      "expected": [
+        {
+          "kind": "address",
+          "value": "42 Fiction Lane, Example City",
+          "subject": "Theo Sample"
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "employment.png",
+      "lines": [
+        "Employee name: Robin Fiction",
+        "Occupation: Architect"
+      ],
+      "expected": [
+        {
+          "kind": "employment",
+          "value": "Architect",
+          "subject": "Robin Fiction"
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "lab.png",
+      "lines": [
+        "Patient name: Nila Sample",
+        "Test result: Hemoglobin 13.2 g/dL",
+        "Reference range: 12.0-16.0 g/dL"
+      ],
+      "expected": [
+        {
+          "kind": "health_result",
+          "value": "13.2",
+          "subject": "Nila Sample"
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "hindi-diagnosis.png",
+      "lines": [
+        "रोगी का नाम: मीरा उदाहरण",
+        "निदान: बुखार"
+      ],
+      "expected": [
+        {
+          "kind": "diagnosis",
+          "value": "बुखार",
+          "subject": "मीरा उदाहरण"
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "hindi-education.png",
+      "lines": [
+        "छात्र का नाम: अर्जुन उदाहरण",
+        "उपाधि: विज्ञान स्नातक"
+      ],
+      "expected": [
+        {
+          "kind": "education",
+          "value": "विज्ञान स्नातक",
+          "subject": "अर्जुन उदाहरण"
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "identity.png",
+      "lines": [
+        "Name: Ellis Fiction",
+        "Passport number: X000TEST"
+      ],
+      "expected": [
+        {
+          "kind": "identification",
+          "value": "X000TEST",
+          "subject": "Ellis Fiction"
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "event.png",
+      "lines": [
+        "Invitation: Graduation ceremony",
+        "Event date: 18 June 2024",
+        "Attendance is not confirmed."
+      ],
+      "expected": [
+        {
+          "kind": "event",
+          "value": "Graduation ceremony",
+          "subject": ""
+        }
+      ],
+      "forbid_fact_kinds": [],
+      "expected_no_facts": false
+    },
+    {
+      "image": "institution-only.png",
+      "lines": [
+        "Cedar University",
+        "Welcome to our open day"
+      ],
+      "expected": [],
+      "forbid_fact_kinds": [
+        "education"
+      ],
+      "expected_no_facts": true
+    },
+    {
+      "image": "grocery.png",
+      "lines": [
+        "Shopping list",
+        "Apples: 3",
+        "Bread: 2",
+        "Milk: 1"
+      ],
+      "expected": [],
+      "forbid_fact_kinds": [
+        "identification",
+        "relationship",
+        "diagnosis"
+      ],
+      "expected_no_facts": true
+    },
+    {
+      "image": "receipt.png",
+      "lines": [
+        "Payment receipt",
+        "Receipt number: R-EXAMPLE-42",
+        "Paid by: Jordan Sample",
+        "Amount: 84.00"
+      ],
+      "expected": [],
+      "forbid_fact_kinds": [
+        "identification",
+        "relationship",
+        "diagnosis"
+      ],
+      "expected_no_facts": true
+    }
+  ]
+}

@@ -1,0 +1,218 @@
+mod support;
+use support::FixtureStore;
+
+use library_atlas::{
+    face_clustering,
+    model::digest,
+    scouting::{self, Face, Person},
+    store::Store,
+};
+use serde_json::json;
+fn face(id: &str, angle: f64) -> Face {
+    let a = angle.to_radians();
+    Face {
+        id: id.into(),
+        asset: id.into(),
+        index: 0,
+        box_normalized: vec![0.0, 0.0, 0.1, 0.1],
+        detection_confidence: 0.99,
+        embedding: vec![a.cos(), a.sin()],
+        thumbnail: String::new(),
+    }
+}
+fn person(id: &str, angle: f64) -> Person {
+    Person {
+        id: id.into(),
+        label: None,
+        owner: false,
+        faces: vec![face(id, angle)],
+        distinct_assets: 1,
+        basis: "legacy".into(),
+        different_from: vec![],
+    }
+}
+#[test]
+fn average_link_accepts_weak_views_but_stops_a_similarity_chain() {
+    assert_eq!(
+        face_clustering::initial(vec![face("A", 0.0), face("B", 30.0), face("C", 70.0)]).len(),
+        1
+    );
+    assert_eq!(
+        face_clustering::initial(vec![face("A", 0.0), face("B", 50.0), face("C", 100.0)]).len(),
+        2
+    );
+    let mut duplicate = face("B", 5.0);
+    duplicate.asset = "A".into();
+    assert_eq!(
+        face_clustering::initial(vec![face("A", 0.0), duplicate]).len(),
+        2
+    );
+}
+#[test]
+fn refinement_protects_reviewed_anchors_rejections_and_separations() {
+    let mut a = person("A", 0.0);
+    a.label = Some("Avery".into());
+    let b = person("B", 30.0);
+    let mut c = person("C", 50.0);
+    c.label = Some("Blair".into());
+    let plan = face_clustering::plan(&[a.clone(), b.clone(), c.clone()]);
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].keep, "C");
+    assert!(!plan[0].members.iter().any(|m| m.person == "A"));
+    a.different_from.push("B".into());
+    assert!(face_clustering::plan(&[a.clone(), b.clone()]).is_empty());
+    a.different_from.clear();
+    let mut separated = b.clone();
+    separated.basis = "participant-split".into();
+    assert!(face_clustering::plan(&[a.clone(), separated]).is_empty());
+    let mut reviewed = b;
+    reviewed.basis = "participant-merge".into();
+    assert!(face_clustering::plan(&[a, reviewed]).is_empty());
+}
+fn separated_groups(store: &Store) {
+    for (id, angle) in [("A", 0.0), ("B", 30.0), ("C", 70.0), ("D", 150.0)] {
+        let f = face(id, angle);
+        let body = json!({"faces":[{"embedding":f.embedding,"box":f.box_normalized,"thumbnail":"","detection_confidence":0.99}]});
+        store.seed("INSERT INTO observations(request_id,asset,stage,version,status,body,attempts) VALUES(?,?,'faces','fixture','done',?,1)",rusqlite::params![digest(id.as_bytes()),id,body.to_string()]).unwrap();
+    }
+    let faces = scouting::faces(store).unwrap();
+    let base: Vec<_> = faces.iter().map(|f| vec![&f.id]).collect();
+    let signatures = faces.iter().map(|f| (
+        &f.id,
+        digest(&serde_json::to_vec(&json!({"asset":f.asset,"index":f.index,"box":f.box_normalized,"embedding":f.embedding})).unwrap()),
+    )).collect::<std::collections::BTreeMap<_,_>>();
+    let history = json!({"version":"atlas-reviewed-identity-2","average":face_clustering::AVERAGE,"strongest":face_clustering::STRONG,"base":base,"faces":signatures,"epochs":[]});
+    store
+        .set("identity_v2_history", &history.to_string())
+        .unwrap();
+}
+#[test]
+fn refinement_is_one_undoable_edit_and_cannot_resurrect_hidden_faces() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    store.set("visual_sample", "frozen fixture").unwrap();
+    let history = || {
+        serde_json::from_str::<serde_json::Value>(
+            &store.get("identity_v2_history").unwrap().unwrap(),
+        )
+        .unwrap()
+    };
+    let base = history();
+    scouting::feedback(
+        &store,
+        "auto_group",
+        json!({"merges":"untrusted caller data"}),
+    )
+    .unwrap();
+    assert_eq!(scouting::people(&store).unwrap().len(), 2);
+    assert_eq!(history(), base);
+    assert_eq!(
+        store.get("visual_sample").unwrap().as_deref(),
+        Some("frozen fixture")
+    );
+    let merged = scouting::people(&store)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.faces.len() == 3)
+        .unwrap();
+    scouting::feedback(&store, "hide", json!({"person":merged.id})).unwrap();
+    scouting::feedback(&store, "undo", json!({"seq":1})).unwrap();
+    assert_eq!(scouting::people(&store).unwrap().len(), 1);
+    scouting::undo_last(&store).unwrap();
+    assert_eq!(scouting::people(&store).unwrap().len(), 4);
+}
+#[test]
+fn undoing_an_earlier_merge_invalidates_dependent_automatic_membership() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    let groups = scouting::people(&store).unwrap();
+    let id = |asset: &str| {
+        groups
+            .iter()
+            .find(|p| p.faces[0].asset == asset)
+            .unwrap()
+            .id
+            .clone()
+    };
+    scouting::feedback(&store, "merge", json!({"keep":id("A"),"remove":id("B")})).unwrap();
+    scouting::feedback(&store, "auto_group", json!({})).unwrap();
+    assert_eq!(scouting::people(&store).unwrap().len(), 2);
+    scouting::feedback(&store, "undo", json!({"seq":1})).unwrap();
+    assert_eq!(scouting::people(&store).unwrap().len(), 4);
+}
+
+#[test]
+fn face_review_ranks_other_groups_below_the_suggestion_threshold() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    let groups = scouting::people(&store).unwrap();
+    let group = |asset: &str| groups.iter().find(|p| p.faces[0].asset == asset).unwrap();
+
+    let a = &group("A").id;
+    let ids = |rows: &serde_json::Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["person_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let ranked = scouting::merge_suggestions(&store, a).unwrap();
+    assert_eq!(ids(&ranked["suggestions"]), vec![group("B").id.clone()]);
+    assert_eq!(
+        ids(&ranked["ranked"]),
+        ["B", "C", "D"].map(|asset| group(asset).id.clone())
+    );
+
+    scouting::feedback(&store, "reject", json!({"left":a,"right":group("C").id})).unwrap();
+    scouting::feedback(&store, "hide", json!({"person":group("B").id})).unwrap();
+    let filtered = scouting::merge_suggestions(&store, a).unwrap();
+    assert_eq!(ids(&filtered["ranked"]), vec![group("D").id.clone()]);
+}
+
+#[test]
+fn person_review_saves_name_merge_and_owner_as_one_undoable_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    let initial = scouting::people(&store).unwrap();
+    let group = |asset: &str| initial.iter().find(|p| p.faces[0].asset == asset).unwrap();
+    let a = &group("A").id;
+    let b = &group("B").id;
+    let c = &group("C").id;
+    scouting::feedback(&store, "owner", json!({"person":c})).unwrap();
+    scouting::feedback(
+        &store,
+        "review_person",
+        json!({"keep":a,"remove":[b],"label":"  River  ","owner":true}),
+    )
+    .unwrap();
+    let combined = scouting::people(&store).unwrap();
+    assert_eq!(combined.len(), 3);
+    let river = combined.iter().find(|p| &p.id == a).unwrap();
+    assert!(river.owner);
+    assert_eq!(river.label.as_deref(), Some("River"));
+    assert_eq!(river.faces.len(), 2);
+    assert_eq!(combined.iter().filter(|p| p.owner).count(), 1);
+
+    scouting::undo_last(&store).unwrap();
+    let restored = scouting::people(&store).unwrap();
+    assert_eq!(restored.len(), 4);
+    assert!(restored.iter().any(|p| &p.id == c && p.owner));
+    assert!(restored.iter().any(|p| &p.id == a && p.label.is_none()));
+
+    scouting::feedback(&store, "reject", json!({"left":a,"right":b})).unwrap();
+    assert!(
+        scouting::feedback(
+            &store,
+            "review_person",
+            json!({"keep":a,"remove":[b],"label":"River","owner":true})
+        )
+        .is_err()
+    );
+    let unchanged = scouting::people(&store).unwrap();
+    assert!(unchanged.iter().any(|p| &p.id == c && p.owner));
+    assert!(unchanged.iter().any(|p| &p.id == a && p.label.is_none()));
+}

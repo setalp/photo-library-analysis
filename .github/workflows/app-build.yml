@@ -1,0 +1,69 @@
+name: App build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare the selected Xcode Metal compiler
+        run: xcodebuild -downloadComponent MetalToolchain
+      - name: Prepare pinned dependencies without model weights
+        run: sh scripts/bootstrap.sh
+      - name: Build the complete ad hoc signed app
+        run: sh scripts/build_app.sh
+      - name: Verify the portable app
+        run: python3 scripts/build/verify_app.py ".local/Library Atlas.app"
+      - name: Exercise fictional native OCR fixtures
+        run: |
+          cargo build --offline --locked
+          python3 tests/native/smoke_pipeline.py
+      - name: Create local download candidates
+        run: |
+          sh scripts/package_app.sh --output .local/dist/dmg
+          sh scripts/package_app.sh --format zip --output .local/dist/zip
+      - name: Upload CI candidates for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: Library-Atlas-macOS-arm64
+          path: .local/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-15-compatibility:
+    needs: package
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Library-Atlas-macOS-arm64
+          path: .local/candidate
+      - name: Extract and verify the final ZIP
+        run: |
+          cd .local/candidate/zip
+          shasum -a 256 -c ./*.sha256
+          ditto -x -k ./*.zip ../extracted
+          cd ../../..
+          python3 scripts/build/verify_app.py ".local/candidate/extracted/Library Atlas.app" --manifest .local/candidate/zip/*.manifest.json
+      - name: Launch the packaged app without a model
+        run: '".local/candidate/extracted/Library Atlas.app/Contents/MacOS/LibraryAtlas" --check-installation'

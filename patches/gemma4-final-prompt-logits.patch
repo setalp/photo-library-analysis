@@ -1,0 +1,39 @@
+--- a/Libraries/MLXVLM/Models/Gemma4.swift
++++ b/Libraries/MLXVLM/Models/Gemma4.swift
+@@ -1408,7 +1408,8 @@
+         perLayerInputs: MLXArray? = nil,
+         tokenTypeIds: MLXArray? = nil,
+         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+-        emitDrafterState: Bool = false
++        emitDrafterState: Bool = false,
++        lastLogitsOnly: Bool = false
+     ) -> LMOutput {
+         let (hidden, sharedKV, sharedKVSources) = model(
+             inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cache?.map { $0 as KVCache? },
+@@ -1416,11 +1417,14 @@
+             tokenTypeIds: tokenTypeIds,
+             emitDrafterState: emitDrafterState
+         )
++        // Generation only consumes the final prompt position. Keep the complete
++        // backbone/cache computation, but avoid an [N, vocabulary] projection.
++        let projectedHidden = lastLogitsOnly ? hidden[0..., (hidden.dim(1) - 1)..<hidden.dim(1), 0...] : hidden
+         let logits: MLXArray
+         if let lmHead {
+-            logits = lmHead(hidden)
++            logits = lmHead(projectedHidden)
+         } else {
+-            logits = model.embedTokens.asLinear(hidden)
++            logits = model.embedTokens.asLinear(projectedHidden)
+         }
+         let softcappedLogits: MLXArray
+         if let finalLogitSoftcapping, finalLogitSoftcapping > 0 {
+@@ -2598,7 +2602,8 @@
+             cache: cache.map { $0 },
+             inputsEmbeds: inputsEmbeds,
+             perLayerInputs: perLayerInputs,
+-            tokenTypeIds: tokenTypeIds
++            tokenTypeIds: tokenTypeIds,
++            lastLogitsOnly: true
+         )
+         let total = inputsEmbeds.dim(1)
+         prefill.progress?(total, total)

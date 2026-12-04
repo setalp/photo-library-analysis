@@ -1,0 +1,202 @@
+use library_atlas::grounding;
+use serde_json::json;
+
+#[test]
+fn compact_confidence_does_not_round_uncertain_readings_above_the_review_threshold() {
+    let ctx = library_atlas::grounding::context(
+        &[],
+        &json!({"ocr":[{"text":"Date: 14 May","confidence":0.7999}]}),
+    );
+    assert_eq!(ctx["ocr"][0]["confidence"], 0.79);
+    assert_eq!(
+        library_atlas::grounding::literal_fields(&ctx)[0].status,
+        "low_confidence_ocr_unverified"
+    );
+}
+fn document() -> serde_json::Value {
+    json!({"medium":"document","layout":"text_dominant","visible":[],"documentary":[{"subject":"Alex River","role":"booking date","value":"25 April","quote":"Alex River: 25 April","ocr_ids":["T1"]}],"uncertainties":[]})
+}
+fn context() -> serde_json::Value {
+    json!({"faces":[{"id":"F1","box":[0.1,0.1,0.2,0.2]}],"ocr":[{"id":"T1","text":"Alex River: 25 April"}]})
+}
+#[test]
+fn literal_document_subject_and_date_keep_their_evidence_role() {
+    let result = grounding::validate(&document(), &context()).unwrap();
+    assert_eq!(result.observation.documentary[0].subject, "Alex River");
+    assert_eq!(result.observation.documentary[0].value, "25 April");
+    assert_eq!(result.transcription_status, ["matched_native_ocr"]);
+    assert!(result.rejected_fields.is_empty());
+}
+
+#[test]
+fn combining_unrelated_ocr_rows_does_not_create_a_subject_link() {
+    let context = json!({"faces":[],"ocr":[{"id":"T1","text":"Guest: Alex River"},{"id":"T2","text":"Payment due: 25 April"}]});
+    let mut body = document();
+    body["documentary"][0] = json!({"subject":"Alex River","role":"Payment due","value":"25 April","quote":null,"ocr_ids":["T1","T2"]});
+    let grounded = grounding::validate(&body, &context).unwrap();
+    assert_eq!(grounded.observation.documentary[0].subject, "unspecified");
+    assert_eq!(grounded.observation.documentary[0].value, "25 April");
+}
+#[test]
+fn invented_names_dates_citations_and_geometry_do_not_become_source_facts() {
+    for (field, value) in [("value", json!("26 April")), ("ocr_ids", json!(["T2"]))] {
+        let mut body = document();
+        body["documentary"][0][field] = value;
+        let result = grounding::validate(&body, &context()).unwrap();
+        assert!(result.observation.documentary.is_empty());
+        assert_eq!(result.rejected_fields.len(), 1);
+    }
+    let mut claimed = document();
+    claimed["documentary"][0]["subject"] = json!("the library owner");
+    let unlinked = grounding::validate(&claimed, &context()).unwrap();
+    assert_eq!(unlinked.observation.documentary[0].subject, "unspecified");
+    assert_eq!(unlinked.observation.documentary[0].value, "25 April");
+    let mut body = document();
+    body["visible"] =
+        json!([{"subject":"person at left","detail":"wearing a coat","face_id":"invented"}]);
+    body["medium"] = json!("photograph");
+    body["layout"] = json!("single_scene");
+    let result = grounding::validate(&body, &context()).unwrap();
+    assert_eq!(result.observation.visible[0].face_id, None);
+    body["visible"][0]["face_point"] = json!([100, 200]);
+    assert!(grounding::validate(&body, &context()).is_err());
+}
+
+#[test]
+fn document_scene_leakage_is_rejected_before_a_result_is_saved() {
+    let mut body = document();
+    body["visible"] =
+        json!([{"subject":"Header","detail":"SUDOKU and a printed date.","face_id":null}]);
+    assert!(grounding::validate(&body, &context()).is_err());
+    body["medium"] = json!("screenshot");
+    assert!(grounding::validate(&body, &context()).is_err());
+    body["medium"] = json!("photograph");
+    body["layout"] = json!("single_scene");
+    body["visible"][0]["detail"] = json!("A grid of square windows.");
+    assert!(grounding::validate(&body, &context()).is_ok());
+    body["layout"] = json!("text_dominant");
+    body["visible"] = json!([]);
+    assert!(grounding::validate(&body, &context()).is_err());
+    body["medium"] = json!("document");
+    assert!(grounding::validate(&body, &context()).is_ok());
+}
+#[test]
+fn visual_text_readings_remain_unverified_and_collages_do_not_establish_presence() {
+    let mut body = document();
+    body["documentary"][0]["ocr_ids"] = json!([]);
+    body["layout"] = json!("multiple_panels");
+    let result = grounding::validate(&body, &context()).unwrap();
+    assert_eq!(result.transcription_status, ["visual_reading_unverified"]);
+    assert!(result.warnings.iter().any(|s| s.contains("co-presence")));
+    let schema = grounding::schema(&context()).unwrap();
+    assert_eq!(
+        schema["properties"]["visible"]["items"]["properties"]["face_id"]["enum"],
+        json!([null, "F1"])
+    );
+}
+#[test]
+fn punctuation_diacritics_and_name_boundaries_are_not_erased_by_validation() {
+    for (source, value) in [
+        ("Amount: 10.0", "1.00"),
+        ("Date: 04/05/2024", "04052024"),
+        ("नाम: आरव", "आराव"),
+        ("नाम: रामा", "राम"),
+        ("Name: Cafe\u{301}", "Cafe"),
+    ] {
+        let mut body = document();
+        body["documentary"][0]["subject"] = json!("unspecified");
+        body["documentary"][0]["quote"] = json!(source);
+        body["documentary"][0]["value"] = json!(value);
+        let ctx = json!({"faces":[],"ocr":[{"id":"T1","text":source}]});
+        assert!(
+            grounding::validate(&body, &ctx)
+                .unwrap()
+                .observation
+                .documentary
+                .is_empty()
+        );
+    }
+    let mut body = document();
+    body["documentary"][0] = json!({"subject":"Ann","role":"Host","value":"Joanne","quote":"Host: Joanne","ocr_ids":["T1"]});
+    let ctx = json!({"faces":[],"ocr":[{"id":"T1","text":"Host: Joanne"}]});
+    let checked = grounding::validate(&body, &ctx).unwrap();
+    assert_eq!(checked.observation.documentary[0].subject, "unspecified");
+    assert_eq!(checked.observation.documentary[0].role, "Host");
+}
+#[test]
+fn source_quotes_are_copied_exactly_without_model_retranscription() {
+    let mut body = document();
+    body["documentary"][0]["quote"] = serde_json::Value::Null;
+    let checked = grounding::validate(&body, &context()).unwrap();
+    assert_eq!(
+        checked.observation.documentary[0].quote,
+        "Alex River: 25 April"
+    );
+    assert_eq!(checked.transcription_status, ["copied_native_ocr"]);
+    for refs in [json!([]), json!(["missing"])] {
+        body["documentary"][0]["ocr_ids"] = refs;
+        assert!(
+            grounding::validate(&body, &context())
+                .unwrap()
+                .observation
+                .documentary
+                .is_empty()
+        );
+    }
+}
+#[test]
+fn short_model_face_references_resolve_only_through_the_native_map() {
+    let face = library_atlas::scouting::Face {
+        id: "native-stable-face-digest".into(),
+        asset: "source".into(),
+        index: 0,
+        box_normalized: vec![0.1, 0.2, 0.3, 0.4],
+        detection_confidence: 0.99,
+        embedding: vec![],
+        thumbnail: String::new(),
+    };
+    let ctx = grounding::context(&[face], &json!({"ocr":[]}));
+    let prompt = grounding::prompt(&ctx).unwrap();
+    assert!(!prompt.contains("native-stable-face-digest"));
+    assert!(prompt.contains("F1"));
+    let body = json!({"medium":"photograph","layout":"single_scene","visible":[{"subject":"person at left","detail":"wearing a coat","face_id":"F1"}],"documentary":[],"uncertainties":[]});
+    assert_eq!(
+        grounding::validate(&body, &ctx)
+            .unwrap()
+            .observation
+            .visible[0]
+            .face_id
+            .as_deref(),
+        Some("native-stable-face-digest")
+    );
+}
+#[test]
+fn low_confidence_ocr_remains_an_unresolved_reading_even_when_the_model_agrees() {
+    let mut ctx = context();
+    ctx["ocr"][0]["confidence"] = json!(0.5);
+    let checked = grounding::validate(&document(), &ctx).unwrap();
+    assert_eq!(
+        checked.transcription_status,
+        ["low_confidence_ocr_unverified"]
+    );
+    assert!(
+        checked
+            .warnings
+            .iter()
+            .any(|w| w.contains("unresolved transcription"))
+    );
+}
+#[test]
+fn literal_native_fields_survive_model_omissions_without_invented_subject_links() {
+    let ctx = json!({"faces":[],"ocr":[{"id":"T1","text":"Reserva a nombre de: Lucía Prado","confidence":1.0},{"id":"T2","text":"Fecha del evento: 14/05/2024","confidence":0.5},{"id":"T3","text":"https://example.invalid"},{"id":"T4","text":"12:30"}]});
+    let body = json!({"medium":"document","layout":"text_dominant","visible":[],"documentary":[],"uncertainties":[]});
+    let checked = grounding::validate(&body, &ctx).unwrap();
+    assert_eq!(checked.native_fields.len(), 2);
+    assert_eq!(checked.native_fields[0].label, "Reserva a nombre de");
+    assert_eq!(checked.native_fields[0].value, "Lucía Prado");
+    assert_eq!(
+        checked.native_fields[1].status,
+        "low_confidence_ocr_unverified"
+    );
+    assert!(checked.observation.documentary.is_empty());
+}
