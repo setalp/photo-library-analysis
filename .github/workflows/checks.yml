@@ -26,6 +26,7 @@ jobs:
         run: sh scripts/check.sh
   desktop:
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Check desktop state and integration

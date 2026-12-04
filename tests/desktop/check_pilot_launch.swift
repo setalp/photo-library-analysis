@@ -87,6 +87,11 @@ private actor PreparedRunEngine: EngineCalling {
 }
 
 @main struct CheckPilotLaunch {
+    @MainActor static func syntheticSetup() -> ModelSetup {
+        // Mock engines do not load a model or require the host's inference hardware.
+        ModelSetup(installer: nil, requirementError: nil)
+    }
+
     @MainActor static func checkDeferredResume(in root: URL) async throws {
         let run = root.appendingPathComponent("deferred-run")
         try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
@@ -236,16 +241,21 @@ private actor PreparedRunEngine: EngineCalling {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let client = LifecycleEngine(fails: false)
-        let model = AtlasModel(resources: root, loadArguments: false, pilotDefaults: defaults, client: client)
+        let model = AtlasModel(resources: root, loadArguments: false, pilotDefaults: defaults,
+                               client: client, modelSetup: syntheticSetup())
         model.workspace = root; model.modelDirectory = root
         model.runFreshPilot()
-        while !(await client.running) { try await Task.sleep(for: .milliseconds(10)) }
+        let deadline = Date().addingTimeInterval(10)
+        while !(await client.running) {
+            precondition(Date() < deadline, model.error ?? "The mock engine did not start")
+            try await Task.sleep(for: .milliseconds(10))
+        }
         await model.shutdown()
         precondition(!model.busy && !model.analysisActive && model.isShuttingDown)
         precondition(defaults.string(forKey: "LibraryAtlas.activeReviewedPilot") == root.path,
                      "Quitting discarded automatic resume intent")
         let failure = AtlasModel(resources: root, loadArguments: false, pilotDefaults: defaults,
-                                 client: LifecycleEngine(fails: true))
+                                 client: LifecycleEngine(fails: true), modelSetup: syntheticSetup())
         failure.workspace = root; failure.modelDirectory = root
         failure.runFreshPilot()
         try await waitForIdle(failure)
@@ -253,6 +263,19 @@ private actor PreparedRunEngine: EngineCalling {
         precondition(!failure.working && failure.hasFreshPipeline && !failure.pilotFinished)
         precondition(defaults.string(forKey: "LibraryAtlas.activeReviewedPilot") == nil,
                      "A nonrecovering failure retained automatic resume intent")
+    }
+
+    @MainActor static func checkUnsupportedHardware(in root: URL) async {
+        let issue = AtlasHardware.issue(appleSilicon: true, memory: 7 * 1024 * 1024 * 1024, macOSMajor: 15)
+        precondition(issue != nil)
+        let client = LifecycleEngine(fails: false)
+        let model = AtlasModel(resources: root, loadArguments: false, client: client,
+                               modelSetup: ModelSetup(installer: nil, requirementError: issue))
+        model.workspace = root; model.modelDirectory = root
+        model.runFreshPilot()
+        let running = await client.running
+        precondition(!running && !model.busy && model.error == issue,
+                     "An unsupported host started an inference run")
     }
 
     static func checkReportStructure(in folder: URL) throws {
@@ -304,6 +327,7 @@ private actor PreparedRunEngine: EngineCalling {
         try await checkStatusFailures(in: root)
         try await checkInjectedClient(in: root)
         try await checkLifecycle(in: root)
+        await checkUnsupportedHardware(in: root)
         let engine=root.appendingPathComponent("Engine/library-atlas"),source=root.appendingPathComponent("source"),target=root.appendingPathComponent("target")
         try FileManager.default.createDirectory(at:engine.deletingLastPathComponent(),withIntermediateDirectories:true)
         try FileManager.default.createDirectory(at:source,withIntermediateDirectories:true)
@@ -336,7 +360,7 @@ else:print('{}')
         let defaults=UserDefaults(suiteName:suite)!
         defer{defaults.removePersistentDomain(forName:suite)}
         try "{}".write(to: root.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
-        let model=AtlasModel(resources:root,loadArguments:false,pilotDefaults:defaults)
+        let model=AtlasModel(resources:root,loadArguments:false,pilotDefaults:defaults,modelSetup:syntheticSetup())
         precondition(model.modelDirectory == nil, "An unverified model became available")
         model.modelDirectory = root // Synthetic engine fixtures do not load an inference model.
         try saveSource("running")
@@ -377,12 +401,12 @@ else:print('{}')
         try await reviewStatus(true,"face_review","awaiting_face_review")
         precondition(!model.reviewLockedByPreview && model.canReviewPeople,"Face edits did not open at the saved checkpoint")
 
-        let reopened=AtlasModel(resources:root,loadArguments:false,pilotDefaults:defaults);reopened.modelDirectory=root
+        let reopened=AtlasModel(resources:root,loadArguments:false,pilotDefaults:defaults,modelSetup:syntheticSetup());reopened.modelDirectory=root
         await reopened.restoreRecentPilot()
         precondition(reopened.pilotState == .awaitingFaceReview && !reopened.busy,"Reopening must preserve the face-review checkpoint")
 
         let showReview = AtlasModel(resources: root, pilotDefaults: defaults, launchArguments:
-            ["LibraryAtlas", "--workspace", target.path, "--show-face-feedback"])
+            ["LibraryAtlas", "--workspace", target.path, "--show-face-feedback"], modelSetup: syntheticSetup())
         let reviewDeadline = Date().addingTimeInterval(10)
         while !showReview.showingFaceFeedback {
             precondition(Date() < reviewDeadline, "The saved face review did not open")
@@ -390,7 +414,7 @@ else:print('{}')
         }
         precondition(showReview.pilotState == .awaitingFaceReview && !showReview.busy)
 
-        let fromLaunch=AtlasModel(resources:root,pilotDefaults:defaults,launchArguments:["LibraryAtlas","--workspace",target.path,"--finish-face-review"])
+        let fromLaunch=AtlasModel(resources:root,pilotDefaults:defaults,launchArguments:["LibraryAtlas","--workspace",target.path,"--finish-face-review"],modelSetup:syntheticSetup())
         fromLaunch.modelDirectory=root
         let limit=Date().addingTimeInterval(10)
         while fromLaunch.pilotState != .awaitingFaceReview {
