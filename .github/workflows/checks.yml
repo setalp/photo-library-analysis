@@ -13,11 +13,9 @@ concurrency:
 
 jobs:
   engine:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
-      - name: Install SQLite development files
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Install the pinned Rust toolchain
         run: rustup show
       - name: Fetch locked dependencies
