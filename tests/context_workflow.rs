@@ -12,18 +12,24 @@ fn fresh_workspaces_use_the_current_observation_contract() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let context = json!({"faces":[],"ocr":[],"face_aliases":{"F1":"private-id"}});
-    let prompt = workflow::observation_prompt(&store, &context).unwrap();
+    let prompt = workflow::observation_prompt(&context).unwrap();
     assert!(prompt.contains("scene_context"));
     assert!(!prompt.contains("private-id"));
     assert!(prompt.contains("family, romance"));
     assert!(
-        workflow::observation_schema(&store, &context).unwrap()["properties"]["scene_context"]
-            .is_object()
+        workflow::observation_schema(&context).unwrap()["properties"]["scene_context"].is_object()
     );
-    assert_eq!(
-        workflow::observation_contract(&store).unwrap(),
-        library_atlas::context_observation::contract()
-    );
+    // A bare workspace uses the same observation contract as a saved run.
+    let contract = workflow::observation_contract(&store).unwrap();
+    store
+        .write(|tx| {
+            tx.set(
+                "fresh_pipeline",
+                &json!({"version":workflow::pipeline::RUN_VERSION}).to_string(),
+            )
+        })
+        .unwrap();
+    assert_eq!(workflow::observation_contract(&store).unwrap(), contract);
 }
 
 fn asset(id: &str, day: &str, gps: [f64; 2]) -> Asset {

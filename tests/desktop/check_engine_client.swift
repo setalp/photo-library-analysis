@@ -24,7 +24,7 @@ import Foundation
             work=pathlib.Path(sys.argv[2]); command=sys.argv[3]
             (work/(command+'-started')).write_text(str(os.getpid()))
             if command=='fatal':os.kill(os.getpid(),9)
-            if command in ('profile','run-pilot'):time.sleep(2)
+            if command in ('inventory','run-pilot'):time.sleep(2)
             if command=='feedback':time.sleep(.2)
             (work/(command+'-finished')).touch()
             print('{}')
@@ -33,8 +33,8 @@ import Foundation
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o755], ofItemAtPath: resources.executable.path)
         let client = EngineClient(resources: resources)
-        let read = Task { try await client.call(workspace: root, arguments: ["profile"]) }
-        let started = root.appendingPathComponent("profile-started")
+        let read = Task { try await client.call(workspace: root, arguments: ["inventory"]) }
+        let started = root.appendingPathComponent("inventory-started")
         try await waitForFile(started)
         let pid = Int32(try String(contentsOf: started, encoding: .utf8))!
         let cancelledAt = Date()
@@ -47,7 +47,7 @@ import Foundation
         precondition(kill(pid, 0) == -1 && errno == ESRCH, "Read process survived cancellation")
         precondition(
             !FileManager.default.fileExists(
-                atPath: root.appendingPathComponent("profile-finished").path))
+                atPath: root.appendingPathComponent("inventory-finished").path))
         _ = try await client.call(workspace: root, arguments: ["people"])
         // A request cancelled before launch must not start a process at all.
         let beforeStart = Task {
@@ -82,6 +82,40 @@ import Foundation
         precondition(
             !FileManager.default.fileExists(
                 atPath: root.appendingPathComponent("run-pilot-finished").path))
+        // Saved-only publication remains available after Stop without clearing
+        // the stopped analysis state or silently permitting inference again.
+        _ = try await client.call(workspace: root, arguments: ["export-dossier"])
+        precondition(
+            FileManager.default.fileExists(
+                atPath: root.appendingPathComponent("export-dossier-finished").path))
+        do {
+            _ = try await client.call(workspace: root, arguments: ["discover-context"])
+            preconditionFailure("Saved-only refresh cleared the analysis stop state")
+        } catch let failure as EngineFailure {
+            precondition(failure.termination == .cancelled)
+        }
+        precondition(
+            !FileManager.default.fileExists(
+                atPath: root.appendingPathComponent("discover-context-started").path))
+        // Each window has its own Stop: a report window can work during the main
+        // Stop, and neither reset clears the other's Stop.
+        let window = client.scoped()
+        window.resetCancellation()
+        _ = try await window.call(workspace: root, arguments: ["prepare-publication-maps"])
+        do {
+            _ = try await client.call(workspace: root, arguments: ["discover-context"])
+            preconditionFailure("A window reset cleared the main Stop")
+        } catch let failure as EngineFailure {
+            precondition(failure.termination == .cancelled)
+        }
+        window.cancel()
+        client.resetCancellation()
+        do {
+            _ = try await window.call(workspace: root, arguments: ["prepare-publication-maps"])
+            preconditionFailure("The main reset cleared a window's Stop")
+        } catch let failure as EngineFailure {
+            precondition(failure.termination == .cancelled)
+        }
         client.resetCancellation()
         _ = try await client.call(workspace: root, arguments: ["discover-context"])
         do {
@@ -96,15 +130,15 @@ import Foundation
             diagnostics: #"{"stage":"visual","completed":2,"total":9}"#, log: nil)
         precondition(!progressOnly.localizedDescription.contains("completed"))
 
-        for command in ["profile", "run-pilot"] {
+        for command in ["inventory", "run-pilot"] {
             try FileManager.default.removeItem(
                 at: root.appendingPathComponent(command + "-started"))
         }
-        let activeRead = Task { try await client.call(workspace: root, arguments: ["profile"]) }
+        let activeRead = Task { try await client.call(workspace: root, arguments: ["inventory"]) }
         let activeRun = Task { try await client.call(workspace: root, arguments: ["run-pilot"]) }
-        try await waitForFile(root.appendingPathComponent("profile-started"))
+        try await waitForFile(root.appendingPathComponent("inventory-started"))
         try await waitForFile(root.appendingPathComponent("run-pilot-started"))
-        let pids = try ["profile", "run-pilot"].map {
+        let pids = try ["inventory", "run-pilot"].map {
             Int32(
                 try String(
                     contentsOf: root.appendingPathComponent($0 + "-started"), encoding: .utf8))!

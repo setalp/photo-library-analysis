@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the new CLI/native protocol on self-contained fictional fixtures."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -7,8 +8,12 @@ import tempfile
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-ENGINE = ROOT / 'target/debug/library-atlas'
-NATIVE = ROOT / '.local/bin/AtlasNative'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--engine', type=Path, default=ROOT / 'target/debug/library-atlas')
+parser.add_argument('--native-worker', type=Path, default=ROOT / '.local/bin/AtlasNative')
+args = parser.parse_args()
+ENGINE = args.engine.resolve()
+NATIVE = args.native_worker.resolve()
 (ROOT / '.local').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='atlas-smoke-', dir=ROOT / '.local') as directory:
     fixture = Path(directory) / 'fixture'
@@ -34,8 +39,8 @@ with tempfile.TemporaryDirectory(prefix='atlas-smoke-', dir=ROOT / '.local') as 
     texts = [row['text'] for body in ocr.values() for row in body['ocr']]
     assert any('CourtBook' in text for text in texts), texts
     assert any('25 April' in text for text in texts), texts
-    profile = command('profile')
-    assert profile['coverage']['unique_stills'] == 3
+    status = command('status')
+    assert status['inventory']['coverage']['unique_stills'] == 3
     selected = command('freeze')
     assert len(selected['selected']) == 3
     assert selected == command('freeze')
@@ -44,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix='atlas-smoke-', dir=ROOT / '.local') as 
     with zipfile.ZipFile(fixture/'takeout-001.zip') as archive:
         image.write_bytes(archive.read('Takeout/Google Photos/Photos from 2025/day1.png'))
     worker = subprocess.Popen([str(NATIVE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    assert json.loads(worker.stdout.readline())['ready'] == 'atlas-native-v3'
+    assert json.loads(worker.stdout.readline())['ready'] == 'atlas-native-v4'
     worker.stdin.write(json.dumps({'operation':'scout','path':str(image),'faces':True,'ocr':False})+'\n')
     worker.stdin.flush()
     faces = json.loads(worker.stdout.readline())

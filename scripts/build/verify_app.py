@@ -10,6 +10,9 @@ import subprocess
 
 from artifacts import ADAPTERS, read_manifest, sha, verify_packaged_adapter
 import swift_runtime
+import maps
+import analysis_assets
+import regional_assets
 
 MACHO_MAGIC = {bytes.fromhex(value) for value in
                ('cffaedfe', 'feedfacf', 'cefaedfe', 'feedface', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
@@ -87,6 +90,8 @@ def verify(app, manifest_path=None):
             raise ValueError('Missing distribution notice: ' + required)
     for kind in ADAPTERS:
         verify_packaged_adapter(engine, kind)
+    maps.verify(engine)
+    regional_setup = regional_assets.verify(engine / 'library-atlas')
     rust = engine / 'library-atlas'
     build = read_manifest(engine / 'engine-build.json')
     if build.get('engine_sha256') != sha(rust):
@@ -94,10 +99,12 @@ def verify(app, manifest_path=None):
     actual = json.loads(subprocess.check_output([str(rust), '--build-info'], timeout=10))
     if actual != {key: value for key, value in build.items() if key != 'engine_sha256'}:
         raise ValueError('Packaged Rust source manifest differs from the executable')
+    asset_setup = analysis_assets.verify_distribution(resources, rust)
     swift_runtime.verify(main, app / 'Contents/Frameworks', resources / 'swift-runtime.json')
     # The Rust binary must also have a closed, system-only dependency graph.
     swift_runtime.verify(rust, app / 'Contents/Frameworks', resources / 'swift-runtime.json')
     runtime_directories = {app / 'Contents/Frameworks'}
+    runtime_directories.add(engine / 'AtlasMapRuntime')
     runtime_directories.update(engine / (worker + 'Runtime') for worker, _, _ in ADAPTERS.values())
     machos = []
     for relative, record in files.items():
@@ -111,7 +118,7 @@ def verify(app, manifest_path=None):
                                and path.suffix == '.dylib')
             verify_macho(path, allow_universal=runtime_library)
             machos.append(relative)
-    for required in (main, rust, engine / 'AtlasNative', engine / 'AtlasInference'):
+    for required in (main, rust, engine / 'AtlasNative', engine / 'AtlasInference', engine / 'AtlasMap'):
         if required.relative_to(app).as_posix() not in machos:
             raise ValueError('Missing executable Mach-O: ' + str(required))
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True, capture_output=True)
@@ -122,7 +129,8 @@ def verify(app, manifest_path=None):
     return {'app_version': info['CFBundleShortVersionString'], 'architecture': 'arm64',
             'minimum_macos': '15.0', 'minimum_memory_gb': 16,
             'signing': 'ad-hoc; not notarized', 'machos': machos,
-            'engine_source_digest': build['source_digest'], 'model_revision': model['revision']}
+            'engine_source_digest': build['source_digest'], 'model_revision': model['revision'],
+            'analysis_assets': asset_setup, 'regional_preparation': regional_setup}
 
 
 if __name__ == '__main__':

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import SwiftUI
@@ -17,14 +18,43 @@ import UniformTypeIdentifiers
                         data: Data(contentsOf: resources.modelManifest))
                     for executable in [
                         resources.executable, resources.nativeWorker, resources.inferenceWorker,
+                        resources.mapWorker,
                     ] {
                         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
                             throw ModelInstallError.message(
                                 "Missing bundled executable: \(executable.lastPathComponent)")
                         }
                     }
+                    let distribution =
+                        try JSONSerialization.jsonObject(
+                            with: Data(
+                                contentsOf: resources.root.appendingPathComponent(
+                                    "analysis-assets-distribution.json"))) as? [String: Any]
+                    guard
+                        distribution?["schema_version"] as? String
+                            == "analysis-assets-distribution-1",
+                        let state = distribution?["state"] as? String,
+                        ["bundled", "unavailable"].contains(state)
+                    else {
+                        throw ModelInstallError.message(
+                            "Missing or invalid automatic preparation resources")
+                    }
+                    let preparationAvailable = state == "bundled"
+                    if preparationAvailable {
+                        let catalog = try Data(
+                            contentsOf: resources.analysisAssetSeeds.appendingPathComponent(
+                                "catalog.json"))
+                        let digest = SHA256.hash(data: catalog).map { String(format: "%02x", $0) }
+                            .joined()
+                        guard digest == distribution?["catalog_sha256"] as? String else {
+                            throw ModelInstallError.message(
+                                "Automatic preparation catalog failed verification")
+                        }
+                    }
                     let output: [String: Any] = [
-                        "ready": true, "model_revision": manifest.revision,
+                        "ready": preparationAvailable,
+                        "automatic_preparation_available": preparationAvailable,
+                        "model_revision": manifest.revision,
                         "model_download_bytes": manifest.totalBytes,
                         "minimum_memory_bytes": 16 * 1024 * 1024 * 1024,
                         "minimum_macos": "15.0", "supported_hardware": AtlasHardware.issue() == nil,
@@ -63,7 +93,7 @@ import UniformTypeIdentifiers
             }
             .defaultSize(width: 860, height: 610)
 
-            Window("Face feedback", id: "face-feedback") {
+            Window("People and animals", id: "face-feedback") {
                 FaceFeedbackWindow(model: model)
             }
             .defaultSize(width: 940, height: 750)
@@ -72,7 +102,9 @@ import UniformTypeIdentifiers
 
             WindowGroup("Connected profile", id: "connected-profile", for: URL.self) { report in
                 if let published = report.wrappedValue {
-                    PilotReportWindow(report: published, client: model.client)
+                    DossierReportWindow(
+                        workspace: published.deletingLastPathComponent(), client: model.client,
+                        resources: model.resources, modelDirectory: model.modelDirectory)
                 }
             }
             .defaultSize(width: 1180, height: 820)

@@ -4,7 +4,6 @@ use support::FixtureStore;
 use library_atlas::{
     evidence,
     model::{Asset, Coverage, FORMAT, Inventory, Metadata, digest},
-    profile,
     store::Store,
 };
 fn fixture() -> (tempfile::TempDir, Store, Vec<String>) {
@@ -59,9 +58,6 @@ fn exclusions_recompute_active_inventory_and_aggregates() {
     let active = evidence::active_inventory(&store).unwrap();
     assert_eq!(active.assets.len(), 2);
     assert!(active.assets.iter().all(|asset| asset.id != ids[1]));
-    let profile = profile::preliminary(&store).unwrap();
-    assert_eq!(profile["population"]["active_assets"], 2);
-    assert!(profile["months"].get("2020-02").is_none());
     evidence::exclude(&store, &ids[1], false, "restore").unwrap();
     assert_eq!(evidence::active_inventory(&store).unwrap().assets.len(), 3);
 }

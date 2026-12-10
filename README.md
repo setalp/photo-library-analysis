@@ -1,8 +1,8 @@
 # Library Atlas
 
 A local photo-library explorer for Apple Silicon Macs. Import Google Photos
-Takeout ZIPs, review recurring people, and explore a cited profile of the places,
-activities, and occasions in your library.
+Takeout ZIPs and explore an automatically generated, source-backed dossier about
+you: named connections and animals, places, work, education, travel and dates.
 
 Photos, names, and reports stay on your Mac. Setup downloads public dependencies
 and model weights; analysis runs offline using local face detection, OCR, and
@@ -43,22 +43,53 @@ From the repository root:
 
 ```sh
 sh scripts/bootstrap.sh
-sh scripts/build_app.sh
+ATLAS_PREPARED_ASSETS=/path/to/verified/seeds sh scripts/build_app.sh
 open ".local/Library Atlas.app"
 ```
 
-Bootstrap prepares dependencies in ignored build directories. Model weights are
-installed separately on first launch. For CLI development, use
+Bootstrap prepares dependencies in ignored build directories. A normal app build
+includes verified prepared animal/map resources; see [release preparation](docs/releasing.md).
+For a developer diagnostic build without those resources, use
+`ATLAS_DIAGNOSTIC_BUILD=1 sh scripts/build_app.sh`. Inference weights download
+automatically on first launch and are reused afterward. For CLI development, use
 `sh scripts/bootstrap.sh --with-model` to download them during setup.
 
 ## Use
 
-1. Launch Library Atlas and complete the model download and verification.
+1. Launch Library Atlas. Required resources prepare automatically; the first
+   launch downloads the local inference model. Later launches reuse verified files.
 2. Choose a sample percentage, select **Start run**, and select your Takeout ZIPs.
-3. At the face-review checkpoint, name people, mark yourself, and correct groups.
-   Select **Feedback completed** to continue analysis.
-4. Open **View report** to explore findings and their source photos. You can
-   correct names and exclude sources from the analysis.
+3. After preparation, one **People and animals** checkpoint lets you name important
+   people and pets, merge duplicate groups, and mark **This is me**. Leave other
+   groups unnamed, then select **Continue analysis**.
+4. Analysis and dossier generation then continue automatically. The dossier is
+   only for the person marked **This is me**; unnamed people and animals are
+   excluded. Names select important connections, without asserting a relationship
+   or pet ownership. If nobody is marked, the dossier waits for that selection.
+   Open **View report**
+   to explore findings and sources. **Load newer report** adopts later saved findings;
+   later corrections, document assignments and source exclusions remain optional.
+
+The time display starts with a labeled estimate for known image analysis and
+updates from current-run timings. Archive preparation, your feedback time and
+newly discovered follow-up work are outside that estimate.
+
+Maps and animal analysis are automatic. Verified animal resources and initial map
+coverage are included in the app. After import, new runs prepare additional public
+map regions within saved download, storage and time limits, before image analysis.
+Existing runs retain their saved model and resource selections. Each spatially resolved location has
+its own automatically framed local map when regional coverage is available.
+Rendering and place lookup remain offline. English labels are used.
+See [regional map preparation](docs/regional-map-preparation.md) for source pins,
+coverage and resource limits. Missing coverage leaves the location and sources readable.
+
+Native animal observations work during early scouting. The shared animal model
+supports possible recurring identities and source-backed household associations.
+Appearance matching without held-out validation remains provisional evidence;
+physical presence, independent sightings, time and competing evidence still
+constrain predictions. Findings show their uncertainty and sources. Missing
+benchmark validation is not a switch that disables these findings. See
+[animal/model decisions](docs/predictive-model-animal-decision.md).
 
 Stopping preserves completed work. Reopening resumes interrupted work; an
 explicitly stopped run waits until you resume it. Runs are stored under
@@ -66,6 +97,8 @@ explicitly stopped run waits until you resume it. Runs are stored under
 
 Keep the previous app until its paused runs are finished: saved runs pin the
 model and worker versions used to create them.
+Earlier mandatory-review runs retain their saved workflow. Published reports stay
+readable when original archives, models or the old analysis provider are unavailable.
 
 ## Development
 
@@ -73,6 +106,8 @@ See [Contributing](CONTRIBUTING.md) for checks and repository conventions,
 [Architecture](docs/architecture.md) for the code layout,
 [Workflow](docs/workflow.md) for CLI usage, and
 [Releasing](docs/releasing.md) for packaging and validation.
+The [implementation ledger](docs/predictive-dossier-progress.md) separates completed
+engineering checks from the representative prediction-quality gates still open.
 
 ## Dependencies
 
@@ -83,6 +118,7 @@ See [Contributing](CONTRIBUTING.md) for checks and repository conventions,
 | Gemma | Separately downloaded model; [manifest](contracts/development-model.json). |
 | Tesseract, Leptonica, tessdata | English/Hindi OCR; [ocr.py](scripts/build/ocr.py). |
 | GeoNames, Natural Earth | Offline locality lookup and map; [attribution](data/README.md). |
+| OpenStreetMap regional data, Noto Sans | Prepared detailed local maps and English labels; [pack contract](contracts/map-pack-v1.md). |
 | Rust crates | Engine dependencies; [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock). |
 
 Dependencies retain their upstream terms. Build scripts collect dependency

@@ -7,7 +7,7 @@ use serde_json::json;
 #[test]
 fn saved_workflow_keeps_existing_wire_values() {
     let original = json!({
-        "version": pipeline::REVIEWED_VERSION, "archives": ["/fictional/takeout.zip"],
+        "version": pipeline::RUN_VERSION, "archives": ["/fictional/takeout.zip"],
         "percent": 1.0, "native_digest": "native", "inference_digest": "worker",
         "model_digest": "model", "requested_max_seconds": null, "visual_max_seconds": null,
         "forecast": null, "stage": "face_review", "state": "awaiting_face_review",

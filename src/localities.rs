@@ -1,8 +1,6 @@
 // A bundled locality gazetteer. Unit-sphere nearest-neighbor search handles the
 // antimeridian and polar locations without sending coordinates to a service.
-mod site_names;
 use serde::Serialize;
-pub use site_names::SiteNames;
 use std::{
     io::{Cursor, Read},
     sync::OnceLock,

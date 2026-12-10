@@ -14,6 +14,9 @@ import Foundation
         precondition(status.plan?.stage == .faceReview)
         precondition(status.plan?.state == .awaitingFaceReview)
         precondition(status.plan?.completed == [.import, .preview])
+        let regional=try decoder.decode(PipelineStatus.self,from:Data(#"{"available":true,"plan":{"version":"atlas-feedback-dossier-4","state":"running","stage":"regional_assets","percent":1,"completed":["import"]}}"#.utf8))
+        precondition(regional.plan?.stage == .regionalAssets)
+        precondition(regional.plan?.version == "atlas-feedback-dossier-4")
         let invalid = Data(
             String(decoding: data, as: UTF8.self).replacingOccurrences(
                 of: "face_review", with: "unknown_phase"

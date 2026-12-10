@@ -1,4 +1,4 @@
-use library_atlas::{context_observation, grounding, publication, reconcile};
+use library_atlas::{context_observation, grounding, publication};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 #[test]
@@ -66,12 +66,12 @@ fn retained_scene_references_follow_their_original_rows_into_reconciliation() {
         serde_json::from_value(records["source"].clone()).unwrap();
     context_observation::validate(&mut grounded.observation, &scene_context()).unwrap();
     assert_eq!(context_observation::signals(&grounded)["work"], 2);
-    let packet = reconcile::packet_source(&grounded, &scene_context());
-    let setting = &packet["observation"]["scene_context"]["settings"][0];
+    let observation = serde_json::to_value(&grounded.observation).unwrap();
+    let setting = &observation["scene_context"]["settings"][0];
     assert_eq!(setting["visible_refs"], json!([0]));
     assert_eq!(setting["ocr_refs"], json!(["T1"]));
     assert_eq!(
-        packet["observation"]["visible"][0],
+        observation["visible"][0],
         original["observation"]["visible"][1]
     );
     let once = records.clone();

@@ -45,7 +45,8 @@ class RepositoryChecks(unittest.TestCase):
         self.assertNotIn(secret.decode(), issue)
 
     def test_reports_and_editor_backups_stay_out_of_the_index(self):
-        names = ['dossier-' + 'a' * 64 + '.md', 'attachment-' + 'b' * 64 + '.manifest.json',
+        names = ['dossier-' + 'a' * 64 + '.md', 'dossier-' + 'a' * 64 + '.json',
+                 'attachment-' + 'b' * 64 + '.manifest.json',
                  'evidence-' + 'c' * 16 + '.md', 'evidence-' + 'd' * 64 + '.manifest.json',
                  'question-audit.json', 'development-validation.json',
                  'prelaunch-fixes-validation-2026-11-24.json',
@@ -63,7 +64,8 @@ class RepositoryChecks(unittest.TestCase):
             _, failures = repository.check(root, tracked_only=True)
             self.assertEqual(len(failures), len(names))
         for name in ('tests/fixtures/prelaunch-holdout-v1.json',
-                     'contracts/observation.schema.json'):
+                     'contracts/observation.schema.json',
+                     'contracts/predictive-dossier-v1.fixture.json'):
             self.assertIsNone(repository.problem(Path(name), b'{}'))
 
     def test_all_supported_media_are_ignored_and_rejected_if_forced(self):

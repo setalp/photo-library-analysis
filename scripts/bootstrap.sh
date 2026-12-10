@@ -14,5 +14,6 @@ cargo fetch --locked
 python3 scripts/build/dependencies.py --download
 python3 scripts/build/faces.py
 python3 scripts/build/ocr.py
+python3 scripts/build/maps.py prepare-fonts
 if "$atlas_with_model"; then python3 scripts/build/model.py --download; fi
-echo "Dependencies prepared. Run sh scripts/build_app.sh to build the app."
+echo "Dependencies prepared. See docs/releasing.md for asset preparation and app build commands."

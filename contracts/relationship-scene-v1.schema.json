@@ -1,0 +1,27 @@
+{
+  "type": "object", "additionalProperties": false,
+  "required": ["medium", "layout", "physical_people_count", "scene", "people"],
+  "properties": {
+    "medium": {"enum": ["photograph", "other"]},
+    "layout": {"enum": ["single_scene", "other"]},
+    "physical_people_count": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": 100}, {"type": "null"}]},
+    "scene": {"type": "string", "maxLength": 180},
+    "people": {
+      "type": "array", "maxItems": 8,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["face_id", "life_stage", "description", "clothing", "action", "expression", "interaction", "with_face_id"],
+        "properties": {
+          "face_id": {"type": "string"},
+          "life_stage": {"enum": ["child", "teen", "young_adult", "middle_adult", "older_adult", "unclear"]},
+          "description": {"type": "string", "maxLength": 180},
+          "clothing": {"type": "string", "maxLength": 120},
+          "action": {"type": "string", "maxLength": 120},
+          "expression": {"type": "string", "maxLength": 120},
+          "interaction": {"type": "string", "maxLength": 120},
+          "with_face_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        }
+      }
+    }
+  }
+}

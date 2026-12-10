@@ -377,6 +377,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "flate2",
  "kamadak-exif",
  "libc",
  "rusqlite",

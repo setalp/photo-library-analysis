@@ -3,8 +3,7 @@ mod support;
 use support::{FixtureStore, executable};
 
 use library_atlas::{
-    evidence, inventory, model::digest, profile, reconcile, sampling, scouting, store::Store,
-    worker::Worker,
+    evidence, inventory, model::digest, profile, sampling, scouting, store::Store, worker::Worker,
 };
 use serde_json::{Value, json};
 use std::{
@@ -81,19 +80,15 @@ for line in sys.stdin:
  r=json.loads(line)
  if 'measure' in r:
   print(json.dumps({'measurements':[{'id':x['id'],'input_tokens':100} for x in r['measure']]}),flush=True);continue
- phase='observe' if 'batch' in r else 'reconcile'
+ phase='observe'
  with (root/'calls.jsonl').open('a') as f:f.write(json.dumps({'phase':phase,'request':r})+'\n')
  (root/(phase+'.entered')).write_text(str(os.getpid()))
  deadline=time.monotonic()+15
  while (root/(phase+'.hold')).exists():
   if time.monotonic()>deadline:raise RuntimeError('fixture barrier timed out')
   time.sleep(.01)
- if phase=='observe':
-  body={'medium':'document','layout':'text_dominant','visible':[],'documentary':[{'subject':'unspecified','role':'unlabeled text','value':'Fixture event','quote':'Fixture event','ocr_ids':['T1']}],'uncertainties':[],'scene_context':{'settings':[]}}
-  result={'results':[{'id':x['id'],'body':body} for x in r['batch']]}
- else:
-  allowed=json.loads(r['schema'])['properties']['findings']['items']['properties']['source_ids']['items']['enum']
-  result={'id':r['id'],'body':{'findings':[{'description':'A fictional source statement.','status':'source_description','source_ids':allowed,'conflicting_source_ids':[],'alternatives':[]}],'limitations':[]}}
+ body={'medium':'document','layout':'text_dominant','visible':[],'documentary':[{'subject':'unspecified','role':'unlabeled text','value':'Fixture event','quote':'Fixture event','ocr_ids':['T1']}],'uncertainties':[],'scene_context':{'settings':[]},'person_observations':[]}
+ result={'results':[{'id':x['id'],'body':body} for x in r['batch']]}
  print(json.dumps(result),flush=True)
 "#,
     );
@@ -136,15 +131,11 @@ fn start(f: &Fixture, phase: &str, hold: bool) -> Running {
     if hold {
         fs::write(f.dir.path().join(format!("{phase}.hold")), "wait").unwrap();
     }
-    let command = if phase == "observe" {
-        "enrich"
-    } else {
-        "reconcile"
-    };
+    assert_eq!(phase, "observe", "only image observation runs standalone");
     let mut c = cli(
         f,
         &[
-            command,
+            "enrich",
             "--inference-worker",
             f.worker.to_str().unwrap(),
             "--model",
@@ -152,16 +143,12 @@ fn start(f: &Fixture, phase: &str, hold: bool) -> Running {
             "--development",
         ],
     );
-    if phase == "observe" {
-        c.args([
-            "--native-worker",
-            f.native.to_str().unwrap(),
-            "--max-seconds",
-            "600",
-        ]);
-    } else {
-        c.arg("--refresh");
-    }
+    c.args([
+        "--native-worker",
+        f.native.to_str().unwrap(),
+        "--max-seconds",
+        "600",
+    ]);
     let child = Running(Some(
         c.stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -255,59 +242,6 @@ fn review_and_snapshot_reads_work_during_observation_without_repeating_pixels() 
     assert_eq!(start(&f, "observe", false).finish()["successful"], 2);
     assert_eq!(before, fs::read(f.dir.path().join("calls.jsonl")).unwrap());
     assert_eq!(frozen, fs::read(f.root.join("visual-sample.json")).unwrap());
-}
-
-#[test]
-fn identity_edit_during_reconciliation_keeps_history_but_never_publishes_old_links() {
-    let f = fixture();
-    start(&f, "observe", false).finish();
-    let s = Store::open_live(&f.root).unwrap();
-    let original = reconcile::input_revision(&s).unwrap();
-    let observations = library_atlas::visual::records(&s).unwrap();
-    let run = start(&f, "reconcile", true);
-    let groups = call(&f, &["people"]);
-    call(
-        &f,
-        &[
-            "feedback",
-            "name",
-            "--json",
-            &json!({"person":groups[0]["id"],"label":"Nickname"}).to_string(),
-        ],
-    );
-    assert_eq!(original, reconcile::input_revision(&s).unwrap());
-    call(
-        &f,
-        &[
-            "feedback",
-            "merge",
-            "--json",
-            &json!({"keep":groups[0]["id"],"remove":groups[1]["id"]}).to_string(),
-        ],
-    );
-    release(&f, "reconcile");
-    let result = run.finish();
-    assert_eq!(result["stale"], true);
-    assert_eq!(result["successful_packets"], 0);
-    assert!(reconcile::records(&s).unwrap().is_empty());
-    assert_eq!(observations, library_atlas::visual::records(&s).unwrap());
-    assert_eq!(s.snapshot().unwrap().query_row("SELECT count(*) FROM inference_attempts a JOIN visual_jobs j ON a.job_id=j.id WHERE j.phase='reconcile' AND a.body IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-    assert_eq!(
-        start(&f, "reconcile", false).finish()["successful_packets"],
-        1
-    );
-    call(&f, &["undo"]);
-    let before = fs::read(f.dir.path().join("calls.jsonl")).unwrap();
-    let exhausted = start(&f, "reconcile", false).finish();
-    assert_eq!(exhausted["attempts_used"], 2);
-    // Explicit refresh can revalidate the identical original packet after undo.
-    assert_eq!(exhausted["successful_packets"], 1);
-    assert_eq!(before, fs::read(f.dir.path().join("calls.jsonl")).unwrap());
-    call(&f, &["exclude", &f.ids[0]]);
-    let changed = start(&f, "reconcile", false).finish();
-    assert_eq!(changed["successful_packets"], 0);
-    assert_eq!(changed["attempts_used"], 2);
-    assert_eq!(before, fs::read(f.dir.path().join("calls.jsonl")).unwrap());
 }
 
 #[test]

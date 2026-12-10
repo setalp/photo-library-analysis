@@ -22,15 +22,17 @@ xcrun swift-format format -i desktop/*.swift native/*.swift worker/Package.swift
 sh scripts/check_desktop.sh
 ```
 
-Native or dependency changes require a full app build and the fictional smoke test:
+Native or dependency changes require an app build and the fictional smoke test:
 
 ```sh
-sh scripts/build_app.sh
+ATLAS_DIAGNOSTIC_BUILD=1 sh scripts/build_app.sh
 cargo build --offline --locked
 python3 tests/native/smoke_pipeline.py
 ```
 
-Inference or MLX changes also require single/batch parity with real model weights;
+For a release build, prepare and supply the asset seeds as described in the
+[release instructions](docs/releasing.md). Inference or MLX changes also require
+single/batch parity with real model weights;
 packaging changes require portable app verification. See
 [release validation](docs/releasing.md#automated-and-hardware-checks).
 [Evaluation](docs/evaluation.md) lists optional harnesses and benchmarks.

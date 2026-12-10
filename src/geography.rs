@@ -1,72 +1,10 @@
 //! Geographic sightings, not residence or continuous travel histories.
 use crate::model::{Inventory, digest};
 use chrono::NaiveDate;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const BASE_RADIUS_KM: f64 = 2.0;
-
-#[derive(Serialize)]
-pub(crate) struct LocalArea {
-    pub id: String,
-    pub region_id: String,
-    pub anchor: [f64; 2],
-    pub assets: Vec<String>,
-}
-
-/// Group local sightings within each existing regional anchor. Keep the first
-/// point fixed so successive nearby photos cannot bridge two distant areas.
-pub(crate) fn local_areas(
-    inv: &Inventory,
-    geography: &Value,
-    omit: impl Fn(&str) -> bool,
-) -> Vec<LocalArea> {
-    let assets: BTreeMap<_, _> = inv.assets.iter().map(|a| (a.id.as_str(), a)).collect();
-    let mut result = Vec::new();
-    for region in geography["places"].as_array().into_iter().flatten() {
-        let Some(region_id) = region["id"].as_str() else {
-            continue;
-        };
-        let mut clusters: Vec<LocalArea> = Vec::new();
-        for source in region["assets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let asset = assets[source];
-            if omit(source)
-                || asset.origin == "possible_screenshot"
-                || !crate::metadata::fine_gps_usable(asset)
-            {
-                continue;
-            }
-            let Some(point) = asset.gps else {
-                continue;
-            };
-            let closest = clusters
-                .iter()
-                .enumerate()
-                .map(|(i, area)| (i, distance_km(point, area.anchor)))
-                .filter(|(_, distance)| *distance <= BASE_RADIUS_KM)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((i, _)) = closest {
-                clusters[i].assets.push(source.into());
-            } else {
-                let key = digest(json!([region_id, source]).to_string().as_bytes());
-                clusters.push(LocalArea {
-                    id: format!("local-base-{}", &key[..24]),
-                    region_id: region_id.into(),
-                    anchor: point,
-                    assets: vec![source.into()],
-                });
-            }
-        }
-        result.extend(clusters);
-    }
-    result
-}
 
 pub fn distance_km(a: [f64; 2], b: [f64; 2]) -> f64 {
     let dlat = (b[0] - a[0]).to_radians();

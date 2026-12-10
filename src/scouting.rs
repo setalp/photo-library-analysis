@@ -45,6 +45,7 @@ pub fn run(
         worker,
         &plan.faces,
         &plan.ocr,
+        &plan.animals,
         None,
         "visual-native-source",
         &mut progress,
@@ -68,44 +69,46 @@ pub(crate) fn run_selected_bounded(
     max_seconds: u64,
     mut progress: impl FnMut(Progress),
 ) -> Result<Value> {
-    store.write(|tx| Ok(tx.execute("UPDATE runtime_ledger SET elapsed_ms=90000,status='interrupted_upper_bound' WHERE phase='visual-native-source' AND status='running'",[])?))?;
+    store.write(|tx| Ok(tx.execute("UPDATE runtime_ledger SET elapsed_ms=COALESCE(elapsed_ms,90000),status='interrupted_upper_bound' WHERE phase='visual-native-source' AND status='running'",[])?))?;
     run_pools(
         store,
         worker,
         ids,
         ids,
+        if crate::animals::enabled(store)? {
+            ids
+        } else {
+            &[]
+        },
         Some(max_seconds),
         "visual-native-source",
         &mut progress,
     )
 }
 
-pub(crate) fn run_context_probes(
-    store: &Store,
-    worker: &mut Worker,
-    ids: &[String],
-    mut progress: impl FnMut(Progress),
-) -> Result<Value> {
-    run_pools(
-        store,
-        worker,
-        ids,
-        ids,
-        Some(crate::execution::UNLIMITED_SECONDS),
-        "context2-native",
-        &mut progress,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn run_pools(
     store: &Store,
     worker: &mut Worker,
     face_ids: &[String],
     ocr_ids: &[String],
+    animal_ids: &[String],
     visual_limit: Option<u64>,
     phase: &str,
     progress: &mut impl FnMut(Progress),
 ) -> Result<Value> {
+    if crate::animals::enabled(store)? && worker.version == crate::animals::NATIVE {
+        return crate::animals::scout::run(
+            store,
+            worker,
+            face_ids,
+            ocr_ids,
+            animal_ids,
+            visual_limit,
+            phase,
+            progress,
+        );
+    }
     let unattended = crate::execution::unattended(store)?;
     if unattended && !worker.is_alive()? {
         worker.restart(std::time::Duration::from_secs(10))?;
@@ -121,6 +124,9 @@ fn run_pools(
         );
     } else {
         store.write(|tx| tx.set("scout_version", &worker.version))?;
+    }
+    if crate::animals::enabled(store)? {
+        crate::animals::scout::unavailable(store, animal_ids, &worker.version)?;
     }
     // The workspace lock proves no previous job is still writing. An interrupted
     // attempt already consumed its budget even when no response was committed.
@@ -258,10 +264,12 @@ fn run_pools(
             failed,
             elapsed_seconds: start.elapsed().as_secs_f64(),
         });
-        ensure!(
-            (unattended && stage == "ocr") || worker.is_alive()?,
-            "Native worker stopped; committed evidence is saved and untouched sources remain queued. Restart to resume discovery"
-        );
+        if !((unattended && stage == "ocr") || worker.is_alive()?) {
+            return Err(crate::worker::NativeWorkerStopped(
+                "Native worker stopped; committed evidence is saved and untouched sources remain queued. Restart to resume discovery",
+            )
+            .into());
+        }
     }
     // Commit a completed native tranche so later stages reuse its recorded
     // attachment decisions. Initial failed scouts still
@@ -290,6 +298,10 @@ pub(crate) fn block_request(
 }
 
 pub(crate) fn validate(body: &Value, stage: &str) -> Result<()> {
+    if stage == "animals" {
+        return crate::animals::validate(body);
+    }
+    ensure!(matches!(stage, "faces" | "ocr"), "Unknown native stage");
     let entries = body[stage]
         .as_array()
         .context("Missing native evidence array")?;
@@ -808,7 +820,13 @@ fn feedback_inner(
 }
 
 fn record_feedback(tx: &crate::store::WriteSession<'_>, action: &str, body: Value) -> Result<()> {
-    tx.append_feedback(action, &body)
+    tx.append_feedback(action, &body)?;
+    // Save promptly; the report window rebuilds derived output independently.
+    // Persist the invalidation in the same transaction as the identity edit.
+    if tx.store().get("dossier_latest")?.is_some() {
+        tx.set("dossier_refresh_needed", "true")?;
+    }
+    Ok(())
 }
 
 pub fn undo_last(store: &Store) -> Result<()> {

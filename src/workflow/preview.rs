@@ -76,6 +76,7 @@ pub(crate) fn run(
                 .collect::<Vec<_>>(),
             ocr.get(source).unwrap_or(&json!({"ocr":[]})),
         )?;
+        crate::animals::scene::context(store, source, &mut context)?;
         super::add_document_clues(&mut context, clues.get(source));
         let context_body = context.to_string();
         let job = digest(format!("{PHASE}/{source}/{version}/{context_body}").as_bytes());
@@ -124,7 +125,7 @@ pub(crate) fn run(
             worker = Some(loaded);
         }
         let worker = worker.as_mut().unwrap();
-        let request = json!({"id":job,"image":original.path(),"prompt":super::observation_prompt(store,&context)?,"schema":super::observation_schema(store,&context)?.to_string(),"max_tokens":1200});
+        let request = json!({"id":job,"image":original.path(),"prompt":super::observation_prompt(&context)?,"schema":super::observation_schema(&context)?.to_string(),"max_tokens":1200});
         store.write(|tx| Ok(tx.execute(
             "INSERT INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES(?,?,?,?,'running',1,?)",
             params![job,source,PHASE,version,context_body],
@@ -162,7 +163,7 @@ pub(crate) fn run(
         }
         visual::save_result(store, &job, result)?;
         send(Progress {
-            stage: "Previewing photos before face review".into(),
+            stage: "Analyzing preview photos".into(),
             completed: done + failed,
             total: active.len(),
             reused,

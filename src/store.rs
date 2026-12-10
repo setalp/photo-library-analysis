@@ -441,6 +441,17 @@ impl Store {
         ))
     }
 
+    /// Fixed read-only schema counters. SQLite's table-valued schema_version
+    /// query cannot select the temporary schema on every supported build.
+    pub(crate) fn schema_versions(&self) -> Result<(i64, i64)> {
+        let version = |schema| {
+            self.db
+                .connection
+                .pragma_query_value(Some(schema), "schema_version", |row| row.get(0))
+        };
+        Ok((version("main")?, version("temp")?))
+    }
+
     /// Customize lock-contention waiting without exposing the connection. This
     /// replaces the default ten-second busy timeout; the callback must not make
     /// database calls or try to change the active transaction.
@@ -507,7 +518,6 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-mod derived;
 mod feedback;
 mod inventory;
 mod jobs;

@@ -6,12 +6,16 @@ protocol EngineCalling: Sendable {
     func shutdown() async
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void)
         async throws -> Data
+    /// A caller with its own Stop/reset state over the same engine, so one window's
+    /// Stop or reset never affects another window's work.
+    func scoped() -> any EngineCalling
 }
 
 extension EngineCalling {
     func call(workspace: URL, arguments: [String]) async throws -> Data {
         try await call(workspace: workspace, arguments: arguments) { _ in }
     }
+    func scoped() -> any EngineCalling { self }
 }
 
 struct EngineFailure: Error, LocalizedError, CustomNSError, Sendable {
@@ -50,25 +54,32 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
     private struct Active {
         let process: Runner
         let live: Bool
+        let scope: UUID
     }
     private let executable: URL
     private let condition = NSCondition()
     private var active: [UUID: Active] = [:]
-    private var stopRequested = false
+    /// Scopes whose Stop is in effect. Shutdown still reaches every scope.
+    private var stopped: Set<UUID> = []
     private var closing = false
+    private let mainScope = UUID()
 
     init(resources: EngineResources) { executable = resources.executable }
     convenience init(resources: URL) { self.init(resources: EngineResources(root: resources)) }
 
-    func resetCancellation() {
+    func resetCancellation() { resetCancellation(scope: mainScope) }
+    func cancel() { cancel(scope: mainScope) }
+    func scoped() -> any EngineCalling { EngineScope(client: self) }
+
+    fileprivate func resetCancellation(scope: UUID) {
         condition.lock()
         defer { condition.unlock() }
-        stopRequested = false
+        stopped.remove(scope)
     }
-    func cancel() {
+    fileprivate func cancel(scope: UUID) {
         condition.lock()
-        stopRequested = true
-        let processes = active.values.filter { !$0.live }.map(\.process)
+        stopped.insert(scope)
+        let processes = active.values.filter { !$0.live && $0.scope == scope }.map(\.process)
         condition.unlock()
         for process in processes { process.cancel() }
     }
@@ -85,16 +96,18 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
         while !active.isEmpty { condition.wait() }
         condition.unlock()
     }
-    private func register(_ process: Runner, live: Bool, command: String) throws -> UUID {
+    private func register(_ process: Runner, live: Bool, scope: UUID, command: String) throws
+        -> UUID
+    {
         condition.lock()
         defer { condition.unlock() }
-        guard !closing && (live || !stopRequested) else {
+        guard !closing && (live || !stopped.contains(scope)) else {
             throw EngineFailure(
                 command: command, status: 143, termination: closing ? .shutdown : .cancelled,
                 diagnostics: "", log: nil)
         }
         let id = UUID()
-        active[id] = Active(process: process, live: live)
+        active[id] = Active(process: process, live: live, scope: scope)
         return id
     }
     private func finished(_ id: UUID) {
@@ -106,17 +119,33 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
 
     /// View cancellation stops reads. Explicit stop/shutdown owns durable edits.
     private static let cancellableReads: Set<String> = [
-        "inventory", "status", "people", "suggest-people", "profile", "connected-profile",
-        "published-profile", "preview-context-discovery", "workflow-status", "pilot-status",
+        "inventory", "status", "people", "suggest-people", "pilot-status",
         "evidence", "visual-status", "sample-status", "inspect",
+        "published-dossier", "publication-evidence", "publication-source-evidence",
+        "extract-publication-source", "animal-model-status",
+        "map-work-status",
+        "publication-status",
+        "dossier-edit-context", "list-map-packs",
+        "analysis-assets-status", "animal-review", "animal-review-thumbnails",
     ]
     private static let independentCommands = cancellableReads.union([
-        "refine-people", "review-profile", "extract", "feedback", "undo", "exclude",
+        "refine-people", "extract", "feedback", "undo", "exclude",
+        "locate-publication-source",
+        "review-dossier", "import-map-pack", "remove-map-pack", "prepare-animal-model",
+        "install-analysis-assets", "animal-feedback", "export-dossier",
     ])
 
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void)
         async throws -> Data
     {
+        try await call(
+            scope: mainScope, workspace: workspace, arguments: arguments, onProgress: onProgress)
+    }
+
+    fileprivate func call(
+        scope: UUID, workspace: URL, arguments: [String],
+        onProgress: @escaping @Sendable (String) -> Void
+    ) async throws -> Data {
         guard let command = arguments.first else {
             throw EngineFailure(
                 command: "", status: 1, termination: .launch,
@@ -125,7 +154,7 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
         let live = Self.independentCommands.contains(command)
         let cancellable = Self.cancellableReads.contains(command)
         let process = Runner()
-        let id = try register(process, live: live, command: command)
+        let id = try register(process, live: live, scope: scope, command: command)
         defer { finished(id) }
         let executable = executable
         let log =
@@ -149,5 +178,23 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
                 diagnostics: result.stderr, log: log)
         }
         return result.stdout
+    }
+}
+
+/// One window's view of the shared engine: its own Stop/reset state, with
+/// processes still owned (and shut down) by the app-wide client.
+private final class EngineScope: EngineCalling, Sendable {
+    private let client: EngineClient
+    private let id = UUID()
+    init(client: EngineClient) { self.client = client }
+    func resetCancellation() { client.resetCancellation(scope: id) }
+    func cancel() { client.cancel(scope: id) }
+    func shutdown() async {}
+    func scoped() -> any EngineCalling { client.scoped() }
+    func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void)
+        async throws -> Data
+    {
+        try await client.call(
+            scope: id, workspace: workspace, arguments: arguments, onProgress: onProgress)
     }
 }

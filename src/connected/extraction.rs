@@ -609,65 +609,6 @@ pub fn checked_extraction(body: &Value, packet: &Packet) -> Result<Value> {
     Ok(result)
 }
 
-/// Forecast the actual pending model work; explicit-label packets take only CPU
-/// validation and must not be charged as full Gemma requests.
-pub fn remaining_model_requests(store: &Store) -> Result<usize> {
-    if crate::workflow::pipeline::reviewed(store)? {
-        let mut query = store.db.prepare(
-            "SELECT context FROM visual_jobs WHERE phase='profile-extract' AND (status IN ('done','blocked','invalid_input') OR attempts>=2)",
-        )?;
-        let settled = query
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        let excluded = crate::evidence::excluded(store)?;
-        let ocr = crate::verification::records(store)?;
-        let mut remaining = 0;
-        for packet in complete_packets(&ocr) {
-            if !excluded.contains(&packet.source)
-                && !settled.contains(&serde_json::to_string(&packet)?)
-                && checked_extraction(&json!({"facts":[]}), &packet)?["literal_only_eligible"]
-                    != true
-            {
-                remaining += 1;
-            }
-        }
-        return Ok(remaining);
-    }
-    let plan = saved(store)?;
-    let packets = if let Some(p) = &plan {
-        p.packets.clone()
-    } else {
-        complete_packets(&crate::verification::records(store)?)
-    };
-    let version = plan.as_ref().map(|p| id("extraction-plan", p));
-    let excluded = crate::evidence::excluded(store)?;
-    let mut remaining = 0;
-    for packet in &packets {
-        if excluded.contains(&packet.source) {
-            continue;
-        }
-        if let (Some(p), Some(version)) = (&plan, &version) {
-            let row: Option<(String, i64)> = store
-                .db
-                .query_row(
-                    "SELECT status,attempts FROM visual_jobs WHERE id=?",
-                    [job_id(p, version, packet)],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if row.is_some_and(|(s, n)| {
-                ["done", "blocked", "invalid_input"].contains(&s.as_str()) || n >= 2
-            }) {
-                continue;
-            }
-        }
-        if checked_extraction(&json!({"facts":[]}), packet)?["literal_only_eligible"] != true {
-            remaining += 1;
-        }
-    }
-    Ok(remaining)
-}
-
 fn routing_status(store: &Store, ocr: &BTreeMap<String, Value>, plan: &Plan) -> Result<Value> {
     let version = id("extraction-plan", plan);
     let excluded = crate::evidence::excluded(store)?;
@@ -872,38 +813,23 @@ pub fn run(
     model: &Path,
     mut progress: impl FnMut(Progress),
 ) -> Result<Value> {
-    let reviewed = crate::workflow::pipeline::reviewed(store)?;
-    let (pin, worker_digest, model_digest, input_limit) = if reviewed {
-        let pilot = crate::workflow::pipeline::saved(store)?.context("Missing reviewed pilot")?;
-        let pin = digest(
-            format!(
-                "{}/{}/{}",
-                pilot.version, pilot.inference_digest, pilot.model_digest
-            )
-            .as_bytes(),
-        );
-        (pin, pilot.inference_digest, pilot.model_digest, 8192)
-    } else {
-        let body = store
-            .get("visual_config")?
-            .context("Complete image observation first")?;
-        let config: visual::Config = serde_json::from_str(&body)?;
-        (
-            digest(body.as_bytes()),
-            config.worker_digest,
-            config.model_digest,
-            config.max_input_tokens,
+    let pilot = crate::workflow::pipeline::saved(store)?.context("Missing saved run")?;
+    let pin = digest(
+        format!(
+            "{}/{}/{}",
+            pilot.version, pilot.inference_digest, pilot.model_digest
         )
-    };
-    let review_ocr = if reviewed {
+        .as_bytes(),
+    );
+    let (worker_digest, model_digest, input_limit) =
+        (pilot.inference_digest, pilot.model_digest, 8192);
+    let review_ocr = {
         let excluded = crate::evidence::excluded(store)?;
         let ocr = crate::verification::records(store)?
             .into_iter()
             .filter(|(source, _)| !excluded.contains(source))
             .collect();
-        Some(complete_packets(&ocr))
-    } else {
-        None
+        complete_packets(&ocr)
     };
     if let Some(plan) = saved(store)? {
         ensure!(
@@ -911,11 +837,7 @@ pub fn run(
             "Extraction contract/config changed; previous attempts are preserved and cannot be reset"
         );
         let complete = status(store)?;
-        if terminal(&complete)
-            && review_ocr
-                .as_ref()
-                .is_none_or(|packets| &plan.packets == packets)
-        {
+        if terminal(&complete) && plan.packets == review_ocr {
             return Ok(complete);
         }
     }
@@ -942,16 +864,12 @@ pub fn run(
         .filter(|(k, _)| !excluded.contains(k))
         .collect();
     let existing = saved(store)?;
-    let plan = if let Some(plan) = existing.as_ref().filter(|p| {
-        review_ocr
-            .as_ref()
-            .is_none_or(|packets| &p.packets == packets)
-    }) {
+    let plan = if let Some(plan) = existing.as_ref().filter(|p| p.packets == review_ocr) {
         plan.clone()
     } else {
         let completing = crate::execution::enabled(store)?;
         let (packets, deferred_sources) = if completing {
-            (review_ocr.unwrap_or_else(|| complete_packets(&ocr)), vec![])
+            (review_ocr, vec![])
         } else {
             packets_v2(&ocr)
         };
@@ -982,7 +900,7 @@ pub fn run(
     for packet in &plan.packets {
         let job = job_id(&plan, &version, packet);
         let body = serde_json::to_string(packet)?;
-        if reviewed {
+        {
             let previous: Option<(String, i64)> = tx.query_row(
                 "SELECT id,attempts FROM visual_jobs WHERE phase='profile-extract' AND asset=? AND context=? AND status IN ('done','blocked','failed') ORDER BY (status='done') DESC,attempts DESC LIMIT 1",
                 params![packet.source,body], |r| Ok((r.get(0)?,r.get(1)?)),
@@ -999,9 +917,7 @@ pub fn run(
         }
         tx.execute("INSERT OR IGNORE INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES(?,?,'profile-extract',?,'queued',0,?)",params![job,packet.source,version,body])?;
     }
-    if reviewed {
-        tx.execute("UPDATE visual_jobs SET status='superseded' WHERE phase='profile-extract' AND version!=? AND status='queued'",[&version])?;
-    }
+    tx.execute("UPDATE visual_jobs SET status='superseded' WHERE phase='profile-extract' AND version!=? AND status='queued'",[&version])?;
     tx.set("connected_extraction_plan", &serde_json::to_string(&plan)?)?;
     tx.commit()?;
     crate::execution::recover_interrupted_jobs(

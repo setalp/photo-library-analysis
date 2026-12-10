@@ -57,6 +57,7 @@ for line in sys.stdin:
 fn packaged_image_probe_is_saved_once_and_failure_stops_before_import() {
     let root = tempfile::tempdir().unwrap();
     let (archive, native, inference, model) = fixture(root.path());
+    let assets = pipeline_fixture::analysis_assets(root.path());
     let mut store = Store::open(&root.path().join("run")).unwrap();
     let options = |archives, stop_after| Options {
         archives,
@@ -72,6 +73,7 @@ fn packaged_image_probe_is_saved_once_and_failure_stops_before_import() {
         &mut store,
         options(std::slice::from_ref(&archive), None),
         false,
+        Some(&assets),
         |_| {},
     )
     .unwrap_err();
@@ -117,6 +119,7 @@ fn packaged_image_probe_is_saved_once_and_failure_stops_before_import() {
     pipeline_fixture::run_confirming_fixture_review(
         &mut store,
         options(&[], Some("import")),
+        &assets,
         |_| {},
     )
     .unwrap();
@@ -124,7 +127,14 @@ fn packaged_image_probe_is_saved_once_and_failure_stops_before_import() {
         serde_json::from_str(&store.get("fresh_preflight").unwrap().unwrap()).unwrap();
     assert_eq!(preflight["image_runtime_check"]["state"], "passed");
     assert_eq!(preflight["image_runtime_check"]["peak_mlx_bytes"], 1234);
-    pipeline::run(&mut store, options(&[], Some("candidates")), false, |_| {}).unwrap();
+    pipeline::run(
+        &mut store,
+        options(&[], Some("candidates")),
+        false,
+        None,
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(
         fs::read_to_string(root.path().join("probe-count")).unwrap(),
         "probe\nprobe\n"
@@ -140,6 +150,7 @@ fn model_startup_failure_is_terminal_before_import_even_for_unattended_runs() {
     ] {
         let root = tempfile::tempdir().unwrap();
         let (archive, native, inference, model) = fixture(root.path());
+        let assets = pipeline_fixture::analysis_assets(root.path());
         fs::write(root.path().join(mode), "").unwrap();
         let mut store = Store::open(&root.path().join("run")).unwrap();
         let error = pipeline::run(
@@ -154,6 +165,7 @@ fn model_startup_failure_is_terminal_before_import_even_for_unattended_runs() {
                 stop_after: None,
             },
             false,
+            Some(&assets),
             |_| {},
         )
         .unwrap_err();

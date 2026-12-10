@@ -22,6 +22,21 @@ func prepareAtlasInput(_ request: Request, context: ModelContext) async throws -
             domain: "AtlasBatch", code: 2,
             userInfo: [NSLocalizedDescriptionKey: "Output limit must be 64...2048"])
     }
+    if let reasoning = request.reasoning {
+        guard request.image == nil, request.traceTokens != true,
+            Request.reasoningLimit(reasoning.profile) > 0,
+            reasoning.templateSHA256 == Request.reasoningTemplate,
+            reasoning.maxTokens > 0,
+            reasoning.maxTokens <= Request.reasoningLimit(reasoning.profile),
+            context.model is Gemma4Unified
+        else {
+            throw NSError(
+                domain: "AtlasReasoning", code: 2,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Unsupported reasoning profile, modality or budget"
+                ])
+        }
+    }
     var images: [UserInput.Image] = []
     if let path = request.image {
         guard
@@ -36,14 +51,223 @@ func prepareAtlasInput(_ request: Request, context: ModelContext) async throws -
     }
     let input = UserInput(
         chat: [.user(request.fullPrompt, images: images)], processing: .init(resize: nil),
-        additionalContext: ["enable_thinking": false])
-    let prepared = try await context.processor.prepare(input: input)
+        additionalContext: ["enable_thinking": request.reasoning != nil])
+    var prepared = try await context.processor.prepare(input: input)
+    if let reasoning = request.reasoning {
+        // The pinned Gemma template leaves an unprimed model turn when thinking
+        // is enabled. Prime its documented thought channel, never a JSON prefix.
+        let prefix = context.tokenizer.encode(text: "<|channel>thought\n", addSpecialTokens: false)
+        let prefixShape = prepared.text.tokens.ndim == 2 ? [1, prefix.count] : [prefix.count]
+        let tokens = concatenated(
+            [prepared.text.tokens, MLXArray(prefix).reshaped(prefixShape)], axis: -1)
+        let mask = prepared.text.mask.map {
+            concatenated([$0, MLXArray.ones(prefixShape, dtype: $0.dtype)], axis: -1)
+        }
+        prepared = LMInput(tokens: tokens, mask: mask)
+        guard prepared.text.tokens.size <= 6144,
+            prepared.text.tokens.size + reasoning.maxTokens + request.maxTokens <= 8192
+        else {
+            throw NSError(
+                domain: "AtlasReasoning", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Reasoning input/context budget exceeded"])
+        }
+    }
     guard prepared.text.tokens.size <= 8192 else {
         throw NSError(
             domain: "AtlasBatch", code: 3,
             userInfo: [NSLocalizedDescriptionKey: "Input exceeds 8192 tokens"])
     }
     return prepared
+}
+
+/// Stable machine-readable codes in worker replies. Messages are for people;
+/// the engine branches only on these codes.
+enum AtlasErrorCode {
+    static let inputTooLong = "input_too_long"
+
+    static func of(_ error: Error) -> String? {
+        let error = error as NSError
+        guard error.code == 3, ["AtlasBatch", "AtlasReasoning"].contains(error.domain) else {
+            return nil
+        }
+        return inputTooLong
+    }
+}
+
+// One synchronous cache from prefill through natural thought-channel closure
+// and JSON decoding. No reasoning text enters the response or diagnostic log.
+func reasoningDiagnostics(_ tokens: [Int]) -> [String: Any] {
+    // Aggregate repetition only: never serialize token IDs or decoded thoughts.
+    let width = 16
+    var grams: [[Int]: Int] = [:]
+    if tokens.count >= width {
+        for start in 0...(tokens.count - width) {
+            grams[Array(tokens[start..<(start + width)]), default: 0] += 1
+        }
+    }
+    let total = max(0, tokens.count - width + 1)
+    return [
+        "version": 1, "tokens": tokens.count, "unique_tokens": Set(tokens).count,
+        "repeated_16gram_fraction": total == 0 ? 0.0 : Double(total - grams.count) / Double(total),
+        "maximum_16gram_occurrences": grams.values.max() ?? 0,
+    ]
+}
+
+func observeReasoned(_ request: Request, context: ModelContext, tokenizer: GrammarTokenizer)
+    async throws -> [String: Any]
+{
+    let started = ProcessInfo.processInfo.systemUptime
+    let reasoning = request.reasoning!
+    var reasonCount = 0
+    var reasonTokens: [Int] = []
+    var answer: [Int] = []
+    var closed = false
+    var inputCount = 0
+    var reasoningSeconds = 0.0
+    var prefillSeconds = 0.0
+    var response: [String: Any] = [
+        "id": request.id, "reasoning_profile": reasoning.profile,
+        "reasoning_template_sha256": reasoning.templateSHA256,
+    ]
+    do {
+        let prepared = try await prepareAtlasInput(request, context: context)
+        inputCount = prepared.text.tokens.size
+        let inputTokens = prepared.text.tokens.asArray(Int32.self).map(Int.init)
+        let systemPrefix = context.tokenizer.encode(
+            text: "<bos><|turn>system\n<|think|>\n<turn|>\n", addSpecialTokens: false)
+        let thoughtSuffix = context.tokenizer.encode(
+            text: "<|turn>model\n<|channel>thought\n", addSpecialTokens: false)
+        response["reasoning_input_diagnostics"] = [
+            "system_thinking_prefix_matches": inputTokens.starts(with: systemPrefix),
+            "thought_suffix_matches": inputTokens.suffix(thoughtSuffix.count).elementsEqual(
+                thoughtSuffix),
+            "thinking_marker_count": inputTokens.filter {
+                $0 == context.tokenizer.convertTokenToId("<|think|>")
+            }.count,
+            "close_marker_count": inputTokens.filter {
+                $0 == context.tokenizer.convertTokenToId("<channel|>")
+            }.count,
+        ]
+        let sampled = reasoning.profile == Request.sampledReasoningProfile
+        var parameters = GenerateParameters(
+            maxTokens: request.maxTokens + reasoning.maxTokens,
+            temperature: sampled ? 1 : 0, topP: sampled ? 0.95 : 1,
+            topK: sampled ? 64 : 0, seed: 0)
+        let sampler = parameters.sampler()
+        response["reasoning_sampler"] =
+            sampled ? "temperature-1-top-p-0.95-top-k-64-seed-0" : "greedy"
+        parameters.prefill.stepSize = 128
+        let cache = try context.model.newCache(parameters: parameters)
+        var logits: MLXArray
+        switch try context.model.prepare(
+            prepared, cache: cache, state: nil, prefill: parameters.prefill)
+        {
+        case .logits(let output): logits = output.logits
+        case .tokens(let remaining):
+            logits = context.model(remaining.tokens.reshaped([1, -1]), cache: cache)
+        }
+        eval([logits] + cache.flatMap { $0.state })
+        prefillSeconds = ProcessInfo.processInfo.systemUptime - started
+        guard let close = context.tokenizer.convertTokenToId("<channel|>"),
+            let open = context.tokenizer.convertTokenToId("<|channel>"), close != open,
+            context.tokenizer.encode(text: "<channel|>", addSpecialTokens: false) == [close]
+        else {
+            throw NSError(
+                domain: "AtlasReasoning", code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Reasoning tokenizer protocol mismatch"])
+        }
+        var stops = context.configuration.eosTokenIds
+        if let eos = context.tokenizer.eosTokenId { stops.insert(eos) }
+        stops.formUnion(
+            context.configuration.extraEOSTokens.compactMap {
+                context.tokenizer.convertTokenToId($0)
+            })
+        let reasonStarted = ProcessInfo.processInfo.systemUptime
+        do {
+            defer { reasoningSeconds = ProcessInfo.processInfo.systemUptime - reasonStarted }
+            while reasonCount < reasoning.maxTokens {
+                let token = try autoreleasepool {
+                    let selected = sampler.sample(logits: logits[0..., -1, 0...])
+                    eval(selected)
+                    let token = selected.item(Int.self)
+                    reasonCount += 1
+                    reasonTokens.append(token)
+                    guard !stops.contains(token), token != open else {
+                        throw NSError(
+                            domain: "AtlasReasoning", code: 5,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "Reasoning ended before a valid channel close"
+                            ])
+                    }
+                    logits = context.model(MLXArray([Int32(token)]).reshaped([1, 1]), cache: cache)
+                    eval([logits] + cache.flatMap { $0.state })
+                    return token
+                }
+                if token == close {
+                    closed = true
+                    break
+                }
+            }
+        }
+        guard closed else {
+            throw NSError(
+                domain: "AtlasReasoning", code: 6,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Reasoning token budget exhausted before natural close"
+                ])
+        }
+        let grammar = try GrammarConstraint(
+            tokenizer: tokenizer, jsonSchema: request.schema,
+            fastForward: false, hostTokenizer: context.tokenizer)
+        while answer.count < request.maxTokens {
+            let finished = try autoreleasepool {
+                guard
+                    let token = try constrainedToken(
+                        logits[0..., -1, 0...], grammar: grammar,
+                        vocabularySize: tokenizer.vocabSize), !stops.contains(token)
+                else { return true }
+                answer.append(token)
+                logits = context.model(MLXArray([Int32(token)]).reshaped([1, 1]), cache: cache)
+                eval([logits] + cache.flatMap { $0.state })
+                return false
+            }
+            if finished { break }
+        }
+        guard answer.count < request.maxTokens else {
+            throw NSError(
+                domain: "AtlasReasoning", code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "Output token budget exhausted"])
+        }
+        let text = context.tokenizer.decode(tokenIds: answer)
+        guard let body = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        else {
+            throw NSError(
+                domain: "AtlasReasoning", code: 8,
+                userInfo: [NSLocalizedDescriptionKey: "Incomplete or invalid constrained output"])
+        }
+        response["body"] = body
+    } catch {
+        response["error"] = error.localizedDescription
+        response["phase"] = closed ? "answer" : "reasoning"
+    }
+    response["input_tokens"] = inputCount
+    response["output_tokens"] = answer.count
+    response["reasoning_tokens"] = reasonCount
+    response["reasoning_diagnostics"] = reasoningDiagnostics(reasonTokens)
+    response["reasoning_modality_marker_count"] =
+        reasonTokens.filter {
+            $0 == context.tokenizer.convertTokenToId("<audio|>")
+                || $0 == context.tokenizer.convertTokenToId("<image|>")
+        }.count
+    response["total_generated_tokens"] = reasonCount + answer.count
+    response["reasoning_closed"] = closed
+    response["reasoning_seconds"] = reasoningSeconds
+    response["prefill_seconds"] = prefillSeconds
+    response["seconds"] = ProcessInfo.processInfo.systemUptime - started
+    response["peak_mlx_bytes"] = Memory.peakMemory
+    return response
 }
 
 private func constrainedToken(_ logits: MLXArray, grammar: GrammarConstraint, vocabularySize: Int)

@@ -234,22 +234,15 @@ fn feedback_changes_follow_the_callers_transaction() {
         let tx = store.edit().unwrap();
         tx.append_feedback("name", &json!({"person":"fixture", "name":"Example"}))
             .unwrap();
-        tx.save_profile_reviews(&[json!({"seq":1, "action":"confirm"})])
-            .unwrap();
         assert_eq!(store.feedback_rows().unwrap().len(), 1);
-        assert_eq!(store.profile_reviews().unwrap().len(), 1);
         // Dropping a session rolls back every repository mutation together.
     }
     assert!(store.feedback_rows().unwrap().is_empty());
-    assert!(store.profile_reviews().unwrap().is_empty());
     let tx = store.edit().unwrap();
     tx.append_feedback("name", &json!({"person":"fixture", "name":"Example"}))
         .unwrap();
-    tx.save_profile_reviews(&[json!({"seq":1, "action":"confirm"})])
-        .unwrap();
     tx.commit().unwrap();
     assert_eq!(store.feedback_rows().unwrap().len(), 1);
-    assert_eq!(store.profile_reviews().unwrap().len(), 1);
 }
 
 #[test]
@@ -265,18 +258,10 @@ fn inference_repositories_compose_without_nested_transactions() {
             .unwrap();
         tx.save_inference_result("job", Ok(json!({"value":"kept"})))
             .unwrap();
-        assert_eq!(
-            store.completed_jobs("observe", None, false).unwrap().len(),
-            1
-        );
+        assert_eq!(store.completed_jobs("observe", None).unwrap().len(), 1);
         tx.rollback().unwrap();
     }
-    assert!(
-        store
-            .completed_jobs("observe", None, false)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store.completed_jobs("observe", None).unwrap().is_empty());
     let attempts: i64 = store
         .snapshot()
         .unwrap()
@@ -289,12 +274,13 @@ fn inference_repositories_compose_without_nested_transactions() {
     tx.save_inference_result("job", Ok(json!({"value":"kept"})))
         .unwrap();
     tx.commit().unwrap();
-    assert_eq!(
-        store.completed_jobs("observe", None, true).unwrap()[0]
-            .raw
-            .as_deref(),
-        Some(r#"{"body":{"value":"kept"}}"#)
-    );
+    let raw: Option<String> = store
+        .db
+        .query_row("SELECT raw FROM visual_jobs WHERE id='job'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(raw.as_deref(), Some(r#"{"body":{"value":"kept"}}"#));
 }
 
 #[test]

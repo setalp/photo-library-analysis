@@ -231,99 +231,20 @@ for line in sys.stdin:
     };
     s.set("visual_config", &serde_json::to_string(&config).unwrap())
         .unwrap();
-    (dir, s, worker, model)
-}
-
-#[test]
-fn document_holdout_uses_current_plan_and_ocr_through_the_production_engine() {
-    let (_dir, s, worker, model) = extraction_fixture(1, false);
-    let mut inventory = s.inventory().unwrap();
-    inventory.assets[0]
-        .copies
-        .push(library_atlas::model::Occurrence {
-            archive: "fixture".into(),
-            member: "qualification.png".into(),
-            index: 0,
-            bytes: 0,
-        });
-    s.seed(
-        "UPDATE snapshots SET body=? WHERE id='fixture'",
-        [serde_json::to_string(&inventory).unwrap()],
-    )
-    .unwrap();
-    s.seed(
-        "UPDATE observations SET body=? WHERE stage='ocr'",
-        [
-            json!({"ocr":[{"text":"Qualification awarded: Master of Arts", "confidence":0.99}]})
-                .to_string(),
-        ],
-    )
-    .unwrap();
-    let result = extraction::run(&s, &worker, &model, |_| {}).unwrap();
-    assert_eq!(result["successful"], 1);
+    // Document extraction pins its worker and model through the saved run plan.
     s.set(
         "fresh_pipeline",
         &json!({
-            "version":library_atlas::workflow::pipeline::REVIEWED_VERSION,
-            "archives":[], "percent":1, "native_digest":"fixture", "inference_digest":"fixture",
-            "model_digest":"fixture", "forecast":{}, "stage":"finished", "state":"complete",
+            "version":library_atlas::workflow::pipeline::RUN_VERSION,
+            "archives":[], "percent":1, "native_digest":"fixture",
+            "inference_digest":config.worker_digest, "model_digest":config.model_digest,
+            "forecast":{}, "stage":"documents", "state":"running",
             "started_ms":0, "updated_ms":0, "completed":[], "outcomes":{}
         })
         .to_string(),
     )
     .unwrap();
-    let expectations = s.root.join("expectations.json");
-    std::fs::write(&expectations, json!({"scope":"Synthetic current-evidence regression", "cases":[{
-        "image":"qualification.png", "expected":[{"kind":"education", "value":"Master of Arts", "subject":""}],
-        "expected_no_facts":false, "forbid_fact_kinds":[]
-    }]}).to_string()).unwrap();
-    let audit = |passed: bool| {
-        let output = std::process::Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/native/check_document_holdout.py"
-            ))
-            .arg(&s.root)
-            .arg("--expectations")
-            .arg(&expectations)
-            .arg("--engine")
-            .arg(env!("CARGO_BIN_EXE_library-atlas"))
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(if passed { 0 } else { 1 }),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["passed"], passed);
-        assert_eq!(report["checks"][0]["passed"], passed);
-    };
-    audit(true);
-
-    // A successful historical job must not satisfy the active plan's expectation.
-    s.seed(
-        "UPDATE visual_jobs SET version='obsolete' WHERE phase='profile-extract'",
-        [],
-    )
-    .unwrap();
-    audit(false);
-    s.seed(
-        "UPDATE visual_jobs SET version=? WHERE phase='profile-extract'",
-        [result["version"].as_str().unwrap()],
-    )
-    .unwrap();
-    // Even a current-version result is unusable after its OCR fingerprint changes.
-    s.seed(
-        "UPDATE observations SET body=? WHERE stage='ocr'",
-        [
-            json!({"ocr":[{"text":"Qualification awarded: Master of Arts", "confidence":0.5}]})
-                .to_string(),
-        ],
-    )
-    .unwrap();
-    audit(false);
+    (dir, s, worker, model)
 }
 
 #[test]

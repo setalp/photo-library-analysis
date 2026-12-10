@@ -2,6 +2,10 @@
 set -eu
 atlas_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$atlas_root"
+if [ -z "${ATLAS_PREPARED_ASSETS:-}" ] && [ "${ATLAS_DIAGNOSTIC_BUILD:-0}" != 1 ]; then
+    echo 'Normal builds require ATLAS_PREPARED_ASSETS; ATLAS_DIAGNOSTIC_BUILD=1 permits a diagnostic app without automatic asset setup.' >&2
+    exit 2
+fi
 python3 scripts/build/toolchain.py
 export MACOSX_DEPLOYMENT_TARGET=15.0
 case "${1:-}" in
@@ -10,6 +14,7 @@ case "${1:-}" in
     python3 scripts/build/dependencies.py
     sh scripts/build/native.sh
     python3 scripts/build/inference.py
+    python3 scripts/build/maps.py build
     ;;
   --desktop-only)
     # Preserve exact worker bytes for an in-progress run when only UI code changed.
@@ -33,8 +38,13 @@ python3 scripts/build/verify_engine.py \
   --engine "$atlas_app/Contents/Resources/Engine/library-atlas" \
   --output "$atlas_app/Contents/Resources/Engine/engine-build.json"
 python3 scripts/build/artifacts.py copy --directory "$atlas_app/Contents/Resources/Engine"
+python3 scripts/build/maps.py copy --directory "$atlas_app/Contents/Resources/Engine"
+python3 scripts/build/regional_assets.py bundle --engine "$atlas_app/Contents/Resources/Engine/library-atlas"
 cp contracts/development-model.json "$atlas_app/Contents/Resources/Engine/development-model.json"
 python3 scripts/build/licenses.py "$atlas_app/Contents/Resources/ThirdPartyLicenses"
+python3 scripts/build/analysis_assets.py bundle \
+  --resources "$atlas_app/Contents/Resources" \
+  --engine "$atlas_app/Contents/Resources/Engine/library-atlas"
 python3 scripts/build/swift_runtime.py embed "$atlas_app/Contents/MacOS/LibraryAtlas" "$atlas_app/Contents/Frameworks" \
   --manifest "$atlas_app/Contents/Resources/swift-runtime.json"
 codesign --force --sign - "$atlas_app"

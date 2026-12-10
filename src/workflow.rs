@@ -1,19 +1,12 @@
-//! Frozen context policy for new runs and resumable final profile stages.
-use crate::{
-    connected, grounding,
-    model::{Progress, digest},
-    store::Store,
-};
+//! Observation contract (prompt, schema, validation) and the run pipeline.
+use crate::{connected, grounding, model::digest, store::Store};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const VERSION: &str = "atlas-context-workflow-2";
 pub mod coverage;
+pub mod eta;
 mod observation_recovery;
 pub mod pipeline;
 pub(crate) mod preview;
@@ -86,9 +79,6 @@ pub(crate) fn document_clues(
     ocr: &BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Vec<Value>>> {
     let mut out = BTreeMap::<String, Vec<Value>>::new();
-    if !pipeline::reviewed(store)? {
-        return Ok(out);
-    }
     for fact in connected::extraction::records(store, ocr)? {
         if matches!(fact.kind.as_str(), "event" | "education" | "employment") {
             let rows = out.entry(fact.source).or_default();
@@ -106,40 +96,39 @@ pub(crate) fn add_document_clues(context: &mut Value, clues: Option<&Vec<Value>>
     }
 }
 
-pub fn observation_schema(store: &Store, context: &Value) -> Result<Value> {
+pub fn observation_schema(context: &Value) -> Result<Value> {
     let mut schema = crate::context_observation::schema(context)?;
-    if pipeline::reviewed(store)? {
-        let faces: Vec<_> = context["face_aliases"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(id, _)| json!(id))
-            .collect();
-        let field = |ordinary: bool| {
-            if !ordinary || faces.is_empty() {
-                return json!({"type":"array","items":{"type":"object"},"maxItems":0});
-            }
-            let mut partners = faces.clone();
-            partners.push(Value::Null);
-            let short = json!({"type":"string","maxLength":90});
-            json!({"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,
-                "required":["face_id","clothing","action","expression","interaction","with_face_id"],
-                "properties":{"face_id":{"enum":faces},"clothing":short,"action":short,
-                "expression":short,"interaction":short,"with_face_id":{"enum":partners}}}})
-        };
-        let add = |schema: &mut Value, ordinary| {
-            schema["properties"]["person_observations"] = field(ordinary);
-            schema["required"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!("person_observations"));
-        };
-        add(&mut schema, true);
-        for branch in schema["anyOf"].as_array_mut().unwrap() {
-            let ordinary = branch["properties"]["medium"]["enum"] == json!(["photograph"]);
-            add(branch, ordinary);
+    let faces: Vec<_> = context["face_aliases"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(id, _)| json!(id))
+        .collect();
+    let field = |ordinary: bool| {
+        if !ordinary || faces.is_empty() {
+            return json!({"type":"array","items":{"type":"object"},"maxItems":0});
         }
+        let mut partners = faces.clone();
+        partners.push(Value::Null);
+        let short = json!({"type":"string","maxLength":90});
+        json!({"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,
+            "required":["face_id","clothing","action","expression","interaction","with_face_id"],
+            "properties":{"face_id":{"enum":faces},"clothing":short,"action":short,
+            "expression":short,"interaction":short,"with_face_id":{"enum":partners}}}})
+    };
+    let add = |schema: &mut Value, ordinary| {
+        schema["properties"]["person_observations"] = field(ordinary);
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("person_observations"));
+    };
+    add(&mut schema, true);
+    for branch in schema["anyOf"].as_array_mut().unwrap() {
+        let ordinary = branch["properties"]["medium"]["enum"] == json!(["photograph"]);
+        add(branch, ordinary);
     }
+    crate::animals::scene::extend_schema(context, &mut schema)?;
     Ok(schema)
 }
 
@@ -148,30 +137,32 @@ pub fn validate_observation(
     body: &Value,
     context: &Value,
 ) -> Result<grounding::Grounded> {
-    if pipeline::reviewed(store)? && crate::execution::unattended(store)? {
+    if crate::execution::unattended(store)? {
         return observation_recovery::validate(body, context);
     }
-    if pipeline::reviewed(store)? {
-        ensure!(
-            body["person_observations"].is_array(),
-            "Missing person observations"
-        );
-    }
+    let original = body;
+    let stripped = crate::animals::scene::strip_body(body, context)?;
+    let body = &stripped;
+    ensure!(
+        body["person_observations"].is_array(),
+        "Missing person observations"
+    );
     ensure!(
         body.get("scene_context").is_some_and(Value::is_object),
         "The observation contract requires scene_context"
     );
-    grounding::validate(body, context)
+    let mut grounded = grounding::validate(body, context)?;
+    crate::animals::scene::validate_into(original, context, &mut grounded)?;
+    Ok(grounded)
 }
 
 pub fn observation_contract(store: &Store) -> Result<String> {
     let mut contract = crate::context_observation::contract();
-    if pipeline::reviewed(store)? {
-        contract = digest(format!("{contract};reviewed-people-1;{PEOPLE_PROMPT}").as_bytes());
-        if crate::execution::unattended(store)? {
-            contract = digest(format!("{contract};section-recovery-1").as_bytes());
-        }
+    contract = digest(format!("{contract};reviewed-people-1;{PEOPLE_PROMPT}").as_bytes());
+    if crate::execution::unattended(store)? {
+        contract = digest(format!("{contract};section-recovery-1").as_bytes());
     }
+    contract = crate::animals::scene::contract(&contract);
     Ok(if crate::execution::enabled(store)? {
         digest(format!("{contract};image-ocr-preview-1024-bytes-1").as_bytes())
     } else {
@@ -209,68 +200,11 @@ pub fn image_context(store: &Store, faces: &[crate::scouting::Face], ocr: &Value
     Ok(context)
 }
 
-pub fn observation_prompt(store: &Store, context: &Value) -> Result<String> {
-    let prompt = crate::context_observation::prompt(context)?;
-    Ok(if pipeline::reviewed(store)? {
-        format!("{prompt}\n{PEOPLE_PROMPT}")
-    } else {
-        prompt
-    })
-}
-
-pub fn status(store: &Store) -> Result<Value> {
-    Ok(json!({"policy":VERSION,
-        "checkpoint":store.get("connected_workflow_checkpoint")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,
-        "discovery":connected::discovery::status(store)?, "extraction":connected::extraction::status(store)?}))
-}
-
-fn checkpoint(store: &Store, stage: &str) -> Result<()> {
-    store.write(|tx| {
-        tx.set(
-            "connected_workflow_checkpoint",
-            &json!({"version":VERSION,"stage":stage}).to_string(),
-        )
-    })
-}
-
-fn upstream_complete(store: &Store) -> Result<bool> {
-    let visual = crate::visual::status(store)?;
-    let Some(plan) = store.get("reconciliation_plan")? else {
-        return Ok(false);
-    };
-    let plan: Value = serde_json::from_str(&plan)?;
-    Ok(visual["successful"] == visual["active"]
-        && plan["revision"] == crate::reconcile::input_revision(store)?
-        && plan["version"] == crate::reconcile::contract_version()
-        && plan["packets"].as_array().is_some_and(|p| {
-            p.len() == crate::reconcile::records(store).map_or(usize::MAX, |r| r.len())
-        }))
-}
-
-/// Each constituent stage owns its frozen plan, bounded requests and ledger.
-/// Re-entry never resets allowances or repeats successful image analysis.
-pub fn finish(
-    store: &Store,
-    native: &Path,
-    inference: &Path,
-    model: &Path,
-    mut progress: impl FnMut(Progress),
-) -> Result<Value> {
-    checkpoint(store, "context")?;
-    let discovery = connected::discovery::run(store, native, inference, model, &mut progress)?;
-    // Publish useful context even if later document extraction cannot complete.
-    connected::export(store)?;
-    checkpoint(store, "documents")?;
-    let extraction = connected::extraction::run(store, inference, model, &mut progress)?;
-    checkpoint(store, "export")?;
-    let export = connected::export(store)?;
-    let stage = if discovery["state"] == "complete" && extraction["state"] == "complete" {
-        "complete"
-    } else {
-        "partial"
-    };
-    checkpoint(store, stage)?;
-    Ok(
-        json!({"state":stage,"upstream_complete":upstream_complete(store)?,"discovery":discovery,"extraction":extraction,"export":export}),
-    )
+pub fn observation_prompt(context: &Value) -> Result<String> {
+    let prompt = format!(
+        "{}{}",
+        crate::context_observation::prompt(context)?,
+        crate::animals::scene::prompt(context)
+    );
+    Ok(format!("{prompt}\n{PEOPLE_PROMPT}"))
 }

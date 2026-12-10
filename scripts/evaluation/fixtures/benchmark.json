@@ -1,0 +1,169 @@
+{
+  "annotation_provenance": "Authored fictional contract cases",
+  "benchmark_id": "fictional-contract-1",
+  "data_class": "fictional",
+  "libraries": [
+    {
+      "entities": [
+        {
+          "kind": "person",
+          "occurrences": [
+            {
+              "region": [
+                0,
+                0,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+            },
+            {
+              "region": [
+                0,
+                0,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c4d5e43574893c3cc3d4baba65589248479a9fbfaf1f608eb1541ec0c6fe636f"
+            },
+            {
+              "region": [
+                0,
+                0,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "992f4eb241ee6eefe4928025a2747db08b919834c93c5f5741725fa26b633841"
+            }
+          ],
+          "truth_id": "truth-a"
+        },
+        {
+          "kind": "person",
+          "occurrences": [
+            {
+              "region": [
+                0.5,
+                0.5,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+            },
+            {
+              "region": [
+                0.5,
+                0.5,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c4d5e43574893c3cc3d4baba65589248479a9fbfaf1f608eb1541ec0c6fe636f"
+            },
+            {
+              "region": [
+                0.5,
+                0.5,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "992f4eb241ee6eefe4928025a2747db08b919834c93c5f5741725fa26b633841"
+            }
+          ],
+          "truth_id": "truth-b"
+        }
+      ],
+      "household_id": "fictional-household",
+      "id": "library",
+      "opportunities": [
+        {
+          "annotation_provenance": "Fictional engine regression, not a real family",
+          "directed": true,
+          "domain": "relationships",
+          "explicit": true,
+          "id": "parent",
+          "observability": "in_library",
+          "period": {
+            "end": null,
+            "precision": "unknown",
+            "start": null
+          },
+          "question_id": "relationship-a-b",
+          "slot": "kinship",
+          "source_evidence_complete": true,
+          "source_sha256s": [
+            "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+          ],
+          "subjects": [
+            "truth-a",
+            "truth-b"
+          ],
+          "tolerance": {
+            "date_days": 0,
+            "geographic_granularity": [],
+            "predicates": [
+              "parent_of"
+            ]
+          },
+          "truth_status": "known",
+          "values": [
+            null
+          ]
+        }
+      ],
+      "origin_id": "fictional-origin",
+      "sources": [
+        {
+          "copy_group": "copy0",
+          "episode_group": "episode0",
+          "path": "source0",
+          "sha256": "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+        },
+        {
+          "copy_group": "copy1",
+          "episode_group": "episode1",
+          "path": "source1",
+          "sha256": "c4d5e43574893c3cc3d4baba65589248479a9fbfaf1f608eb1541ec0c6fe636f"
+        },
+        {
+          "copy_group": "copy2",
+          "episode_group": "episode2",
+          "path": "source2",
+          "sha256": "992f4eb241ee6eefe4928025a2747db08b919834c93c5f5741725fa26b633841"
+        }
+      ],
+      "split": "development"
+    }
+  ],
+  "rules": {
+    "alignment": "greedy_iou_majority_v1",
+    "bootstrap_resamples": 10000,
+    "bootstrap_seed": 20261205,
+    "confidence_interval": 0.95,
+    "domain_weights": {
+      "animals": 1,
+      "dates": 1,
+      "education": 1,
+      "employment": 1,
+      "identity": 1,
+      "places": 1,
+      "relationships": 1,
+      "travel": 1
+    },
+    "minimum_acceptance_households": 5,
+    "minimum_opportunities_per_domain": 20,
+    "model_efficiency_max_overall_loss": 0.01,
+    "model_efficiency_runtime_reduction": 0.2,
+    "model_max_domain_loss": 0.02,
+    "model_quality_recall_gain": 0.05,
+    "novel_claims": "blinded_audit_required_no_automatic_credit",
+    "region_iou": 0.5,
+    "status": "provisional_product_targets_not_empirically_validated",
+    "system_f2_gain": 0.05,
+    "system_inferred_precision_floor": 0.7,
+    "system_max_domain_f2_loss": 0.02,
+    "system_recall_gain": 0.05,
+    "unknown_truth": "excluded_and_reported",
+    "version": "atlas-predictive-scoring-1"
+  },
+  "schema_version": "atlas-predictive-benchmark-1"
+}

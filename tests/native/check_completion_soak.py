@@ -6,6 +6,7 @@ import argparse, hashlib, json, os, signal, sqlite3, struct, subprocess, time, z
 from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--model',type=Path,required=True)
+p.add_argument('--analysis-assets',type=Path,help='Prepared shared assets; required unless --resume-work is given')
 p.add_argument('--images',type=Path,required=True)
 p.add_argument('--output',type=Path,required=True)
 p.add_argument('--copies',type=int,default=5)
@@ -52,7 +53,8 @@ if not a.resume_work:
 work=a.resume_work or a.output/'run'
 engine=root/'target/release/library-atlas'
 resume_command=[str(engine),'--work',str(work),'run-pilot','--percent',str(a.percent),'--native-worker',str(root/'.local/bin/AtlasNative'),'--inference-worker',str(root/'.local/bin/AtlasInference'),'--model',str(a.model)]
-command=resume_command+([] if a.resume_work else [str(archive)])
+if not a.resume_work and not a.analysis_assets:p.error('--analysis-assets is required for a fresh run')
+command=resume_command+([] if a.resume_work else ['--analysis-assets',str(a.analysis_assets.resolve()),str(archive)])
 manifest={'resumed_workspace':str(a.resume_work) if a.resume_work else None,'started':time.time(),'images':images,'repetitions':a.copies,'percent':a.percent,'note':'Repeated public fixtures exercise timing, memory and recovery, not independent accuracy. All selected photos run through the primary controller.','engine_sha256':hashlib.sha256(engine.read_bytes()).hexdigest(),'inference_sha256':hashlib.sha256((root/'.local/bin/AtlasInference').read_bytes()).hexdigest()}
 manifest['per_image_repetitions']={name:1 if name in once else a.copies for name in images}
 manifest['photos']=photo_count

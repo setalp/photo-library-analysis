@@ -2,6 +2,7 @@ import Foundation
 
 enum PipelineStage: String, Codable, Sendable {
     case `import` = "import"
+    case regionalAssets = "regional_assets"
     case candidates = "candidates"
     case scoutBootstrap = "scout_bootstrap"
     case expandProbes = "expand_probes"
@@ -44,9 +45,12 @@ struct PipelineStatus: Decodable, Sendable {
     let identityReviewReady: Bool?
     let resumable: Bool?
     let remainingEstimateSeconds: Double?
+    let remainingEstimateKind: String?
+    let estimateBasis: String?
     let plan: Plan?
 
     struct Plan: Decodable, Sendable {
+        let version: String?
         let state: RunState
         let stage: PipelineStage
         let percent: Double

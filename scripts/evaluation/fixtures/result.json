@@ -1,0 +1,114 @@
+{
+  "experiment_sha256": "93c6f92128547352cd56b4d7f5f13f33fec1e1aa0df8e73d963005d3efe9bee4",
+  "libraries": [
+    {
+      "attempt_outcomes": [],
+      "audits": [],
+      "cancellation_resume": null,
+      "entities": [
+        {
+          "id": "runtime-a",
+          "kind": "person",
+          "occurrences": [
+            {
+              "region": [
+                0,
+                0,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+            },
+            {
+              "region": [
+                0,
+                0,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c4d5e43574893c3cc3d4baba65589248479a9fbfaf1f608eb1541ec0c6fe636f"
+            },
+            {
+              "region": [
+                0,
+                0,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "992f4eb241ee6eefe4928025a2747db08b919834c93c5f5741725fa26b633841"
+            }
+          ]
+        },
+        {
+          "id": "runtime-b",
+          "kind": "person",
+          "occurrences": [
+            {
+              "region": [
+                0.5,
+                0.5,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+            },
+            {
+              "region": [
+                0.5,
+                0.5,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "c4d5e43574893c3cc3d4baba65589248479a9fbfaf1f608eb1541ec0c6fe636f"
+            },
+            {
+              "region": [
+                0.5,
+                0.5,
+                0.4,
+                0.4
+              ],
+              "source_sha256": "992f4eb241ee6eefe4928025a2747db08b919834c93c5f5741725fa26b633841"
+            }
+          ]
+        }
+      ],
+      "library_id": "library",
+      "metrics": {
+        "cold_seconds": null,
+        "elapsed_seconds": 10,
+        "peak_aggregate_memory_bytes": null,
+        "startup_seconds": null,
+        "swap_growth_bytes": null,
+        "warm_seconds": null
+      },
+      "outcome": "complete",
+      "predictions": [
+        {
+          "directed": true,
+          "domain": "relationships",
+          "id": "prediction",
+          "leading": true,
+          "period": {
+            "end": null,
+            "precision": "unknown",
+            "start": null
+          },
+          "predicate": "parent_of",
+          "rank": 1,
+          "slot": "kinship",
+          "source_sha256s": [
+            "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+          ],
+          "subjects": [
+            "runtime-a",
+            "runtime-b"
+          ],
+          "value": null
+        }
+      ],
+      "publication_revision": "fictional-publication"
+    }
+  ],
+  "schema_version": "atlas-predictive-result-1"
+}

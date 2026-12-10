@@ -11,6 +11,7 @@ mod scout_selection;
 use scout_selection::{Events, FACE_DAY_LIMIT};
 
 const BOOTSTRAP_VERSION: &str = "atlas-native-bootstrap-4";
+const ANIMAL_BOOTSTRAP_VERSION: &str = "atlas-native-bootstrap-animals-1";
 
 #[derive(Serialize, Deserialize)]
 struct Bootstrap {
@@ -38,6 +39,8 @@ pub struct CandidatePlan {
     pub reserve: Vec<String>,
     pub faces: Vec<String>,
     pub ocr: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animals: Vec<String>,
     pub uncovered_strata: Vec<String>,
     pub validation: String,
 }
@@ -285,6 +288,7 @@ pub fn candidates(
         reserve,
         faces,
         ocr,
+        animals: Vec::new(),
         uncovered_strata: all.difference(&covered).cloned().collect(),
         validation: "Development policy; candidate-width and held-out quality gates remain open"
             .into(),
@@ -352,10 +356,16 @@ pub fn candidates_for_store(
     face_multiplier: usize,
     ocr_multiplier: usize,
 ) -> Result<CandidatePlan> {
+    let automatic = crate::animals::enabled(store)?;
+    let bootstrap_version = if automatic {
+        ANIMAL_BOOTSTRAP_VERSION
+    } else {
+        BOOTSTRAP_VERSION
+    };
     if let Some(body) = store.get("native_bootstrap_plan")? {
         let frozen: Bootstrap = serde_json::from_str(&body)?;
         ensure!(
-            (frozen.version == BOOTSTRAP_VERSION || frozen.completed_plan.is_some())
+            (frozen.version == bootstrap_version || frozen.completed_plan.is_some())
                 && frozen.initial.snapshot == inv.snapshot
                 && frozen.initial.percent == percent
                 && frozen.initial.seed == seed
@@ -394,13 +404,21 @@ pub fn candidates_for_store(
     let strata: BTreeSet<_> = assets.iter().map(|a| key(a)).collect();
     plan.uncovered_strata = strata.difference(&covered).cloned().collect();
     plan.ocr = events.ocr(&assets, seed, &plan.reserve, plan.target.min(ocr_cap));
-    plan.version = "atlas-candidates-context-4".into();
+    plan.version = if automatic {
+        "atlas-candidates-animals-1"
+    } else {
+        "atlas-candidates-context-4"
+    }
+    .into();
+    if automatic {
+        plan.animals = interleave(vec![plan.faces.clone(), plan.reserve.clone()]);
+    }
     plan.validation = "First native tranche spreads face scouting across events and gives OCR a separate text-priority queue.".into();
     store.write(|tx| {
         tx.set(
             "native_bootstrap_plan",
             &serde_json::to_string(&Bootstrap {
-                version: BOOTSTRAP_VERSION.into(),
+                version: bootstrap_version.into(),
                 initial: plan.clone(),
                 face_cap,
                 ocr_cap,
@@ -425,7 +443,8 @@ pub fn complete_bootstrap(store: &Store) -> Result<Value> {
         return Ok(json!({"state":"complete","candidate_plan":id}));
     }
     ensure!(
-        frozen.version == BOOTSTRAP_VERSION,
+        frozen.version == BOOTSTRAP_VERSION
+            || (frozen.version == ANIMAL_BOOTSTRAP_VERSION && crate::animals::enabled(store)?),
         "This candidate plan needs the app build that started scouting"
     );
     // Read the first tranche and commit the resulting plan in one snapshot.
@@ -437,6 +456,7 @@ pub fn complete_bootstrap(store: &Store) -> Result<Value> {
     for (stage, ids) in [
         ("faces", &frozen.initial.faces),
         ("ocr", &frozen.initial.ocr),
+        ("animals", &frozen.initial.animals),
     ] {
         for source in ids {
             let ready:i64=store.db.query_row("SELECT count(*) FROM observations WHERE asset=? AND stage=? AND (status IN ('done','blocked') OR (status='failed' AND attempts>=2))",rusqlite::params![source,stage],|r|r.get(0))?;
@@ -460,7 +480,7 @@ pub fn complete_bootstrap(store: &Store) -> Result<Value> {
     let events = Events::new(&assets);
     let ranked = reviewed_order(&assets, &frozen.initial.seed);
     let mut plan = frozen.initial.clone();
-    let follow_up_allowance = (frozen.face_cap - plan.faces.len()) / 5;
+    let follow_up_allowance = frozen.face_cap.saturating_sub(plan.faces.len()) / 5;
     if follow_up_allowance > 0 {
         let units = crate::evidence_units::build(&inv);
         let people = crate::scouting::people(store)?;
@@ -471,7 +491,11 @@ pub fn complete_bootstrap(store: &Store) -> Result<Value> {
             &units,
             follow_up_allowance,
         ));
-        plan.faces = events.face_fill(&ranked, &plan.faces, frozen.face_cap - follow_up_allowance);
+        plan.faces = events.face_fill(
+            &ranked,
+            &plan.faces,
+            frozen.face_cap.saturating_sub(follow_up_allowance),
+        );
         let nearby = events.cross_day_faces(ranked.iter().cloned(), &people, &units);
         plan.faces = fill(
             &plan.faces,
@@ -483,6 +507,13 @@ pub fn complete_bootstrap(store: &Store) -> Result<Value> {
         plan.faces = events.face_fill(&ranked, &plan.faces, frozen.face_cap);
     }
     plan.ocr = events.ocr(&assets, &plan.seed, &plan.ocr, frozen.ocr_cap);
+    if frozen.version == ANIMAL_BOOTSTRAP_VERSION {
+        plan.animals = interleave(vec![plan.faces.clone(), plan.reserve.clone()]);
+        ensure!(
+            plan.animals.len() <= frozen.face_cap,
+            "Animal scouting exceeded frozen face-source cap"
+        );
+    }
     plan.validation = "Second native tranche covers new events with bounded same-day and cross-day face follow-up and a separate text-priority queue.".into();
     let body = serde_json::to_string(&plan)?;
     let id = digest(body.as_bytes());
@@ -496,9 +527,12 @@ pub fn complete_bootstrap(store: &Store) -> Result<Value> {
     tx.set("native_bootstrap_plan", &serde_json::to_string(&frozen)?)?;
     tx.commit()?;
     atomic_write(&store.root.join("candidates.json"), body.as_bytes())?;
-    Ok(
-        json!({"state":"complete","candidate_plan":id,"faces":plan.faces.len(),"ocr":plan.ocr.len(),"face_cap":frozen.face_cap,"ocr_cap":frozen.ocr_cap}),
-    )
+    let mut result = json!({"state":"complete","candidate_plan":id,"faces":plan.faces.len(),"ocr":plan.ocr.len(),"face_cap":frozen.face_cap,"ocr_cap":frozen.ocr_cap});
+    if frozen.version == ANIMAL_BOOTSTRAP_VERSION {
+        result["animals"] = json!(plan.animals.len());
+        result["animal_cap"] = json!(frozen.face_cap);
+    }
+    Ok(result)
 }
 
 /// Within-quota ordering for v2 visual selection. Shared place/episode units,

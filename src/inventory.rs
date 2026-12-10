@@ -341,7 +341,7 @@ pub fn import(
                                     store.write(|tx| tx.set("native_metadata_fallback","Used embedded metadata and sidecars after the native metadata worker stopped"))?;
                                 }
                                 native_restart_used = true;
-                            } else if !unattended && !e.to_string().starts_with("Worker failed:") {
+                            } else if !unattended && !e.is::<crate::worker::WorkerReported>() {
                                 return Err(e);
                             }
                             meta.warnings.push(format!("Native extraction failed: {e}"));
@@ -358,7 +358,8 @@ pub fn import(
                     store.write(|tx| Ok(tx.execute("UPDATE entries SET status='done',digest=?,metadata=? WHERE archive=? AND idx=?",params![hash,serde_json::to_string(&meta)?,id,idx as i64])?))?;
                 }
                 Err(e) => {
-                    if photos_only && fs::metadata(path).is_err() {
+                    // A vanished archive is a source-access problem, never a per-entry failure.
+                    if fs::metadata(path).is_err() {
                         if unattended {
                             unavailable.insert(path.clone());
                             continue 'archives;
@@ -640,6 +641,56 @@ fn extract_copy(
     asset: &Asset,
     copy: &Occurrence,
 ) -> Result<crate::source_cache::SourceFile> {
+    let temp = extract_verified_copy(store, asset, copy)?;
+    crate::source_cache::put(store, asset, temp)
+}
+
+/// Publication source access is independent of current exclusions, run-policy
+/// support and inference pins. Only a byte-identical saved occurrence is usable.
+pub fn extract_saved(store: &Store, asset: &Asset) -> Result<crate::source_cache::SourceFile> {
+    if let Some(file) = crate::source_cache::get_saved(store, asset)? {
+        return Ok(file);
+    }
+    let mut error = None;
+    let locator: Option<Occurrence> =
+        store.get_json(&format!("saved-source-locator/{}", asset.id))?;
+    for copy in locator.iter().chain(&asset.copies) {
+        match extract_verified_copy(store, asset, copy) {
+            Ok(file) => return Ok(crate::source_cache::SourceFile::Temporary(file)),
+            Err(e) => error = Some(e),
+        }
+    }
+    Err(error.unwrap_or_else(|| anyhow::anyhow!("Saved source has no original occurrence")))
+}
+
+/// A locator is live availability metadata. It neither changes the saved source
+/// record nor accepts a similar filename/content hash.
+pub fn locate_saved(store: &Store, asset: &Asset, archive: &Path) -> Result<()> {
+    let archive = archive.canonicalize()?;
+    let mut last_error = None;
+    for saved in &asset.copies {
+        let mut copy = saved.clone();
+        copy.archive = archive.to_string_lossy().into_owned();
+        match extract_verified_copy(store, asset, &copy) {
+            Ok(_) => {
+                return store.write(|tx| {
+                    tx.set(
+                        &format!("saved-source-locator/{}", asset.id),
+                        &serde_json::to_string(&copy)?,
+                    )
+                });
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Saved source has no original occurrence")))
+}
+
+fn extract_verified_copy(
+    store: &Store,
+    asset: &Asset,
+    copy: &Occurrence,
+) -> Result<tempfile::NamedTempFile> {
     let archive_file = open_archive(Path::new(&copy.archive))?;
     let mut archive = zip::ZipArchive::new(archive_file)?;
     let mut entry = archive.by_index(copy.index)?;
@@ -672,5 +723,6 @@ fn extract_copy(
     if format!("A{:x}", hasher.finalize()) != asset.id {
         return Err(SourceAccess("Original bytes no longer match the frozen asset; restore the selected archive and resume".into()).into());
     }
-    crate::source_cache::put(store, asset, temp)
+    ensure!(bytes == copy.bytes, "Original source size changed");
+    Ok(temp)
 }

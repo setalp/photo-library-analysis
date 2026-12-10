@@ -1,0 +1,198 @@
+{
+  "dates": [
+    {
+      "calendar": "gregorian",
+      "conversion_provenance": "literal Gregorian date",
+      "end": {
+        "day": 29,
+        "month": 2
+      },
+      "precision": "recurring_window",
+      "start": {
+        "day": 29,
+        "month": 2
+      },
+      "wraps_year": false
+    },
+    {
+      "calendar": "gregorian",
+      "conversion_provenance": "attributed celebrations",
+      "end": {
+        "day": 3,
+        "month": 1
+      },
+      "precision": "recurring_window",
+      "start": {
+        "day": 28,
+        "month": 12
+      },
+      "wraps_year": true
+    }
+  ],
+  "effort": {
+    "additional_sources": 2,
+    "broad_reserve": 1,
+    "comparisons": 25,
+    "discovery_rounds": 1,
+    "eligible_sources": [
+      "outside-a",
+      "outside-b"
+    ],
+    "enrichments": 5,
+    "followup_runtime_ms": 1800000,
+    "initial_comparisons": 12,
+    "initial_enrichments": 2,
+    "main_target": 100,
+    "native_sources": 2,
+    "repairs": 6,
+    "text_runtime_ms": 5400000,
+    "version": "analysis-effort-v1"
+  },
+  "evidence": [
+    {
+      "binding": "source_bound",
+      "copy_units": [
+        "copy-a"
+      ],
+      "dependencies": [],
+      "episode_units": [
+        "episode-a"
+      ],
+      "feature": {
+        "kind": "statement",
+        "literal": "A is B's parent",
+        "object": {
+          "generation": "faces-v1",
+          "id": "p2",
+          "kind": "person",
+          "membership_revision": "members-1"
+        },
+        "polarity": "positive",
+        "predicate": "parent_of",
+        "speaker": null,
+        "subject": {
+          "generation": "faces-v1",
+          "id": "p1",
+          "kind": "person",
+          "membership_revision": "members-1"
+        }
+      },
+      "id": "ev-aa05f343e82a938adc7da368e8564b64f08faa91e15f87d17b3a0d5025ef6ca5",
+      "observed": {
+        "end": null,
+        "start": null
+      },
+      "producer_version": "literal-v1",
+      "root_sources": [
+        "source-a"
+      ],
+      "sources": [
+        {
+          "bbox": [
+            0.1,
+            0.1,
+            0.2,
+            0.3
+          ],
+          "region_id": null,
+          "source_id": "source-a",
+          "utf8_span": null
+        }
+      ],
+      "transcription": "literal_source"
+    }
+  ],
+  "predictions": [
+    {
+      "candidates": [
+        {
+          "assessment": "supported",
+          "assessment_method": "rules_fallback",
+          "assessment_reason": "Grounded statement",
+          "binding": "source_bound",
+          "compatible_with": [],
+          "evidence_tier": 3,
+          "id": "candidate-parent",
+          "leading": true,
+          "net_independent_support": 1,
+          "object": {
+            "generation": "faces-v1",
+            "id": "p2",
+            "kind": "person",
+            "membership_revision": "members-1"
+          },
+          "opposition": [],
+          "predicate": "parent_of",
+          "role_group": "kinship",
+          "subject": {
+            "generation": "faces-v1",
+            "id": "p1",
+            "kind": "person",
+            "membership_revision": "members-1"
+          },
+          "support": [
+            "ev-aa05f343e82a938adc7da368e8564b64f08faa91e15f87d17b3a0d5025ef6ca5"
+          ],
+          "value": {
+            "kind": "role"
+          }
+        }
+      ],
+      "derivation": {
+        "dependencies": [],
+        "input_hash": "input-1",
+        "model_version": "baseline",
+        "policy_version": "candidate-policy-v2",
+        "prompt_version": "hypothesis-comparison-v1"
+      },
+      "detail": "",
+      "domain": "relationships",
+      "id": "prediction-077468427ff09ba94f3702f362a20699a100b885e4beec6d5bc0eb65c7238c9c",
+      "period": {
+        "effective": {
+          "end": null,
+          "start": null
+        },
+        "evidence_ids": [
+          "ev-aa05f343e82a938adc7da368e8564b64f08faa91e15f87d17b3a0d5025ef6ca5"
+        ],
+        "id": "period-1",
+        "observed": {
+          "end": null,
+          "start": null
+        },
+        "predecessors": [],
+        "source_ids": [
+          "source-a"
+        ]
+      },
+      "revision": "35681d8390f857190d37c8cb9189f1149a4ae9c9d3f557ee28789ac732b018d5",
+      "semantic_slot": "directed-relationship",
+      "source_examples": [
+        "source-a"
+      ],
+      "subjects": [
+        {
+          "generation": "faces-v1",
+          "id": "p1",
+          "kind": "person",
+          "membership_revision": "members-1"
+        },
+        {
+          "generation": "faces-v1",
+          "id": "p2",
+          "kind": "person",
+          "membership_revision": "members-1"
+        }
+      ],
+      "wording": "Likely parent"
+    }
+  ],
+  "providers": {
+    "animals": {
+      "reason": "Individual matching not evaluated",
+      "status": "unavailable"
+    }
+  },
+  "schema_version": "predictive-dossier-v1"
+}

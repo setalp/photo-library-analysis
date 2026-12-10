@@ -64,6 +64,19 @@ else:print('{}')
         let observer=model.$people.dropFirst().sink {_ in publications += 1}
         await model.refresh()
         precondition(model.people.count==900 && publications==1,"People must publish once, not once per group")
+        // A refresh requested while one is in flight is queued, never dropped.
+        let marker={(name:String) in root.appendingPathComponent(name)}
+        try Data().write(to:marker("block-people"))
+        let inFlight=Task {await model.refresh()}
+        try await until {FileManager.default.fileExists(atPath:marker("people-started").path)}
+        try "Queued".write(to:marker("name"),atomically:true,encoding:.utf8)
+        await model.refresh()
+        try Data().write(to:marker("release-people"))
+        await inFlight.value
+        precondition(model.people.first {$0.id=="0"}?.label=="Queued","A refresh requested mid-refresh was dropped")
+        for name in ["people-started","release-people","name"] {try? FileManager.default.removeItem(at:marker(name))}
+        await model.refresh()
+        publications=1
         try Data().write(to:root.appendingPathComponent("block-people"))
         let staleRead=Task {try await model.refreshPeople()}
         try await until {FileManager.default.fileExists(atPath:root.appendingPathComponent("people-started").path)}

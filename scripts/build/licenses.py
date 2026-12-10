@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import checkout_provenance
+import maps
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -66,6 +67,15 @@ def collect(destination):
             raise ValueError('No license/notice files found for Rust dependency: ' + name)
         packages.append(dict(ecosystem='Rust', name=name, repository=package.get('repository'),
                              license=package.get('license'), notices=files))
+    font_source = ROOT / '.local/bin/MapResources'
+    maps.font_check(font_source)
+    font_destination = destination / 'Maps'
+    font_destination.mkdir()
+    shutil.copy2(font_source / 'LICENSE.txt', font_destination / 'NotoSans-LICENSE.txt')
+    packages.append(dict(ecosystem='Maps', name='Noto Sans',
+                         repository='https://github.com/notofonts/noto-fonts',
+                         revision=maps.FONT_REVISION, license='OFL-1.1',
+                         notices=['Maps/NotoSans-LICENSE.txt']))
     (destination / 'index.json').write_text(json.dumps(packages, indent=2) + '\n')
 
 
