@@ -20,5 +20,4 @@ call('candidates','--percent','100')
 discovery = call('scout','--native-worker',native)
 if discovery['failed']:
     raise SystemExit(json.dumps(discovery))
-call('profile')
 print(json.dumps({'workspace':str(work),'coverage':result['coverage'],'people':len(call('people'))}))

@@ -39,8 +39,8 @@ with tempfile.TemporaryDirectory(prefix='atlas-smoke-', dir=ROOT / '.local') as 
     texts = [row['text'] for body in ocr.values() for row in body['ocr']]
     assert any('CourtBook' in text for text in texts), texts
     assert any('25 April' in text for text in texts), texts
-    profile = command('profile')
-    assert profile['coverage']['unique_stills'] == 3
+    status = command('status')
+    assert status['inventory']['coverage']['unique_stills'] == 3
     selected = command('freeze')
     assert len(selected['selected']) == 3
     assert selected == command('freeze')
