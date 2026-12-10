@@ -329,7 +329,7 @@ fn exhausted_observation_retries_are_not_reopened_by_expansion() {
 }
 #[cfg(unix)]
 fn runtime_expansion_fixture(fail_first: bool) {
-    use library_atlas::{reconcile, verification, visual, worker::Worker};
+    use library_atlas::{verification, visual, worker::Worker};
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("input.zip");
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
@@ -379,14 +379,10 @@ for line in sys.stdin:
  r=json.loads(line)
  if 'measure' in r:
   print(json.dumps({'measurements':[{'id':x['id'],'input_tokens':100} for x in r['measure']]}),flush=True);continue
- if 'batch' not in r:
-  allowed=json.loads(r['schema'])['properties']['findings']['items']['properties']['source_ids']['items']['enum']
-  body={'findings':[{'description':'Fixture source finding.','status':'source_description','source_ids':allowed,'conflicting_source_ids':[],'alternatives':[]}],'limitations':[]}
-  print(json.dumps({'id':r['id'],'body':body}),flush=True);continue
  results=[]
  for x in r['batch']:
   n=int(counter.read_text()) if counter.exists() else 0;counter.write_text(str(n+1))
-  body={'medium':'photograph','layout':'single_scene','visible':[],'documentary':[],'uncertainties':[],'scene_context':{'settings':[]}}
+  body={'medium':'photograph','layout':'single_scene','visible':[],'documentary':[],'uncertainties':[],'scene_context':{'settings':[]},'person_observations':[]}
   if fail_mode and not failed.exists(): failed.write_text(x['id'])
   results.append({'id':'wrong-source' if fail_mode and x['id']==failed.read_text() else x['id'],'body':body})
  print(json.dumps({'results':results}),flush=True)
@@ -404,14 +400,11 @@ for line in sys.stdin:
     let config = store.get("visual_config").unwrap();
     let original = visual::records(&store).unwrap();
     let crops = verification::records(&store).unwrap();
-    reconcile::run(&store, &inference, &model, true, |_| {}).unwrap();
-    assert!(!reconcile::records(&store).unwrap().is_empty());
     // An interrupted native completion is charged at its request deadline on resume.
     store.seed("INSERT INTO runtime_ledger(phase,started_ms,status,detail) VALUES('visual-native-source',0,'running','fixture interruption')",[]).unwrap();
     let mut elapsed = visual::elapsed_seconds(&store).unwrap();
     for (percent, count, crop_count) in [(30.0, 6, 2), (60.0, 12, 3)] {
         expansion::apply(&store, percent).unwrap();
-        assert!(reconcile::records(&store).unwrap().is_empty());
         assert_eq!(enrich()["successful"], count - failed_count);
         assert_eq!(
             fs::read_to_string(inference.with_extension("count")).unwrap(),
@@ -461,9 +454,6 @@ for line in sys.stdin:
         serde_json::from_str(&store.get("text_verification_result").unwrap().unwrap()).unwrap();
     assert_eq!(result["planned_regions"], 3);
     assert_eq!(result["completed_regions"], 3);
-    reconcile::refresh_plan(&store).unwrap();
-    let result = reconcile::run(&store, &inference, &model, true, |_| {}).unwrap();
-    assert!(result["attempts_used"].as_u64().unwrap() >= 2);
     // Exhausted run-wide time cannot be reclaimed by growing the sample or changing a flag.
     store.seed("INSERT INTO runtime_ledger(phase,started_ms,elapsed_ms,status,detail) VALUES('visual-observation',0,600000,'complete','fixture exhausted budget')",[]).unwrap();
     expansion::apply(&store, 100.0).unwrap();

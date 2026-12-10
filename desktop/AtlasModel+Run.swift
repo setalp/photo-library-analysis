@@ -19,6 +19,7 @@ extension AtlasModel {
     func choosePilot(sample: Int = 1) {
         guard !working else { return }
         if waitForModel({ [weak self] in self?.choosePilot(sample: sample) }) { return }
+        if waitForAnalysisAssets({ [weak self] in self?.choosePilot(sample: sample) }) { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.zip]
         panel.allowsMultipleSelection = true
@@ -41,6 +42,11 @@ extension AtlasModel {
     func startFreshPilot(from previous: URL, at destination: URL, percent requested: Int) {
         guard !working else { return }
         if waitForModel({ [weak self] in
+            self?.startFreshPilot(from: previous, at: destination, percent: requested)
+        }) {
+            return
+        }
+        if waitForAnalysisAssets({ [weak self] in
             self?.startFreshPilot(from: previous, at: destination, percent: requested)
         }) {
             return
@@ -97,6 +103,7 @@ extension AtlasModel {
     }
     func refreshPipelineStatus() async {
         guard let source = workspace else { return }
+        await refreshPublicationStatus()
         let request = pilotStatusRequests.begin()
         let value: PipelineStatus
         do {
@@ -145,22 +152,28 @@ extension AtlasModel {
         {
             percent = Int(savedPercent)
         }
+        let enteringFeedback = pilotState != .awaitingFaceReview && state == .awaitingFaceReview
+        runVersion = plan.version
         pilotState = state
+        if enteringFeedback && hasCombinedFeedback { showingFaceFeedback = true }
         if pilotPhase != stage { pilotPhaseFraction = 0 }
         pilotPhase = stage
         completedPilotPhases = Set(plan.completed)
         overallETA = value.remainingEstimateSeconds
+        etaKind = value.remainingEstimateKind
+        etaBasis = value.estimateBasis
     }
     func updatePilotProgress(_ activity: String, fraction: Double) {
         let phases: Set<PipelineStage>
         switch activity {
         case "inventory": phases = [.import]
         case "native discovery": phases = [.scoutBootstrap, .scoutFinal]
-        case "Previewing photos before face review": phases = [.preview]
+        case "Previewing photos before face review", "Analyzing preview photos": phases = [.preview]
         case "visual": phases = [.observe]
         case "Connected profile documents":
             phases = [.earlyDocuments, .mainDocuments, .documents]
-        case "reconciliation": phases = [.reconcile]
+        case "reconciliation", "dossier_comparison":
+            phases = [.reconcile]
         default: return
         }
         guard let phase = pilotPhase, phases.contains(phase) else { return }
@@ -173,6 +186,10 @@ extension AtlasModel {
     }
     func runFreshPilot(archives: [URL] = [], finishReview: Bool = false) {
         guard !working, let workspace else { return }
+        guard archives.isEmpty || analysisAssets.ready else {
+            error = "Library Atlas is still preparing. Please try again when it is ready."
+            return
+        }
         if waitForModel({ [weak self] in
             guard self?.workspace == workspace else { return }
             self?.runFreshPilot(archives: archives, finishReview: finishReview)
@@ -181,7 +198,10 @@ extension AtlasModel {
         }
         guard let modelDirectory else { return }
         runController.begin(workspace)
-        if !archives.isEmpty { reviewLockedByPreview = true }
+        if !archives.isEmpty {
+            reviewLockedByPreview = true
+            runVersion = "atlas-feedback-dossier-4"
+        }
         busy = true
         analysisActive = true
         cancelled = false
@@ -198,13 +218,22 @@ extension AtlasModel {
                 var restarts = 0
                 while true {
                     do {
-                        let flags = finishReview ? ["--finish-face-review"] : []
+                        let flags =
+                            finishReview
+                            ? [
+                                hasCombinedFeedback
+                                    ? "--finish-identity-review" : "--finish-face-review"
+                            ] : []
+                        let assetFlags =
+                            archives.isEmpty
+                            ? []
+                            : ["--analysis-assets", analysisAssets.root.path]
                         _ = try await call(
                             [
                                 "run-pilot", "--native-worker", native.path, "--inference-worker",
                                 inference.path, "--model", modelDirectory.path, "--percent",
                                 String(percent),
-                            ] + flags + archives.map(\.path))
+                            ] + flags + assetFlags + archives.map(\.path))
                         break
                     } catch {
                         await refreshPipelineStatus()
@@ -246,6 +275,8 @@ extension AtlasModel {
     }
     func stop() {
         guard !isShuttingDown else { return }
+        pendingModelAction = nil
+        pendingAssetAction = nil
         cancelled = true
         if runController.activeWorkspace == workspace?.path {
             runController.finish()

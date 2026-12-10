@@ -186,6 +186,6 @@ pub fn status(store: &Store) -> Result<Value> {
     let excluded = evidence::excluded(store)?;
     let history:Vec<_>=rows.iter().map(|(id,s)|json!({"id":id,"parent":s.parent,"target":s.target,"percent":s.percent.unwrap_or(candidate.percent),"added":s.allocation["added_count"].as_u64().unwrap_or(s.target as u64)})).collect();
     Ok(
-        json!({"frozen":true,"revision":id,"percent":current.percent.unwrap_or(candidate.percent),"target":current.target,"eligible":candidate.eligible,"active":current.selected.iter().filter(|s|!excluded.contains(&s.asset)).count(),"reserve":if current.reserve.is_empty(){candidate.reserve.len()}else{current.reserve.len()},"expansions":rows.len()-1,"history":history,"discovery_face_count":candidate.faces.len(),"discovery_ocr_count":candidate.ocr.len(),"observation_repair_limit":current.target.div_ceil(10).max(1),"time_budgets_reset":false}),
+        json!({"frozen":true,"revision":id,"percent":current.percent.unwrap_or(candidate.percent),"target":current.target,"eligible":candidate.eligible,"active":current.selected.iter().filter(|s|!excluded.contains(&s.asset)).count(),"reserve":if current.reserve.is_empty(){candidate.reserve.len()}else{current.reserve.len()},"expansions":rows.len()-1,"history":history,"discovery_face_count":candidate.faces.len(),"discovery_ocr_count":candidate.ocr.len(),"discovery_animal_count":candidate.animals.len(),"observation_repair_limit":current.target.div_ceil(10).max(1),"time_budgets_reset":false}),
     )
 }

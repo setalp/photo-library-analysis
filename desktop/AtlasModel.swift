@@ -4,6 +4,12 @@ import SwiftUI
 
 @MainActor final class AtlasModel: ObservableObject {
     let faceReview = FaceReviewState()
+    let animalReview = AnimalReviewState()
+    @Published var animalToEdit: AnimalReviewGroup?
+    @Published var runVersion: String?
+    @Published var etaKind: String?
+    @Published var etaBasis: String?
+    var hasCombinedFeedback: Bool { runVersion == "atlas-feedback-dossier-4" }
     @Published var showingConnectedProfile = false
     @Published var showingFaceFeedback = false
     @Published var workspace: URL? {
@@ -12,9 +18,17 @@ import SwiftUI
             if error == pipelineStatusError { error = nil }
             pipelineStatusError = nil
             overallETA = nil
+            etaKind = nil
+            etaBasis = nil
+            runVersion = nil
+            animalToEdit = nil
+            preselectedAnimalMergeGroups = []
+            animalRequests.invalidate()
+            animalReview.clear()
             hasFreshPipeline = false
             pipelineResumable = false
             pilotState = nil
+            savedReport = nil
             pilotPhase = nil
             completedPilotPhases = []
             pilotPhaseFraction = 0
@@ -37,17 +51,25 @@ import SwiftUI
     @Published var analysisActive = false { didSet { syncReviewAvailability() } }
     @Published var reviewBusy = false { didSet { syncReviewAvailability() } }
     @Published var refreshing = false
-    @Published var savingIgnores = false { didSet { faceReview.savingIgnores = savingIgnores } }
+    var refreshQueued = false
+    @Published var savingIgnores = false {
+        didSet {
+            faceReview.savingIgnores = savingIgnores
+            syncReviewAvailability()
+        }
+    }
     var pendingIgnores: [Person] = []
     var optimisticIgnores = Set<String>()
     @Published private(set) var isShuttingDown = false
     var working: Bool { busy || reviewBusy || refreshing || savingIgnores || isShuttingDown }
     var canFinishFaceReview: Bool {
         pilotState == .awaitingFaceReview && !working && personToEdit == nil
-            && modelDirectory != nil
+            && animalToEdit == nil && (!hasCombinedFeedback || animalReview.ready)
+            && !faceReviewPending && !reviewLockedByPreview && modelDirectory != nil
     }
     var runTask: Task<Void, Never>?
     var pendingModelAction: (() -> Void)?
+    var pendingAssetAction: (() -> Void)?
     var canReview: Bool { !reviewBusy && (!busy || analysisActive) }
     @Published var faceReviewPending = false { didSet { syncReviewAvailability() } }
     @Published var reviewLockedByPreview = false { didSet { syncReviewAvailability() } }
@@ -59,6 +81,7 @@ import SwiftUI
     @Published var percent = 1
     @Published var personToEdit: Person?
     var preselectedMergeGroups: Set<String> = []
+    var preselectedAnimalMergeGroups: Set<String> = []
     @Published var excluded = Set<String>()
     @Published var modelDirectory: URL?
     @Published var pilotState: RunState?
@@ -68,19 +91,19 @@ import SwiftUI
     @Published var restoringRun = false
 
     var pilotFinished: Bool { pilotState?.isFinished == true }
-    var publishedReport: URL? {
-        guard pilotFinished, completedPilotPhases.contains(.export),
-            let url = workspace?.appendingPathComponent("connected-profile.md")
-        else { return nil }
-        return url
-    }
+    @Published var savedReport: URL?
+    var publishedReport: URL? { savedReport }
     @Published var hasFreshPipeline = false
     @Published var pipelineResumable = false
     func syncReviewAvailability() {
         if faceReview.busy != reviewBusy { faceReview.busy = reviewBusy }
         if faceReview.allowed != canReviewPeople { faceReview.allowed = canReviewPeople }
+        let animalsBusy = reviewBusy || savingIgnores
+        if animalReview.busy != animalsBusy { animalReview.busy = animalsBusy }
+        if animalReview.allowed != canReviewPeople { animalReview.allowed = canReviewPeople }
     }
     var peopleRequests = ReviewRequestGate()
+    var animalRequests = ReviewRequestGate()
     var pilotStatusRequests = ReviewRequestGate()
     var pipelineStatusError: String?
     var cancelled: Bool {
@@ -94,10 +117,13 @@ import SwiftUI
         isShuttingDown = true
         runController.cancelled = true
         pendingModelAction = nil
+        pendingAssetAction = nil
         modelSetup.pause()
+        analysisAssets.cancel()
         await modelSetup.wait()
         let running = runTask
         await client.shutdown()
+        await analysisAssets.wait()
         await running?.value
     }
 
@@ -105,6 +131,7 @@ import SwiftUI
     let runController: RunController
     let resources: EngineResources
     let modelSetup: ModelSetup
+    let analysisAssets: AnalysisAssetSetup
     var inference: URL { resources.inferenceWorker }
     var native: URL { resources.nativeWorker }
     var decoder: JSONDecoder {
@@ -116,10 +143,15 @@ import SwiftUI
     init(
         resources: URL = Bundle.main.resourceURL!, loadArguments: Bool = true,
         pilotDefaults: UserDefaults = .standard, launchArguments: [String] = CommandLine.arguments,
-        client: (any EngineCalling)? = nil, modelSetup: ModelSetup? = nil
+        client: (any EngineCalling)? = nil, modelSetup: ModelSetup? = nil,
+        analysisAssets: AnalysisAssetSetup? = nil
     ) {
         self.resources = EngineResources(root: resources)
         self.client = client ?? EngineClient(resources: self.resources)
+        self.analysisAssets =
+            analysisAssets
+            ?? AnalysisAssetSetup(
+                client: self.client, seeds: self.resources.analysisAssetSeeds)
         self.runController = RunController(defaults: pilotDefaults)
         self.modelSetup = modelSetup ?? ModelSetup(resources: self.resources)
         modelDirectory = self.modelSetup.directory
@@ -130,8 +162,15 @@ import SwiftUI
             self.pendingModelAction = nil
             action?()
         }
+        self.analysisAssets.onReady = { [weak self] in
+            guard let self, !self.isShuttingDown else { return }
+            let action = self.pendingAssetAction
+            self.pendingAssetAction = nil
+            action?()
+        }
         guard loadArguments else { return }
-        self.modelSetup.check()
+        self.modelSetup.download()
+        self.analysisAssets.check()
         if let at = launchArguments.firstIndex(of: "--start-pilot-from") {
             guard launchArguments.count > at + 1,
                 let target = launchArguments.firstIndex(of: "--workspace"),
@@ -166,8 +205,6 @@ import SwiftUI
                 }
                 if launchArguments.contains("--resume-pilot") {
                     resumePilot()
-                } else if launchArguments.contains("--discover-context") {
-                    discoverContext()
                 }
                 if launchArguments.contains("--show-connected-profile") {
                     showingConnectedProfile = true
@@ -198,5 +235,18 @@ import SwiftUI
         guard modelDirectory == nil else { return false }
         pendingModelAction = action
         return true
+    }
+
+    func waitForAnalysisAssets(_ action: @escaping () -> Void) -> Bool {
+        guard !analysisAssets.ready else { return false }
+        pendingAssetAction = action
+        analysisAssets.check()
+        return true
+    }
+
+    func retryPreparation() {
+        guard !isShuttingDown else { return }
+        if modelDirectory == nil { modelSetup.download() }
+        analysisAssets.check()
     }
 }

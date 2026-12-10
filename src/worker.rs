@@ -11,7 +11,8 @@ use transport::{Deadline, Transport};
 
 const READER_DOMAIN: &str = "TextRecognition.CRImageReaderError";
 
-fn vision_reader_failed(response: &Value) -> bool {
+/// Whether a reply (or one multistage stage result) reports a Vision OCR backend failure.
+pub(crate) fn vision_reader_failed(response: &Value) -> bool {
     response["error"].as_str().is_some_and(|message| {
         response["error_domain"].as_str().map_or_else(
             || message.contains(READER_DOMAIN),
@@ -30,6 +31,37 @@ impl std::fmt::Display for TransportFailure {
 impl std::error::Error for TransportFailure {}
 pub fn stopped(reason: &str) -> anyhow::Error {
     TransportFailure(reason.into()).into()
+}
+
+/// A native worker exited mid-stage. Committed evidence is saved, so the
+/// pipeline recovers by restarting the stage rather than failing the run.
+/// The worker answered, but with an error for this request. The process is
+/// healthy, so callers may record the failure and continue with other entries.
+#[derive(Debug)]
+pub struct WorkerReported(pub String);
+impl std::fmt::Display for WorkerReported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Worker failed: {}", self.0)
+    }
+}
+impl std::error::Error for WorkerReported {}
+
+#[derive(Debug)]
+pub struct NativeWorkerStopped(pub &'static str);
+impl std::fmt::Display for NativeWorkerStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for NativeWorkerStopped {}
+
+/// Stable code a worker attaches to a measurement row whose input cannot fit the
+/// model context. Only this code justifies trimming whole evidence rows.
+pub const INPUT_TOO_LONG: &str = "input_too_long";
+
+/// Whether a measurement row reports [`INPUT_TOO_LONG`].
+pub fn reports_input_too_long(row: &serde_json::Value) -> bool {
+    row["error_code"] == INPUT_TOO_LONG
 }
 
 #[derive(Debug)]
@@ -72,12 +104,17 @@ pub struct Worker {
     child: Child,
     transport: Option<Transport>,
     pub version: String,
+    ready: Box<Value>,
     healthy: bool,
     offline_ocr: bool,
     offline_ocr_remaining: usize,
 }
 
 impl Worker {
+    pub fn start_bounded(path: &Path, args: &[String], timeout: Duration) -> Result<Self> {
+        ensure!(!timeout.is_zero(), "Worker startup allowance exhausted");
+        Self::start_with_timeout(path, args, timeout.min(Duration::from_secs(240)))
+    }
     pub fn start(path: &Path, args: &[String]) -> Result<Self> {
         Self::start_with_timeout(path, args, Duration::from_secs(240))
     }
@@ -107,6 +144,7 @@ impl Worker {
             child,
             transport: Some(transport),
             version: String::new(),
+            ready: Box::new(Value::Null),
             healthy: true,
             offline_ocr: false,
             offline_ocr_remaining: 0,
@@ -120,6 +158,7 @@ impl Worker {
             .context("Worker did not supply a ready version")?
             .into();
         worker.offline_ocr = ready["ocr_fallback"] == "tesseract";
+        worker.ready = Box::new(ready);
         Ok(worker)
     }
 
@@ -173,11 +212,9 @@ impl Worker {
                 response["ocr_worker_restarted"] = Value::Bool(true);
             }
         }
-        ensure!(
-            response.get("error").is_none(),
-            "Worker failed: {}",
-            response["error"]
-        );
+        if let Some(error) = response.get("error") {
+            return Err(WorkerReported(error.to_string()).into());
+        }
         Ok(response)
     }
 
@@ -197,11 +234,9 @@ impl Worker {
                     fallback_reason = "apple_vision_timeout_or_exit"
                 }
                 Ok(response) => {
-                    ensure!(
-                        response.get("error").is_none(),
-                        "Worker failed: {}",
-                        response["error"]
-                    );
+                    if let Some(error) = response.get("error") {
+                        return Err(WorkerReported(error.to_string()).into());
+                    }
                     return Ok(response);
                 }
                 Err(error) => return Err(error),
@@ -245,7 +280,14 @@ impl Worker {
         self.request_with_timeout(value, Duration::from_secs(seconds))
     }
 
+    /// Exact remaining occupancy for the dossier's independently frozen budget.
+    pub fn request_bounded(&mut self, value: &Value, timeout: Duration) -> Result<Value> {
+        ensure!(!timeout.is_zero(), "Worker request allowance exhausted");
+        self.request_with_timeout(value, timeout)
+    }
+
     fn request_with_timeout(&mut self, value: &Value, timeout: Duration) -> Result<Value> {
+        self.validate_request_capabilities(value)?;
         let deadline = Deadline::new(timeout);
         let result = self
             .transport
@@ -256,6 +298,26 @@ impl Worker {
             self.retire();
         }
         result
+    }
+    fn validate_request_capabilities(&self, value: &Value) -> Result<()> {
+        let requests: Vec<&Value> =
+            if let Some(rows) = value["measure"].as_array().or(value["batch"].as_array()) {
+                rows.iter().collect()
+            } else {
+                vec![value]
+            };
+        for request in requests {
+            if let Some(reasoning) = request.get("reasoning") {
+                ensure!(
+                    self.ready["reasoning_profiles"]
+                        .as_array()
+                        .is_some_and(|profiles| profiles.contains(&reasoning["profile"]))
+                        && self.ready["reasoning_template_sha256"] == reasoning["template_sha256"],
+                    "Worker lacks the requested pinned reasoning capability"
+                );
+            }
+        }
+        Ok(())
     }
     pub fn is_alive(&mut self) -> Result<bool> {
         Ok(self.healthy && self.child.try_wait()?.is_none())

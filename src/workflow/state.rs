@@ -32,6 +32,7 @@ macro_rules! wire_enum {
 
 wire_enum! { PipelineStage {
     Import => "import",
+    RegionalAssets => "regional_assets",
     Candidates => "candidates",
     ScoutBootstrap => "scout_bootstrap",
     ExpandProbes => "expand_probes",
@@ -93,7 +94,8 @@ pub struct PhaseOutcome {
 impl PhaseOutcome {
     pub fn from_value(stage: PipelineStage, payload: Value) -> Result<Self> {
         let state = match stage {
-            PipelineStage::EarlyDocuments
+            PipelineStage::RegionalAssets
+            | PipelineStage::EarlyDocuments
             | PipelineStage::Preview
             | PipelineStage::FaceReview
             | PipelineStage::Observe

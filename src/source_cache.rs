@@ -60,6 +60,16 @@ pub fn get(store: &Store, a: &Asset) -> Result<Option<SourceFile>> {
     if !crate::execution::enabled(store)? {
         return Ok(None);
     }
+    get_inner(store, a, true)
+}
+
+/// Historical access validates the saved content digest without decoding any
+/// execution policy or depending on the current archive's modification time.
+pub fn get_saved(store: &Store, a: &Asset) -> Result<Option<SourceFile>> {
+    get_inner(store, a, false)
+}
+
+fn get_inner(store: &Store, a: &Asset, check_archive: bool) -> Result<Option<SourceFile>> {
     let path = file(store, a)?;
     // Pair the path lookup and reader lock with replacement/eviction. Otherwise
     // an opened descriptor could refer to an unlinked inode by the time it locks.
@@ -74,11 +84,13 @@ pub fn get(store: &Store, a: &Asset) -> Result<Option<SourceFile>> {
     else {
         return Ok(None);
     };
-    match signature(Path::new(&a.copies[0].archive)) {
+    if check_archive {
+        match signature(Path::new(&a.copies[0].archive)) {
         Ok(current) if current==saved["archive_stat"] => {},
         Ok(_) => return Err(crate::inventory::SourceAccess("Archive changed after source caching; restore the original selected archive and resume".into()).into()),
         Err(error) if crate::execution::unattended(store)? && crate::inventory::source_access(&error) => {},
         Err(error) => return Err(error),
+    }
     }
     let Ok(mut reader) = File::open(&path) else {
         return Ok(None);

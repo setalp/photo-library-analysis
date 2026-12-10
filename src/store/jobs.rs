@@ -6,7 +6,6 @@ use serde_json::Value;
 pub(crate) struct CompletedJob {
     pub asset: String,
     pub body: String,
-    pub raw: Option<String>,
 }
 
 impl WriteSession<'_> {
@@ -35,9 +34,8 @@ impl Store {
         &self,
         phase: &str,
         version: Option<&str>,
-        include_raw: bool,
     ) -> Result<Vec<CompletedJob>> {
-        self.snapshot()?.completed_jobs(phase, version, include_raw)
+        self.snapshot()?.completed_jobs(phase, version)
     }
 }
 
@@ -46,15 +44,13 @@ impl ReadSnapshot<'_> {
         &self,
         phase: &str,
         version: Option<&str>,
-        include_raw: bool,
     ) -> Result<Vec<CompletedJob>> {
-        let mut query = self.store.db.prepare("SELECT asset,body,CASE WHEN ?3 THEN raw ELSE NULL END FROM visual_jobs WHERE phase=?1 AND status='done' AND (?2 IS NULL OR version=?2) ORDER BY asset")?;
+        let mut query = self.store.db.prepare("SELECT asset,body FROM visual_jobs WHERE phase=?1 AND status='done' AND (?2 IS NULL OR version=?2) ORDER BY asset")?;
         Ok(query
-            .query_map(params![phase, version, include_raw], |r| {
+            .query_map(params![phase, version], |r| {
                 Ok(CompletedJob {
                     asset: r.get(0)?,
                     body: r.get(1)?,
-                    raw: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

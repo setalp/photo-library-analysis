@@ -69,7 +69,8 @@ struct MergeBrowseIndex {
             candidate.id != primary?.id && !rejected.contains(candidate.id)
                 && !(primary.map { candidate.differentFrom.contains($0.id) } ?? false)
         }
-        let lookup = Dictionary(uniqueKeysWithValues: available.map { ($0.id, $0) })
+        let lookup = Dictionary(
+            available.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         byID = lookup
         var seen = Set<String>()
         recommended = recommendedIDs.compactMap { id in

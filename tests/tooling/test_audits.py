@@ -90,55 +90,8 @@ class AuditScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['selected_images'], ['building.jpg'])
 
-    def test_holdout_default_resolves_moved_file_from_another_directory(self):
-        work = self.root / 'holdout'
-        self.workspace(work)
-        result = subprocess.run([sys.executable, str(ROOT / 'tests/native/check_document_holdout.py'), str(work),
-                                 '--engine', str(self.engine)],
-                                cwd=self.root, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertGreater(json.loads(result.stdout)['total_checks'], 0)
-
     def test_attribution_requires_a_saved_workspace(self):
         (self.experiment / 'atlas.sqlite3').unlink()
         result = self.run_attribution('--names', 'building.jpg')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('saved analysis workspace', result.stderr)
-
-    def test_holdout_rejects_empty_invalid_and_duplicate_cases(self):
-        case = {'image': 'negative.png', 'expected': [], 'expected_no_facts': True,
-                'forbid_fact_kinds': []}
-        cases = [[], [case, case], [{'image': 'missing-expectations.png'}],
-                 [dict(case, expected_no_facts=False)],
-                 [dict(case, expected=[{'kind': 'event', 'value': ' ', 'subject': ''}],
-                       expected_no_facts=False)]]
-        expectations = self.root / 'expectations.json'
-        for rows in cases:
-            with self.subTest(cases=rows):
-                expectations.write_text(json.dumps({'scope': 'Synthetic', 'cases': rows}))
-                result = subprocess.run([sys.executable, str(ROOT / 'tests/native/check_document_holdout.py'),
-                                         str(self.experiment), '--expectations', str(expectations), '--engine', str(self.engine)],
-                                        cwd=self.root, capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('error:', result.stderr)
-
-    def test_holdout_negative_control_still_requires_native_evidence(self):
-        self.observations(member='negative.png')
-        expectations = self.root / 'expectations.json'
-        expectations.write_text(json.dumps({'scope': 'Synthetic', 'cases': [
-            {'image': 'negative.png', 'expected': [], 'expected_no_facts': True,
-             'forbid_fact_kinds': []}]}))
-        command = [sys.executable, str(ROOT / 'tests/native/check_document_holdout.py'),
-                   str(self.experiment), '--expectations', str(expectations), '--engine', str(self.engine)]
-        absent = subprocess.run(command, capture_output=True, text=True)
-        self.assertEqual(absent.returncode, 1, absent.stderr)
-        with sqlite3.connect(self.experiment / 'atlas.sqlite3') as db:
-            db.execute('INSERT INTO observations VALUES (?,?,?,?)',
-                       ('asset', '{"ocr":[{"text":"Fictional receipt"}]}', 'ocr', 'done'))
-        present = subprocess.run(command, capture_output=True, text=True)
-        self.assertEqual(present.returncode, 0, present.stderr)
-        self.assertGreater(json.loads(present.stdout)['total_checks'], 0)
-
-
-if __name__ == '__main__':
-    unittest.main()

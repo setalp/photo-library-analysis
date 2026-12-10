@@ -4,7 +4,7 @@ use super::state::{PhaseOutcome, PhaseState, PipelineStage, RunState};
 use crate::{
     connected, evidence, inventory,
     model::{Progress, digest},
-    profile, reconcile, sampling, scouting,
+    profile, sampling, scouting,
     store::{Store, atomic_write},
     visual,
     worker::Worker,
@@ -17,16 +17,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const REVIEWED_VERSION: &str = "atlas-fresh-pipeline-3";
+/// The one supported run policy: import, regional map assets, people/pet
+/// feedback, then the predictive dossier. Older saved policies are not resumed.
+pub const RUN_VERSION: &str = "atlas-feedback-dossier-4";
+pub const ANIMAL_PREVIEW_SECONDS: u64 = 90;
 pub const STAGES: &[PipelineStage] = &[
     PipelineStage::Import,
+    PipelineStage::RegionalAssets,
     PipelineStage::Candidates,
     PipelineStage::ScoutBootstrap,
     PipelineStage::ExpandProbes,
     PipelineStage::ScoutFinal,
+    PipelineStage::FaceReview,
     PipelineStage::EarlyDocuments,
     PipelineStage::Preview,
-    PipelineStage::FaceReview,
     PipelineStage::Freeze,
     PipelineStage::Observe,
     PipelineStage::MainDocuments,
@@ -36,8 +40,10 @@ pub const STAGES: &[PipelineStage] = &[
     PipelineStage::Export,
 ];
 
-pub fn reviewed(s: &Store) -> Result<bool> {
-    Ok(s.get("reviewed_pilot")?.as_deref() == Some(REVIEWED_VERSION))
+/// Whether this workspace holds a run created under the current policy.
+pub fn current(s: &Store) -> Result<bool> {
+    Ok(s.get_json::<Value>("fresh_pipeline")?
+        .is_some_and(|p| p["version"] == RUN_VERSION))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
@@ -77,12 +83,14 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 pub fn saved(s: &Store) -> Result<Option<Plan>> {
-    let plan = s.get_json::<Plan>("fresh_pipeline")?;
+    let plan = s.get_json::<Value>("fresh_pipeline")?;
     ensure!(
-        plan.as_ref().is_none_or(|p| p.version == REVIEWED_VERSION),
-        "Unsupported run plan. Use a fresh workspace"
+        plan.as_ref().is_none_or(|p| p["version"] == RUN_VERSION),
+        "This workspace was created by an older Library Atlas run policy and cannot be resumed. Saved reports remain available read-only; start a new run"
     );
-    Ok(plan)
+    plan.map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
 }
 fn identity_review_open(plan: &Plan) -> bool {
     (plan.stage == PipelineStage::FaceReview && plan.state == RunState::AwaitingFaceReview)
@@ -97,92 +105,29 @@ pub fn status(s: &Store) -> Result<Value> {
     let Some(p) = saved(s)? else {
         return Ok(json!({"available":false}));
     };
-    let estimate = remaining_estimate(s, &p)?;
+    let image_estimate = super::eta::estimate(s, &p)?;
+    let estimate = image_estimate.as_ref().map(|estimate| estimate.seconds);
+    let kind = image_estimate.as_ref().map(|estimate| estimate.kind);
+    let basis = image_estimate
+        .as_ref()
+        .map(|estimate| estimate.basis.as_str());
     Ok(
-        json!({"available":true,"identity_review_ready":identity_review_open(&p),"remaining_estimate_seconds":estimate,"estimate_basis":"Approximate time remaining: measured cost per success includes retries; complete-source partition forecasts become exact queue counts when frozen. Import/native discovery are estimated separately.","resumable":p.state.resumable(),"plan":p}),
+        json!({"available":true,"identity_review_ready":identity_review_open(&p),"remaining_estimate_seconds":estimate,"remaining_estimate_kind":kind,"estimate_basis":basis,"resumable":p.state.resumable(),"plan":p}),
     )
-}
-
-/// Once native discovery settles, forecast every remaining phase, not just images.
-/// No countdown before then: archive import size and OCR scope are not yet known.
-fn remaining_estimate(s: &Store, p: &Plan) -> Result<Option<f64>> {
-    if !p.completed.contains(&PipelineStage::Freeze) || p.stage == PipelineStage::Finished {
-        return Ok(None);
-    }
-    let rate = |phase: &str, fallback: f64| -> Result<f64> {
-        // Cost per successful result includes failed attempts and interruptions.
-        let (n,ms):(i64,f64)=s.db.query_row("SELECT COALESCE(sum(status='complete'),0),COALESCE(sum(elapsed_ms),0) FROM runtime_ledger WHERE phase=? AND elapsed_ms IS NOT NULL",[phase],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        Ok(if n >= 2 {
-            (ms / 1000. / n as f64).clamp(1., 720.)
-        } else {
-            fallback
-        })
-    };
-    let unsettled = |phase: &str, total: usize, version: Option<&str>| -> Result<usize> {
-        let count:i64=s.db.query_row("SELECT count(*) FROM visual_jobs WHERE phase=? AND (? IS NULL OR version=?) AND (status IN ('done','blocked','invalid_input') OR attempts>=2)",rusqlite::params![phase,version,version],|r|r.get(0))?;
-        Ok(total.saturating_sub(count as usize))
-    };
-    let selected = p.forecast["selected_images"].as_u64().unwrap_or(0) as usize;
-    let context_target = connected::discovery::image_limit(s, selected)?;
-    let image_rate = rate(
-        "visual-observation",
-        p.forecast["seconds_per_image"].as_f64().unwrap_or(60.),
-    )?;
-    let mut seconds = 0.;
-    if !p.completed.contains(&PipelineStage::Observe) {
-        seconds += unsettled("observe", selected, None)? as f64 * image_rate;
-    }
-    if !p.completed.contains(&PipelineStage::Context) {
-        seconds += unsettled("context-observe-v2", context_target, None)? as f64
-            * rate("context2-image", image_rate)?
-            + 120.;
-    }
-    if !p.completed.contains(&PipelineStage::Documents) {
-        seconds += connected::extraction::remaining_model_requests(s)? as f64
-            * rate("connected-request", 30.)?;
-    }
-    if !p.completed.contains(&PipelineStage::Reconcile) {
-        let planned = s.get("reconciliation_plan")?;
-        let count = if let Some(ref body) = planned {
-            serde_json::from_str::<Value>(body)?["packets"]
-                .as_array()
-                .map_or(0, Vec::len)
-        } else {
-            // Account for every sampled source and long OCR partitions, plus
-            // the bounded follow-up images, before exact packet grouping exists.
-            p.outcomes
-                .get("documents")
-                .and_then(|v| v["reconciliation_forecast_packets"].as_u64())
-                .or_else(|| {
-                    p.outcomes
-                        .get("context")
-                        .and_then(|v| v["reconciliation_forecast_packets"].as_u64())
-                })
-                .or_else(|| {
-                    p.outcomes
-                        .get("observe")
-                        .and_then(|v| v["reconciliation_forecast_packets"].as_u64())
-                })
-                .map_or_else(
-                    || reconcile::forecast_packets(s, selected),
-                    |n| Ok(n as usize),
-                )?
-        };
-        let version = planned.as_ref().map(|body| digest(body.as_bytes()));
-        seconds += unsettled("reconcile", count, version.as_deref())? as f64
-            * rate("reconciliation-request", 30.)?;
-    }
-    Ok(Some(seconds + 15.))
 }
 
 /// Classify available work using the same frozen/global limits as each executor.
 /// A worker dying is resumable; exhausted repair/request allowances are terminal.
 fn continuation(s: &Store, phase: PipelineStage) -> Result<PhaseState> {
-    ensure!(
-        matches!(phase, PipelineStage::Observe | PipelineStage::Reconcile),
-        "Unsupported continuation stage: {phase}"
-    );
     let _snapshot = s.snapshot()?;
+    match phase {
+        PipelineStage::Observe => observation_continuation(s),
+        PipelineStage::Reconcile => crate::prediction::runtime::phase_state(s),
+        _ => anyhow::bail!("Unsupported continuation stage: {phase}"),
+    }
+}
+fn observation_continuation(s: &Store) -> Result<PhaseState> {
+    let phase = PipelineStage::Observe;
     if saved(s)?.is_some_and(|p| {
         p.outcomes
             .get("automatic_gaps")
@@ -190,57 +135,21 @@ fn continuation(s: &Store, phase: PipelineStage) -> Result<PhaseState> {
     }) {
         return Ok(PhaseState::CompleteWithGaps);
     }
-    if phase == PipelineStage::Reconcile
-        && visual::status(s)?["successful"] == 0
-        && connected::discovery::records(s)?.is_empty()
-    {
-        return Ok(PhaseState::CompleteWithGaps);
-    }
-    let key = if phase == PipelineStage::Observe {
-        "visual_config"
-    } else {
-        "reconciliation_plan"
-    };
-    let Some(body) = s.get(key)? else {
-        return Ok(
-            if phase == PipelineStage::Reconcile && visual::status(s)?["successful"] == 0 {
-                PhaseState::CompleteWithGaps
-            } else {
-                PhaseState::Pending
-            },
-        );
+    let Some(body) = s.get("visual_config")? else {
+        return Ok(PhaseState::Pending);
     };
     let plan: Value = serde_json::from_str(&body)?;
     let version = digest(body.as_bytes());
-    let (used, repairs): (i64,i64) = s.db.query_row("SELECT COALESCE(sum(attempts),0),COALESCE(sum(max(attempts-1,0)),0) FROM visual_jobs WHERE phase=? AND (phase!='reconcile' OR version=?)",rusqlite::params![phase.as_str(),version],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let (unresolved, stale, room, repair_cap) = if phase == PipelineStage::Observe {
-        let current = visual::status(s)?;
-        (
-            current["unresolved_active"].as_u64().unwrap_or(0) > 0,
-            false,
-            visual::elapsed_seconds(s)? + 240.
-                <= visual::configured_time_limit(s)?.unwrap_or(0) as f64,
-            plan["max_repairs"].as_u64().unwrap_or(0),
-        )
-    } else {
-        let stale = plan["revision"] != reconcile::input_revision(s)?;
-        let max_packets = plan["max_packets"].as_u64().unwrap_or(0) as usize;
-        let max_repairs = plan["max_repairs"].as_u64().unwrap_or(0) as usize;
-        let (seconds, requests) = crate::completion::reconciliation_limits(
-            s,
-            plan["max_seconds"].as_u64().unwrap_or(0),
-            max_packets + max_repairs,
-        )?;
-        let elapsed:i64=s.db.query_row("SELECT COALESCE(sum(COALESCE(elapsed_ms,360000)),0) FROM runtime_ledger WHERE phase LIKE 'reconciliation-%'",[],|r|r.get(0))?;
-        (
-            stale || reconcile::records(s)?.len() != plan["packets"].as_array().map_or(0, Vec::len),
-            stale,
-            used < requests as i64
-                && elapsed as f64 / 1000. + crate::completion::RECONCILIATION_DEADLINE as f64
-                    <= seconds as f64,
-            max_repairs as u64,
-        )
-    };
+    let repairs: i64 = s.db.query_row(
+        "SELECT COALESCE(sum(max(attempts-1,0)),0) FROM visual_jobs WHERE phase='observe'",
+        [],
+        |r| r.get(0),
+    )?;
+    let current = visual::status(s)?;
+    let unresolved = current["unresolved_active"].as_u64().unwrap_or(0) > 0;
+    let room =
+        visual::elapsed_seconds(s)? + 240. <= visual::configured_time_limit(s)?.unwrap_or(0) as f64;
+    let repair_cap = plan["max_repairs"].as_u64().unwrap_or(0);
     if !unresolved {
         return Ok(PhaseState::Complete);
     }
@@ -248,13 +157,9 @@ fn continuation(s: &Store, phase: PipelineStage) -> Result<PhaseState> {
         return Ok(PhaseState::BudgetExhausted);
     }
     let pending:i64=s.db.query_row("SELECT count(*) FROM visual_jobs WHERE phase=? AND version=? AND status IN ('queued','failed','running') AND attempts<2 AND (attempts=0 OR ? < ?) AND (phase!='observe' OR asset NOT IN (SELECT asset FROM exclusions WHERE active=1))",rusqlite::params![phase.as_str(),version,repairs,repair_cap as i64],|r|r.get(0))?;
-    let missing = if phase == PipelineStage::Observe {
-        let recorded:i64=s.db.query_row("SELECT count(DISTINCT asset) FROM visual_jobs WHERE phase='observe' AND version=? AND asset NOT IN (SELECT asset FROM exclusions WHERE active=1)",[&version],|r|r.get(0))?;
-        recorded < visual::status(s)?["active"].as_i64().unwrap_or(0)
-    } else {
-        false
-    };
-    Ok(if stale || pending > 0 || missing {
+    let recorded:i64=s.db.query_row("SELECT count(DISTINCT asset) FROM visual_jobs WHERE phase='observe' AND version=? AND asset NOT IN (SELECT asset FROM exclusions WHERE active=1)",[&version],|r|r.get(0))?;
+    let missing = recorded < current["active"].as_i64().unwrap_or(0);
+    Ok(if pending > 0 || missing {
         PhaseState::Pending
     } else {
         PhaseState::CompleteWithGaps
@@ -265,18 +170,45 @@ fn save(s: &Store, p: &mut Plan) -> Result<()> {
     s.write(|tx| tx.set("fresh_pipeline", &serde_json::to_string(p)?))
 }
 
-fn open_face_review(s: &Store, p: &mut Plan) -> Result<Value> {
-    let tx = s.edit()?;
+fn open_face_review(s: &Store, p: &mut Plan, native: &Path) -> Result<Value> {
+    // Native preview work must not hold the writer while it talks to a worker.
+    // Save the stage first so cancellation resumes here, before any full analysis.
+    if p.state == RunState::AwaitingFaceReview {
+        return status(s);
+    }
+    p.stage = PipelineStage::FaceReview;
+    p.state = RunState::Running;
+    save(s, p)?;
     if !p.outcomes.contains_key("initial_face_grouping") {
+        let tx = s.edit()?;
         p.outcomes.insert(
             "initial_face_grouping".into(),
             scouting::refine_before_review(&tx)?,
         );
+        save(s, p)?;
+        tx.commit()?;
     }
-    p.stage = PipelineStage::FaceReview;
+    let prepared = crate::animals::feedback::prepare_summary(s, native, ANIMAL_PREVIEW_SECONDS)
+        .and_then(|preview| {
+            ensure!(
+                preview["ready"] == true,
+                "Animal feedback preview has not settled"
+            );
+            Ok(preview)
+        });
+    let preview = match prepared {
+        Ok(preview) => preview,
+        Err(error) => {
+            p.state = RunState::NeedsAttention;
+            p.error = Some(format!("{error:#}"));
+            save(s, p)?;
+            return Err(error);
+        }
+    };
+    p.outcomes.insert("initial_animal_grouping".into(), preview);
     p.state = RunState::AwaitingFaceReview;
+    p.error = None;
     save(s, p)?;
-    tx.commit()?;
     status(s)
 }
 /// Forecast from successful local runs with exactly the same model/worker pins.
@@ -392,7 +324,11 @@ fn finish_unavailable_phase(s: &Store, p: &mut Plan) -> Result<bool> {
         };
         let candidates = scouting::plan(s)?;
         let transaction = s.edit()?;
-        for (kind, candidates) in [("faces", candidates.faces), ("ocr", candidates.ocr)] {
+        for (kind, candidates) in [
+            ("faces", candidates.faces),
+            ("ocr", candidates.ocr),
+            ("animals", candidates.animals),
+        ] {
             for asset in candidates {
                 scouting::block_request(
                     s,
@@ -429,10 +365,11 @@ fn finish_unavailable_phase(s: &Store, p: &mut Plan) -> Result<bool> {
     if !p.completed.contains(&stage) {
         p.completed.push(stage);
     }
-    p.stage = STAGES
+    let order = STAGES;
+    p.stage = order
         .iter()
         .position(|s| *s == stage)
-        .and_then(|i| STAGES.get(i + 1))
+        .and_then(|i| order.get(i + 1))
         .copied()
         .context("Missing next automatic phase")?;
     p.state = RunState::Pending;
@@ -441,18 +378,29 @@ fn finish_unavailable_phase(s: &Store, p: &mut Plan) -> Result<bool> {
     Ok(true)
 }
 
+/// Run or resume the workspace's run. A fresh run snapshots prepared shared
+/// analysis assets; a resume keeps the saved archives, pins and budgets.
 pub fn run(
     s: &mut Store,
     o: Options<'_>,
     finish_review: bool,
+    assets: Option<&Path>,
     mut progress: impl FnMut(Progress),
 ) -> Result<Value> {
     let mut same_stage = None;
     let mut consecutive = 0;
     let mut last_successes = -1i64;
     loop {
-        let result = run_once(s, o, finish_review, &mut progress);
+        let result = run_once(s, o, finish_review, assets, &mut progress);
         if o.stop_after.is_some() {
+            return result;
+        }
+        if result.as_ref().is_ok_and(|value| {
+            value["plan"]["stage"] == "regional_assets"
+                && value["plan"]["state"] == "interrupted"
+                && value["plan"]["outcomes"]["regional_assets"]["cancelled"] == true
+        }) {
+            // A deliberate stop is resumable, but is never an automatic retry.
             return result;
         }
         let mut unavailable_source = false;
@@ -463,14 +411,15 @@ pub fn run(
                 e.is::<crate::worker::OcrUnavailable>()
                     || e.is::<crate::worker::TransportFailure>()
                     || unavailable_source
-                    || e.to_string().starts_with("Native worker stopped")
+                    || e.is::<crate::worker::NativeWorkerStopped>()
             }
         };
         if !recover {
             return result;
         }
         let mut p = saved(s)?.context("Missing recovery checkpoint")?;
-        let successes:i64=s.db.query_row("SELECT (SELECT count(*) FROM observations WHERE status='done')+(SELECT count(*) FROM visual_jobs WHERE status='done')+(SELECT count(*) FROM entries WHERE status='done')",[],|r|r.get(0))?;
+        let completed: i64 = s.db.query_row("SELECT (SELECT count(*) FROM observations WHERE status='done')+(SELECT count(*) FROM visual_jobs WHERE status='done')+(SELECT count(*) FROM entries WHERE status='done')",[],|r|r.get(0))?;
+        let successes = completed + crate::prediction::runtime::progress_token(s)? as i64;
         if same_stage == Some(p.stage) && successes == last_successes {
             consecutive += 1;
         } else {
@@ -499,7 +448,7 @@ pub fn run(
             total: STAGES.len(),
             reused: 0,
             failed: 0,
-            elapsed_seconds: (now() - p.started_ms) as f64 / 1000.,
+            elapsed_seconds: now().saturating_sub(p.started_ms) as f64 / 1000.,
         });
         let delay_ms = if unavailable_source {
             2_000 * consecutive
@@ -514,6 +463,7 @@ fn run_once(
     s: &mut Store,
     o: Options<'_>,
     finish_review: bool,
+    assets: Option<&Path>,
     mut progress: impl FnMut(Progress),
 ) -> Result<Value> {
     ensure!(
@@ -529,11 +479,27 @@ fn run_once(
         stop_after.is_none_or(|stage| STAGES.contains(&stage)),
         "Unknown checkpoint stage"
     );
-    let previous = saved(s)?;
+    let mut previous = saved(s)?;
+    crate::analysis_assets::validate_run_selection(s)?;
     ensure!(
         !finish_review || previous.is_some(),
         "No face review is waiting for approval"
     );
+    if let Some(p) = previous.as_mut()
+        && matches!(
+            p.state,
+            RunState::Complete | RunState::CompleteWithErrors | RunState::BudgetExhausted
+        )
+        && crate::prediction::runtime::phase_state(s)?.pending()
+    {
+        // Restored providers or changed analytical inputs resume the remaining
+        // dossier allowance; upstream sample/image work stays frozen and cached.
+        p.stage = PipelineStage::Reconcile;
+        p.state = RunState::Pending;
+        p.completed
+            .retain(|stage| !matches!(stage, PipelineStage::Reconcile | PipelineStage::Export));
+        save(s, p)?;
+    }
     if previous.as_ref().is_some_and(|p| {
         matches!(
             p.state,
@@ -568,9 +534,11 @@ fn run_once(
             s.get("inventory")?.is_none() && s.get("candidates")?.is_none(),
             "Use a new workspace for this fresh workflow"
         );
+        let root = assets.context("A fresh run requires prepared shared analysis assets")?;
+        crate::analysis_assets::freeze_for_new_regional_run(s, root)?;
         crate::execution::initialize_pilot(s, o.max_seconds, true)?;
         Plan {
-            version: REVIEWED_VERSION.into(),
+            version: RUN_VERSION.into(),
             archives: o.archives.to_vec(),
             percent: o.percent,
             native_digest: String::new(),
@@ -589,16 +557,32 @@ fn run_once(
             recoveries: vec![],
         }
     };
-    s.write(|tx| tx.set("reviewed_pilot", REVIEWED_VERSION))?;
+    let order = STAGES;
+    ensure!(
+        stop_after.is_none_or(|stage| order.contains(&stage)),
+        "Checkpoint is not part of the saved run policy"
+    );
     let approved = p.completed.contains(&PipelineStage::FaceReview);
     ensure!(
         !finish_review || approved || p.stage == PipelineStage::FaceReview,
         "Finish initial scouting before approving face review"
     );
+    ensure!(
+        !finish_review
+            || approved
+            || p.outcomes
+                .get("face_review")
+                .is_some_and(|v| v["confirmed_ms"].is_u64())
+            || (p.state == RunState::AwaitingFaceReview
+                && p.outcomes
+                    .get("initial_animal_grouping")
+                    .is_some_and(|v| v["ready"] == true)),
+        "Wait for people and pet preparation before continuing analysis"
+    );
     if finish_review && !approved && !p.outcomes.contains_key("face_review") {
         p.outcomes.insert(
             "face_review".into(),
-            json!({"state":"confirmed","confirmed_ms":now()}),
+            json!({"state":"confirmed","outcome":"user_confirmed","confirmed_ms":now()}),
         );
         save(s, &mut p)?;
     }
@@ -607,8 +591,11 @@ fn run_once(
         .get("face_review")
         .and_then(|v| v["confirmed_ms"].as_u64());
     let finish_review = finish_review || confirmed_ms.is_some();
-    if p.stage == PipelineStage::FaceReview && !finish_review {
-        return open_face_review(s, &mut p);
+    if p.stage == PipelineStage::FaceReview
+        && !finish_review
+        && p.state == RunState::AwaitingFaceReview
+    {
+        return open_face_review(s, &mut p, o.native);
     }
     // Save selected archives before hashing large model files so cancellation is resumable.
     save(s, &mut p)?;
@@ -661,16 +648,16 @@ fn run_once(
         }
     }
     let begin = if p.stage == PipelineStage::Finished {
-        STAGES.len()
+        order.len()
     } else {
-        STAGES
+        order
             .iter()
             .position(|x| *x == p.stage)
             .context("Unknown saved workflow phase")?
     };
-    for (i, stage) in STAGES.iter().copied().enumerate().skip(begin) {
+    for (i, stage) in order.iter().copied().enumerate().skip(begin) {
         if stage == PipelineStage::FaceReview && !finish_review {
-            return open_face_review(s, &mut p);
+            return open_face_review(s, &mut p, o.native);
         }
         p.stage = stage;
         p.state = RunState::Running;
@@ -679,10 +666,10 @@ fn run_once(
         progress(Progress {
             stage: format!("Preparing {}", stage.as_str().replace('_', " ")),
             completed: i,
-            total: STAGES.len(),
+            total: order.len(),
             reused: 0,
             failed: 0,
-            elapsed_seconds: (now() - p.started_ms) as f64 / 1000.,
+            elapsed_seconds: now().saturating_sub(p.started_ms) as f64 / 1000.,
         });
         let result = (|| -> Result<Value> {
             match stage {
@@ -714,6 +701,7 @@ fn run_once(
                         json!({"assets":inv.assets.len(),"complete":inv.complete,"unreadable_archives":unreadable_archives}),
                     )
                 }
+                PipelineStage::RegionalAssets => crate::analysis_assets::regional::prepare_for_run(s, &mut progress),
                 PipelineStage::Candidates => {
                     let plan = freeze_candidates(s, p.percent, "atlas-1", 2, 2)?;
                     p.forecast = forecast(
@@ -737,7 +725,13 @@ fn run_once(
                 }
                 PipelineStage::Preview => super::preview::run(s, o.inference, o.model, &mut progress),
                 PipelineStage::FaceReview => {
-                    Ok(json!({"state":"complete","confirmed_ms":confirmed_ms.unwrap_or_else(now)}))
+                    if !p.outcomes.contains_key("initial_face_grouping") {
+                        let tx = s.edit()?;
+                        let grouping = scouting::refine_before_review(&tx)?;
+                        tx.commit()?;
+                        p.outcomes.insert("initial_face_grouping".into(), grouping);
+                    }
+                    Ok(json!({"state":"complete","outcome":if confirmed_ms.is_some(){"user_confirmed"}else{"automatic_unreviewed"},"confirmed_ms":confirmed_ms}))
                 }
                 PipelineStage::Freeze => {
                     scouting::freeze_identity_base(s)?;
@@ -756,22 +750,15 @@ fn run_once(
                         &mut progress,
                     )
                 }
+                // The dossier uses saved evidence only; no separate context pass runs.
                 PipelineStage::Context => {
-                    connected::discovery::run(s, o.native, o.inference, o.model, &mut progress)
+                    Ok(json!({"state":"complete","policy":"saved-evidence-only","new_sources":0}))
                 }
                 PipelineStage::Documents => connected::extraction::run(s, o.inference, o.model, &mut progress),
                 PipelineStage::Reconcile => {
-                    if visual::status(s)?["successful"] == 0
-                        && connected::discovery::records(s)?.is_empty()
-                    {
-                        return Ok(
-                            json!({"state":"complete_with_gaps","skipped":"no_usable_original_observations","planned_packets":0,"successful_packets":0,"stale":false}),
-                        );
-                    }
-                    reconcile::refresh_plan(s)?;
-                    reconcile::run(s, o.inference, o.model, true, &mut progress)
+                    crate::prediction::runtime::run(s, o.native, o.inference, o.model, &mut progress)
                 }
-                PipelineStage::Export => connected::export(s),
+                PipelineStage::Export => crate::prediction::publication::export(s),
                 PipelineStage::Finished => anyhow::bail!("Finished is not an executable stage"),
             }
         })().and_then(|mut payload| {
@@ -781,16 +768,7 @@ fn run_once(
             PhaseOutcome::from_value(stage, payload)
         });
         match result {
-            Ok(mut outcome) => {
-                if matches!(stage, PipelineStage::Context | PipelineStage::Documents)
-                    && matches!(
-                        outcome.state,
-                        PhaseState::Complete | PhaseState::CompleteWithGaps
-                    )
-                {
-                    outcome.payload["reconciliation_forecast_packets"] =
-                        json!(reconcile::make_packets(s)?.len());
-                }
+            Ok(outcome) => {
                 p.outcomes.insert(stage.to_string(), outcome.payload);
                 if outcome.state.pending() {
                     p.state = RunState::Interrupted;
@@ -810,25 +788,53 @@ fn run_once(
         }
         // Publish face-review readiness in the same transaction as regrouping.
         // An explicit stop at the preview retains its existing checkpoint.
-        let next = STAGES
-            .get(i + 1)
-            .copied()
-            .unwrap_or(PipelineStage::Finished);
+        let next = order.get(i + 1).copied().unwrap_or(PipelineStage::Finished);
         if next == PipelineStage::FaceReview && !finish_review && stop_after != Some(stage) {
-            return open_face_review(s, &mut p);
+            return open_face_review(s, &mut p, o.native);
         }
         p.stage = next;
         p.state = RunState::Pending;
         save(s, &mut p)?;
-        if stop_after == Some(stage) && i + 1 < STAGES.len() {
+        if stop_after == Some(stage) && i + 1 < order.len() {
             p.state = RunState::Interrupted;
             save(s, &mut p)?;
             return status(s);
         }
     }
-    // Feedback can arrive after reconciliation returns or while the report exports.
-    // Hold a short writer transaction for the final freshness check and checkpoint.
-    let tx = s.edit()?;
+    finalize(s, p)
+}
+
+/// Settle the run's terminal state. The checks rebuild the publication basis,
+/// so they run outside the writer lock; the result commits only if no feedback
+/// or edit landed meanwhile. After repeated contention the checks run under the
+/// lock so the run still finishes.
+fn finalize(s: &Store, p: Plan) -> Result<Value> {
+    const OPTIMISTIC_ATTEMPTS: usize = 2;
+    for attempt in 0..=OPTIMISTIC_ATTEMPTS {
+        let mut next = p.clone();
+        let tx = if attempt == OPTIMISTIC_ATTEMPTS {
+            let tx = s.edit()?;
+            settle(s, &mut next)?;
+            tx
+        } else {
+            let before = s.revision_token()?;
+            settle(s, &mut next)?;
+            let tx = s.edit()?;
+            if s.revision_token()? != before {
+                drop(tx);
+                continue;
+            }
+            tx
+        };
+        save(s, &mut next)?;
+        tx.commit()?;
+        return status(s);
+    }
+    unreachable!("the final attempt always settles under the writer lock")
+}
+
+/// Decide the terminal or reopened state from current saved work, without writing.
+fn settle(s: &Store, p: &mut Plan) -> Result<()> {
     let current_observation = continuation(s, PipelineStage::Observe)?;
     if current_observation == PhaseState::Pending {
         p.stage = PipelineStage::Observe;
@@ -844,56 +850,45 @@ fn run_once(
             ]
             .contains(stage)
         });
-        save(s, &mut p)?;
-        tx.commit()?;
-        return status(s);
+        return Ok(());
     }
     let mut current_visual = visual::status(s)?;
     current_visual["state"] = json!(current_observation);
     p.outcomes.insert("observe".into(), current_visual);
     let current_reconciliation = continuation(s, PipelineStage::Reconcile)?;
-    let reconciliation_plan: Option<Value> = s.get_json("reconciliation_plan")?;
-    let stale = if let Some(plan) = reconciliation_plan {
-        plan["revision"] != reconcile::input_revision(s)?
-    } else {
-        false
-    };
     if current_reconciliation == PhaseState::Pending {
         p.stage = PipelineStage::Reconcile;
         p.state = RunState::Interrupted;
         p.completed
             .retain(|stage| ![PipelineStage::Reconcile, PipelineStage::Export].contains(stage));
-        save(s, &mut p)?;
-        tx.commit()?;
-        return status(s);
+        return Ok(());
     }
-    if p.outcomes["export"]["revision"] != connected::build(s)?.revision {
+    let expected_revision = crate::prediction::publication::derive(s)?.1.basis_hash;
+    // Older or partially migrated plans can lack an outcome; treat it as absent.
+    let export = p.outcomes.get("export").unwrap_or(&Value::Null);
+    if export["state"] != "refresh_needed" && export["revision"] != expected_revision {
         p.stage = PipelineStage::Export;
         p.state = RunState::Interrupted;
         p.completed.retain(|stage| *stage != PipelineStage::Export);
-        save(s, &mut p)?;
-        tx.commit()?;
-        return status(s);
+        return Ok(());
     }
     p.outcomes
         .get_mut("reconcile")
         .context("Missing reconciliation outcome")?["state"] = json!(current_reconciliation);
-    p.outcomes.get_mut("reconcile").unwrap()["stale"] = json!(stale);
+    p.outcomes
+        .get_mut("reconcile")
+        .context("Missing reconciliation outcome")?["stale"] = json!(false);
     // Live source exclusions may settle earlier failed work. Audit the active
     // queues now rather than preserving a stale stage summary as an error.
-    for (stage, mut outcome) in [
-        ("context", connected::discovery::status(s)?),
-        ("documents", connected::extraction::status(s)?),
-    ] {
-        if p.outcomes
-            .get("automatic_gaps")
-            .is_some_and(|v| v.get(stage).is_some())
-        {
-            outcome["state"] = json!("complete_with_gaps");
-        }
-        p.outcomes.insert(stage.into(), outcome);
+    let mut documents = connected::extraction::status(s)?;
+    if p.outcomes
+        .get("automatic_gaps")
+        .is_some_and(|v| v.get("documents").is_some())
+    {
+        documents["state"] = json!("complete_with_gaps");
     }
-    let audit = super::coverage::final_audit(s, &p.outcomes)?;
+    p.outcomes.insert("documents".into(), documents);
+    let audit = crate::prediction::runtime::final_audit(s)?;
     p.outcomes.insert("completion_audit".into(), audit);
     let observation = &p.outcomes["observe"];
     let rec = &p.outcomes["reconcile"];
@@ -904,7 +899,7 @@ fn run_once(
     let coverage_errors = p.outcomes["completion_audit"]["complete"] != true;
     let gaps = coverage_errors
         || p.outcomes.contains_key("automatic_gaps")
-        || p.outcomes["import"]["unreadable_archives"]
+        || p.outcomes.get("import").unwrap_or(&Value::Null)["unreadable_archives"]
             .as_u64()
             .unwrap_or(0)
             > 0
@@ -922,7 +917,5 @@ fn run_once(
     } else {
         RunState::Complete
     };
-    save(s, &mut p)?;
-    tx.commit()?;
-    status(s)
+    Ok(())
 }

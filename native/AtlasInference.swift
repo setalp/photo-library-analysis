@@ -1,4 +1,5 @@
 import CoreImage
+import CryptoKit
 import Darwin
 import Foundation
 import MLX
@@ -10,14 +11,41 @@ import Metal
 import Tokenizers
 
 struct Request: Decodable {
+    struct Reasoning: Decodable {
+        let profile: String
+        let maxTokens: Int
+        let templateSHA256: String
+        enum CodingKeys: String, CodingKey {
+            case profile
+            case maxTokens = "max_tokens"
+            case templateSHA256 = "template_sha256"
+        }
+    }
+    static let reasoningProfile = "gemma4-thought-json-v1"
+    // A separate capability preserves the original profile's frozen ceiling.
+    static let extendedReasoningProfile = "gemma4-thought-json-v2"
+    // Evaluation profile: model-author sampling in the thought channel only.
+    // A fixed per-request seed makes trials reproducible and order independent.
+    static let sampledReasoningProfile = "gemma4-thought-json-v3"
+    static func reasoningLimit(_ profile: String) -> Int {
+        switch profile {
+        case reasoningProfile: return 768
+        case extendedReasoningProfile: return 3840
+        case sampledReasoningProfile: return 3840
+        default: return 0
+        }
+    }
+    static let reasoningTemplate =
+        "36e3a42e5cf14cd0020e72d92e1fdd9970f59b82170e421f0cbe1bb42bead3f0"
     let id: String
     let prompt: String
     let image: String?
     let schema: String
     let maxTokens: Int
     let traceTokens: Bool?
+    let reasoning: Reasoning?
     enum CodingKeys: String, CodingKey {
-        case id, prompt, image, schema
+        case id, prompt, image, schema, reasoning
         case maxTokens = "max_tokens"
         case traceTokens = "trace_tokens"
     }
@@ -94,6 +122,23 @@ func emit(_ object: [String: Any]) throws {
             let started = ProcessInfo.processInfo.systemUptime
             let context = try await VLMModelFactory.shared.load(
                 from: directory, using: #huggingFaceTokenizerLoader())
+            let templateDigest =
+                (try? Data(contentsOf: directory.appendingPathComponent("chat_template.jinja")))
+                .map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? ""
+            let reasoningAvailable =
+                context.model is Gemma4Unified
+                && templateDigest == Request.reasoningTemplate
+            func validateReasoning(_ request: Request) throws {
+                if let reasoning = request.reasoning {
+                    guard reasoningAvailable, reasoning.templateSHA256 == templateDigest else {
+                        throw NSError(
+                            domain: "AtlasReasoning", code: 1,
+                            userInfo: [
+                                NSLocalizedDescriptionKey: "Pinned reasoning template unavailable"
+                            ])
+                    }
+                }
+            }
             let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: context.tokenizer)
             let grammarTokenizer = try GrammarTokenizer(
                 vocab: vocabulary.vocab, vocabType: vocabulary.vocabType,
@@ -111,6 +156,12 @@ func emit(_ object: [String: Any]) throws {
                     "max_batch_width": 4, "max_input_tokens": 8192,
                     "text_prefill_chunk_tokens": 128, "wired_limit_requested_bytes": wiredBudget,
                     "physical_memory_bytes": physicalMemory, "metal_device": metalDeviceName,
+                    "reasoning_profiles": reasoningAvailable
+                        ? [
+                            Request.reasoningProfile, Request.extendedReasoningProfile,
+                            Request.sampledReasoningProfile,
+                        ] : [],
+                    "reasoning_template_sha256": templateDigest,
                 ])
                 while let line = readLine() {
                     var requestID = "unknown"
@@ -127,15 +178,21 @@ func emit(_ object: [String: Any]) throws {
                             var counts: [[String: Any]] = []
                             for request in envelope.measure {
                                 do {
+                                    try validateReasoning(request)
                                     let input = try await prepareAtlasInput(
                                         request, context: context)
                                     counts.append([
                                         "id": request.id, "input_tokens": input.text.tokens.size,
                                     ])
                                 } catch {
-                                    counts.append([
+                                    var row: [String: Any] = [
                                         "id": request.id, "error": error.localizedDescription,
-                                    ])
+                                    ]
+                                    // The engine trims evidence only on this stable code.
+                                    if let code = AtlasErrorCode.of(error) {
+                                        row["error_code"] = code
+                                    }
+                                    counts.append(row)
                                 }
                             }
                             try emit(["measurements": counts])
@@ -145,6 +202,14 @@ func emit(_ object: [String: Any]) throws {
                         if let envelope = try? JSONDecoder().decode(
                             BatchEnvelope.self, from: Data(line.utf8))
                         {
+                            guard envelope.batch.allSatisfy({ $0.reasoning == nil }) else {
+                                throw NSError(
+                                    domain: "AtlasReasoning", code: 2,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey:
+                                            "Reasoning requires an independent single request"
+                                    ])
+                            }
                             try await emit(
                                 observeBatch(
                                     envelope.batch, context: context, tokenizer: grammarTokenizer))
@@ -153,9 +218,19 @@ func emit(_ object: [String: Any]) throws {
                         }
                         let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
                         requestID = request.id
+                        try validateReasoning(request)
+                        if request.reasoning != nil {
+                            try await emit(
+                                observeReasoned(
+                                    request, context: context, tokenizer: grammarTokenizer))
+                            Memory.clearCache()
+                            continue
+                        }
                         let batch = try await observeBatch(
                             [request], context: context, tokenizer: grammarTokenizer)
-                        var response = (batch["results"] as! [[String: Any]])[0]
+                        guard let results = batch["results"] as? [[String: Any]],
+                            var response = results.first
+                        else { throw NSError(domain: "AtlasInference", code: 7) }
                         for key in ["seconds", "prefill_seconds", "peak_mlx_bytes"] {
                             response[key] = batch[key]
                         }

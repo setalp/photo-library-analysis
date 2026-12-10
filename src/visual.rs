@@ -195,7 +195,7 @@ pub fn records(store: &Store) -> Result<BTreeMap<String, Value>> {
     let _snapshot = store.snapshot()?;
     let excluded = evidence::excluded(store)?;
     let mut records = BTreeMap::new();
-    for row in store.completed_jobs("observe", None, false)? {
+    for row in store.completed_jobs("observe", None)? {
         let (asset, body) = (row.asset, row.body);
         if excluded.contains(&asset) {
             continue;
@@ -217,7 +217,7 @@ pub(crate) fn supplemental_records(
 ) -> Result<BTreeMap<String, Value>> {
     let excluded = evidence::excluded(store)?;
     let mut records = BTreeMap::new();
-    for row in store.completed_jobs(phase, version, false)? {
+    for row in store.completed_jobs(phase, version)? {
         let (asset, body) = (row.asset, row.body);
         if !excluded.contains(&asset) {
             records.insert(asset, serde_json::from_str(&body)?);
@@ -251,7 +251,7 @@ pub fn status(store: &Store) -> Result<Value> {
     )?;
     let active = selected.iter().filter(|id| !excluded.contains(*id)).count();
     Ok(
-        json!({"requested":selected.len(),"selected":selected.len(),"excluded":selected.iter().filter(|id|excluded.contains(*id)).count(),"active":active,"successful":completed.len(),"failed_including_excluded":failed,"unresolved_active":active.saturating_sub(completed.len()),"elapsed_seconds":elapsed_seconds(store)?,"completion_first":crate::execution::enabled(store)?,"effective_max_seconds":configured_time_limit(store)?.filter(|n|*n!=crate::execution::UNLIMITED_SECONDS),"completion_extension":crate::completion::saved(store)?,"findings_completion_extension":crate::completion::findings_saved(store)?,"reconciliation_repair_encoding":store.get("reconciliation_repair_encoding")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,"execution_batch_width_limit":batch_width_limit(store)?,"execution_history":store.get("visual_execution_history")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?.unwrap_or(json!([])),"observation_repair_limit":if crate::execution::enabled(store)? {selected.len().max(1)} else {selected.len().div_ceil(10).max(1)},"sample":crate::expansion::status(store)?,"configuration":store.get("visual_config")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?}),
+        json!({"requested":selected.len(),"selected":selected.len(),"excluded":selected.iter().filter(|id|excluded.contains(*id)).count(),"active":active,"successful":completed.len(),"failed_including_excluded":failed,"unresolved_active":active.saturating_sub(completed.len()),"elapsed_seconds":elapsed_seconds(store)?,"completion_first":crate::execution::enabled(store)?,"effective_max_seconds":configured_time_limit(store)?.filter(|n|*n!=crate::execution::UNLIMITED_SECONDS),"completion_extension":crate::completion::saved(store)?,"reconciliation_repair_encoding":store.get("reconciliation_repair_encoding")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,"execution_batch_width_limit":batch_width_limit(store)?,"execution_history":store.get("visual_execution_history")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?.unwrap_or(json!([])),"observation_repair_limit":if crate::execution::enabled(store)? {selected.len().max(1)} else {selected.len().div_ceil(10).max(1)},"sample":crate::expansion::status(store)?,"configuration":store.get("visual_config")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?}),
     )
 }
 
@@ -300,7 +300,8 @@ pub fn enrich(
     };
     // A local interrupted request can be retried, but its unknown cost must be
     // charged conservatively. No cloud request is involved in this state.
-    store.write(|tx| Ok(tx.execute("UPDATE runtime_ledger SET elapsed_ms=CASE WHEN phase='visual-text-verification' THEN 30000 WHEN phase='visual-native-source' THEN 90000 WHEN phase='reconciliation-request' THEN ? ELSE 240000 END,status='interrupted_upper_bound',detail=detail || '; interrupted; request upper-bound charge' WHERE status='running'",[crate::completion::RECONCILIATION_DEADLINE as i64*1000])?))?;
+    // Animal rows are owned and recovered by `animals` (which may be running).
+    store.write(|tx| Ok(tx.execute("UPDATE runtime_ledger SET elapsed_ms=CASE WHEN phase='visual-text-verification' THEN 30000 WHEN phase='visual-native-source' THEN 90000 ELSE 240000 END,status='interrupted_upper_bound',detail=detail || '; interrupted; request upper-bound charge' WHERE status='running' AND COALESCE(detail,'') NOT LIKE 'animal-embedding-v1:%' AND COALESCE(detail,'') NOT LIKE 'native-envelope-v1:%'",[])?))?;
     crate::execution::recover_interrupted_jobs(
         store,
         "UPDATE visual_jobs SET status='failed',error='Interrupted before durable response' WHERE status='running'",
@@ -359,7 +360,6 @@ pub fn enrich(
     let faces = scouting::faces(store)?;
     let ocr = crate::verification::records(store)?;
     let document_clues = crate::workflow::document_clues(store, &ocr)?;
-    let reviewed = crate::workflow::pipeline::reviewed(store)?;
     let unattended = crate::execution::unattended(store)?;
     for id in &ids {
         if unattended && store.db.query_row("SELECT EXISTS(SELECT 1 FROM visual_jobs WHERE phase='observe' AND version=? AND asset=?)",params![version,id],|r|r.get::<_, bool>(0))? {
@@ -374,15 +374,15 @@ pub fn enrich(
                 .collect::<Vec<_>>(),
             ocr.get(id).unwrap_or(&json!({"ocr":[]})),
         )?;
+        crate::animals::scene::context(store, id, &mut context)?;
         crate::workflow::add_document_clues(&mut context, document_clues.get(id));
         let request_id =
             digest(format!("{id}/{version}/{}", serde_json::to_string(&context)?).as_bytes());
-        if reviewed {
-            store.write(|tx| Ok(tx.execute(
-                "INSERT OR IGNORE INTO visual_jobs(id,asset,phase,version,status,attempts,context,body,raw) SELECT ?,asset,'observe',?,'done',0,context,body,raw FROM visual_jobs WHERE phase='image-preview' AND asset=? AND context=? AND status='done'",
-                params![request_id,version,id,context.to_string()],
-            )?))?;
-        }
+        // Reuse a matching completed preview observation instead of repeating it.
+        store.write(|tx| Ok(tx.execute(
+            "INSERT OR IGNORE INTO visual_jobs(id,asset,phase,version,status,attempts,context,body,raw) SELECT ?,asset,'observe',?,'done',0,context,body,raw FROM visual_jobs WHERE phase='image-preview' AND asset=? AND context=? AND status='done'",
+            params![request_id,version,id,context.to_string()],
+        )?))?;
         store.write(|tx| Ok(tx.execute("INSERT OR IGNORE INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES(?,?,'observe',?,'queued',0,?)",params![request_id,id,version,context.to_string()])?))?;
     }
     #[derive(Clone)]
@@ -469,8 +469,8 @@ pub fn enrich(
             .map(|section| (section, response["body"].clone())))
     };
     let make_request = |job: &Pending, path: &Path| -> Result<Value> {
-        let mut prompt = crate::workflow::observation_prompt(store, &job.context)?;
-        let mut schema = crate::workflow::observation_schema(store, &job.context)?;
+        let mut prompt = crate::workflow::observation_prompt(&job.context)?;
+        let mut schema = crate::workflow::observation_schema(&job.context)?;
         let mut max_tokens = config.max_tokens;
         if let Some((section, existing)) = repair_input(job)? {
             prompt.push_str(&format!("\nFor this retry the photo classification is {} with {} layout. Return only the {section} array inside one JSON object. Omit all other sections and use only directly supported details.",existing["medium"],existing["layout"]));

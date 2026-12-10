@@ -1,0 +1,35 @@
+{
+  "ablation": "baseline",
+  "adapter_revision": 0,
+  "adapter_sha256": "ae1eae1d76e5b7c865c4122ce366a08025842566d2d96c75cc13e6353a73db0d",
+  "adapter_version": "fixture-v1",
+  "baseline_id": "baseline",
+  "benchmark_sha256": "9a5ba930531973ccda1e96fe65a56f655fa0fbd1bc731b65145d6ca77570077f",
+  "budget_version": "analysis-effort-v1",
+  "candidate_index": 0,
+  "comparison_basis": "identical_inputs",
+  "component": "reasoning",
+  "configuration_id": "baseline",
+  "experiment_id": "fixture",
+  "hardware": "fictional",
+  "model_id": "fictional",
+  "model_sha256": "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
+  "observation_width": 1,
+  "os": "fictional",
+  "policy_version": "candidate-policy-v1",
+  "prompt_sha256": "cf07194ee232eb531e15f690000d19846dea69cf05504782658afcfacb9228a2",
+  "quantization": "none",
+  "quantization_sha256": "00337646bb399b2abd588064f50b7de7cca824b6598885681211cf09ec41de3d",
+  "rules_sha256": "7d5b483045a2e80644dd552aa2fb6929b25386c623bd608ff96f30f971ba5dd7",
+  "runtime_version": "fictional-v1",
+  "schema_version": "atlas-predictive-experiment-1",
+  "selected_inputs": {
+    "library": [
+      "c8cbe09ec32e0f64165d1f5262f76a4839188f11f522446d1a217ff9b3ac547a"
+    ]
+  },
+  "split": "development",
+  "track": "fixed_evidence_reasoning",
+  "worker_sha256": "87eba76e7f3164534045ba922e7770fb58bbd14ad732bbf5ba6f11cc56989e6e",
+  "worker_version": "fictional-v1"
+}

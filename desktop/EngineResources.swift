@@ -9,4 +9,5 @@ struct EngineResources: Sendable {
     var inferenceWorker: URL { directory.appendingPathComponent("AtlasInference") }
 
     var modelManifest: URL { directory.appendingPathComponent("development-model.json") }
+    var analysisAssetSeeds: URL { root.appendingPathComponent("AnalysisAssets", isDirectory: true) }
 }

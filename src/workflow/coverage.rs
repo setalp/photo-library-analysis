@@ -13,18 +13,42 @@ struct Counts {
     pending: usize,
     unchecked: usize,
     excluded: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    unavailable: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    successful_zero: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Include both planned probes and preparation added for selected/context images.
 /// An absent required row is pending, never a successful empty face/OCR result.
 pub fn native(store: &Store) -> Result<Value> {
     let excluded = evidence::excluded(store)?;
+    let automatic = crate::animals::enabled(store)?;
     let mut required = BTreeSet::<(String, String, String)>::new();
     for (key, fields) in [
-        ("candidates", vec![("faces", "faces"), ("ocr", "ocr")]),
+        (
+            "candidates",
+            if automatic {
+                vec![("faces", "faces"), ("ocr", "ocr"), ("animals", "animals")]
+            } else {
+                vec![("faces", "faces"), ("ocr", "ocr")]
+            },
+        ),
         (
             "visual_sample",
-            vec![("selected", "faces"), ("selected", "ocr")],
+            if automatic {
+                vec![
+                    ("selected", "faces"),
+                    ("selected", "ocr"),
+                    ("selected", "animals"),
+                ]
+            } else {
+                vec![("selected", "faces"), ("selected", "ocr")]
+            },
         ),
     ] {
         if let Some(id) = store.get(key)? {
@@ -50,14 +74,18 @@ pub fn native(store: &Store) -> Result<Value> {
             .flatten()
             .filter_map(Value::as_str)
         {
-            for stage in ["faces", "ocr"] {
+            for stage in if automatic {
+                vec!["faces", "ocr", "animals"]
+            } else {
+                vec!["faces", "ocr"]
+            } {
                 required.insert((source.into(), stage.into(), String::new()));
             }
         }
     }
     let native_version = store.get("scout_version")?;
     let mut rows = BTreeMap::new();
-    let mut q = store.db.prepare("SELECT asset,stage,status,body,version FROM observations WHERE stage IN ('faces','ocr') ORDER BY rowid")?;
+    let mut q = store.db.prepare("SELECT asset,stage,status,body,version FROM observations WHERE stage IN ('faces','ocr','animals') ORDER BY rowid")?;
     for row in q.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -68,6 +96,9 @@ pub fn native(store: &Store) -> Result<Value> {
         ))
     })? {
         let (source, stage, status, body, version) = row?;
+        if stage == "animals" && !automatic {
+            continue;
+        }
         if native_version.as_ref().is_some_and(|v| *v != version) {
             continue;
         }
@@ -87,6 +118,9 @@ pub fn native(store: &Store) -> Result<Value> {
         .into_iter()
         .map(|s| (s.into(), Counts::default()))
         .collect();
+    if automatic {
+        counts.insert("animals".into(), Counts::default());
+    }
     let mut errors = vec![];
     let mut rejected_regions = 0;
     for (source, stage, request) in required {
@@ -100,12 +134,29 @@ pub fn native(store: &Store) -> Result<Value> {
         match row.map(|r| r.0.as_str()) {
             Some("done") => {
                 c.done += 1;
+                if stage == "animals"
+                    && let Some(body) = row.and_then(|r| r.1.as_ref())
+                {
+                    let body: Value = serde_json::from_str(body)?;
+                    if body["animals"].as_array().is_some_and(Vec::is_empty) {
+                        c.successful_zero += 1;
+                    }
+                }
                 if stage == "ocr"
                     && let Some(body) = row.and_then(|r| r.1.as_ref())
                 {
                     let body: Value = serde_json::from_str(body)?;
                     rejected_regions += body["rejected_regions"].as_array().map_or(0, Vec::len);
                 }
+            }
+            Some("blocked")
+                if stage == "animals"
+                    && row
+                        .and_then(|r| r.1.as_deref())
+                        .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                        .is_some_and(|b| b["status"] == "unavailable") =>
+            {
+                c.unavailable += 1
             }
             Some("failed" | "blocked" | "invalid_input") => c.failed += 1,
             _ if stage == "ocr-verify" && crop_pass_finished => c.unchecked += 1,
@@ -125,7 +176,7 @@ pub fn native(store: &Store) -> Result<Value> {
         }
     }
     Ok(
-        json!({"complete":counts.values().all(|c|c.failed+c.pending+c.unchecked==0)&&rejected_regions==0,"stages":counts,"rejected_ocr_regions":rejected_regions,"errors":errors}),
+        json!({"complete":counts.values().all(|c|c.failed+c.pending+c.unchecked+c.unavailable==0)&&rejected_regions==0,"stages":counts,"rejected_ocr_regions":rejected_regions,"errors":errors}),
     )
 }
 

@@ -157,6 +157,8 @@ impl Observation {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Grounded {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animal_observations: Vec<crate::animals::scene::Observation>,
     pub observation: Observation,
     pub warnings: Vec<String>,
     pub rejected_fields: Vec<Value>,
@@ -536,6 +538,7 @@ pub fn validate(body: &Value, context: &Value) -> Result<Grounded> {
         ));
     }
     Ok(Grounded {
+        animal_observations: Vec::new(),
         native_fields: literal_fields(context),
         observation,
         warnings,

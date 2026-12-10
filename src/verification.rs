@@ -487,10 +487,12 @@ pub fn run(
                 }
             }
             if !worker.is_alive()? {
-                ensure!(
-                    completion_first,
-                    "Native worker stopped; crop checks can resume"
-                );
+                if !completion_first {
+                    return Err(crate::worker::NativeWorkerStopped(
+                        "Native worker stopped; crop checks can resume",
+                    )
+                    .into());
+                }
                 if worker.restart(std::time::Duration::from_secs(5)).is_err() {
                     backend_unavailable = true;
                     break 'passes;
@@ -566,10 +568,12 @@ pub fn run(
             break;
         }
     }
-    ensure!(
-        completion_first || worker.is_alive()?,
-        "Native worker stopped; resume crop checks before visual observation"
-    );
+    if !(completion_first || worker.is_alive()?) {
+        return Err(crate::worker::NativeWorkerStopped(
+            "Native worker stopped; resume crop checks before visual observation",
+        )
+        .into());
+    }
     let completed = crop_records(store)?;
     let decisions: Vec<_> = completed
         .values()

@@ -1,11 +1,8 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use library_atlas::{
-    evidence, grounding, inventory, profile, reconcile, report, sampling, scouting,
-    store::{Store, atomic_write},
-    visual,
-    worker::Worker,
-    workflow,
+    evidence, grounding, inventory, profile, report, sampling, scouting, store::Store, visual,
+    worker::Worker, workflow,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -14,13 +11,47 @@ use std::path::PathBuf;
 #[command(version, about = "Library Atlas: local photo-library analysis")]
 struct Args {
     #[arg(long)]
-    work: PathBuf,
+    work: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(flatten)]
+    AnalysisAssets(library_atlas::analysis_assets::Command),
+    #[command(flatten)]
+    Maps(library_atlas::maps::cli::MapCommand),
+    #[command(flatten)]
+    Animals(library_atlas::animals::cli::AnimalCommand),
+    #[command(flatten)]
+    Evaluation(library_atlas::prediction::evaluation::EvaluationCommand),
+    /// Resolve a saved finding to the current editable basis without inference.
+    DossierEditContext {
+        publication: String,
+        prediction: Option<String>,
+    },
+    /// Save an optional user edit and publish a coherent dependent revision.
+    ReviewDossier {
+        #[arg(long)]
+        json: String,
+    },
+    /// Refresh only the saved dossier loop under its remaining frozen allowance.
+    ReconcileDossier {
+        #[arg(long)]
+        native_worker: PathBuf,
+        #[arg(long)]
+        inference_worker: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+    },
+    /// Refine owner/named relationships with a separate fixed, resumable allowance.
+    RefineRelationships {
+        #[arg(long)]
+        inference_worker: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+    },
     /// Account for every archive member; safely resume the same input set.
     Import {
         archives: Vec<PathBuf>,
@@ -39,6 +70,9 @@ enum Action {
         inference_worker: PathBuf,
         #[arg(long)]
         model: PathBuf,
+        /// Snapshot prepared shared assets for a fresh run; resumes retain saved pins.
+        #[arg(long)]
+        analysis_assets: Option<PathBuf>,
         #[arg(long, default_value_t = 1.0)]
         percent: f64,
         #[arg(long)]
@@ -47,58 +81,48 @@ enum Action {
         #[arg(long)]
         stop_after: Option<String>,
         /// Confirm the saved review checkpoint and continue to image selection.
-        #[arg(long)]
+        #[arg(long, alias = "finish-identity-review")]
         finish_face_review: bool,
     },
     PilotStatus,
     CompleteBootstrap,
     Status,
     Inventory,
-    Profile,
-    /// Read current connected claims and their literal document values.
-    ConnectedProfile,
-    /// Read the published profile's graph, map and timeline from saved evidence.
-    PublishedProfile {
-        /// Read a specific saved publication instead of the latest one.
+    /// Read a coherent immutable predictive dossier without running inference.
+    PublishedDossier {
         #[arg(long)]
         publication_id: Option<String>,
+        /// Return the versioned desktop projection after full artifact verification.
+        #[arg(long)]
+        presentation: bool,
     },
-    /// Extract explicit facts from relevant saved OCR with separately bounded local inference.
-    BuildConnectedProfile {
-        #[arg(long)]
-        inference_worker: PathBuf,
-        #[arg(long)]
-        model: PathBuf,
+    /// Discover committed reports independently of run completion or run-policy support.
+    PublicationStatus,
+    /// Register a relocated original ZIP only after exact saved-source verification.
+    LocatePublicationSource {
+        publication: String,
+        source: String,
+        archive: PathBuf,
     },
-    /// Publish the local reader edition, preserving previous versions.
-    ExportConnectedProfile,
-    /// Preview a separately bounded pass for missing people and scene context.
-    PreviewContextDiscovery,
-    /// Read the resumable connected-profile workflow checkpoint.
-    WorkflowStatus,
-    /// Finish context discovery, saved document facts, and the connected report.
-    FinishRun {
-        #[arg(long)]
-        native_worker: PathBuf,
-        #[arg(long)]
-        inference_worker: PathBuf,
-        #[arg(long)]
-        model: PathBuf,
+    /// Save a new dossier revision from available evidence and validated results.
+    ExportDossier,
+    /// Read saved evidence, even when the original run policy cannot resume.
+    PublicationEvidence {
+        publication: String,
+        prediction: String,
     },
-    /// Run/resume the frozen targeted pass; original sample and budgets stay fixed.
-    DiscoverContext {
-        #[arg(long)]
-        native_worker: PathBuf,
-        #[arg(long)]
-        inference_worker: PathBuf,
-        #[arg(long)]
-        model: PathBuf,
+    /// Inspect animal or place sources from an immutable publication.
+    PublicationSourceEvidence {
+        publication: String,
+        #[arg(required = true)]
+        sources: Vec<String>,
     },
-    /// Confirm, correct, reject, link a document subject, or undo a personal-profile edit.
-    ReviewProfile {
-        action: String,
+    /// Extract the exact source bytes pinned by a saved publication.
+    ExtractPublicationSource {
+        publication: String,
+        source: String,
         #[arg(long)]
-        json: String,
+        output: PathBuf,
     },
     Freeze,
     SampleStatus,
@@ -133,26 +157,6 @@ enum Action {
         reason: String,
         #[arg(long)]
         development: bool,
-    },
-    /// Record a longer bounded findings allowance after image observations finish.
-    ExtendFindings {
-        #[arg(long)]
-        reason: String,
-        #[arg(long)]
-        development: bool,
-    },
-    /// Preview balanced text-only synthesis packets without changing the run.
-    PreviewSynthesis,
-    /// Reconcile fixed source packets locally within a separate request/time budget.
-    Reconcile {
-        #[arg(long)]
-        inference_worker: PathBuf,
-        #[arg(long)]
-        model: PathBuf,
-        #[arg(long)]
-        development: bool,
-        #[arg(long)]
-        refresh: bool,
     },
     /// Exclude a source from reports and every derived active aggregate.
     Exclude {
@@ -240,17 +244,24 @@ enum Action {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    if let Action::AnalysisAssets(command) = args.command {
+        println!("{}", library_atlas::analysis_assets::dispatch(command)?);
+        return Ok(());
+    }
+    let work = args
+        .work
+        .context("--work is required for workspace commands")?;
     let read = matches!(
         &args.command,
         Action::Status
             | Action::PilotStatus
-            | Action::PreviewSynthesis
             | Action::Inventory
-            | Action::Profile
-            | Action::ConnectedProfile
-            | Action::PublishedProfile { .. }
-            | Action::PreviewContextDiscovery
-            | Action::WorkflowStatus
+            | Action::PublishedDossier { .. }
+            | Action::PublicationStatus
+            | Action::DossierEditContext { .. }
+            | Action::PublicationEvidence { .. }
+            | Action::PublicationSourceEvidence { .. }
+            | Action::ExtractPublicationSource { .. }
             | Action::People
             | Action::RefinePeople
             | Action::SuggestPeople { .. }
@@ -259,51 +270,194 @@ fn run() -> Result<()> {
             | Action::VisualStatus
             | Action::SampleStatus
             | Action::Extract { .. }
-    );
+    ) || matches!(&args.command,Action::Maps(action) if action.read_only())
+        || matches!(
+            &args.command,
+            Action::Animals(
+                library_atlas::animals::cli::AnimalCommand::AnimalModelStatus
+                    | library_atlas::animals::cli::AnimalCommand::AnimalReview
+                    | library_atlas::animals::cli::AnimalCommand::AnimalReviewThumbnails { .. }
+            )
+        )
+        || matches!(&args.command,Action::Evaluation(action) if action.read_only());
     let review = matches!(
         &args.command,
         Action::Feedback { .. }
-            | Action::ReviewProfile { .. }
             | Action::Undo
             | Action::Exclude { .. }
             | Action::LinkSources { .. }
+            | Action::LocatePublicationSource { .. }
+            | Action::ReviewDossier { .. }
+            | Action::Animals(library_atlas::animals::cli::AnimalCommand::AnimalFeedback { .. })
     );
     let mut store = if read {
-        Store::open_read_snapshot(&args.work)?
+        Store::open_read_snapshot(&work)?
     } else if review {
-        Store::open_live(&args.work)?
+        Store::open_live(&work)?
     } else {
-        Store::open(&args.work)?
+        Store::open(&work)?
     };
     match args.command {
+        Action::AnalysisAssets(_) => {
+            unreachable!("asset-only commands dispatched before opening a workspace")
+        }
+        Action::Evaluation(action) => println!(
+            "{}",
+            library_atlas::prediction::evaluation::execute(&store, action)?
+        ),
+        Action::Animals(action) => {
+            use library_atlas::{animals::cli::AnimalCommand, prediction::publication};
+            let feedback = matches!(&action, AnimalCommand::AnimalFeedback { .. });
+            let run_model = matches!(&action, AnimalCommand::RunAnimalModel { .. });
+            let has_publication = (feedback || run_model) && store.get("dossier_latest")?.is_some();
+            let mut result = library_atlas::animals::cli::dispatch(&store, action)?;
+            if has_publication && feedback {
+                result["publication_refresh"] = publication::refresh_after_review(&store);
+            } else if has_publication && run_model {
+                publication::export(&store)?;
+            }
+            println!("{result}");
+        }
+        Action::Maps(action) => {
+            use library_atlas::{
+                maps::{self, cli::MapCommand},
+                prediction::publication,
+            };
+            let action = match action {
+                MapCommand::PrepareMapWork {
+                    publication: requested,
+                    publication_id,
+                    packs,
+                    map_worker,
+                    prepare_regions,
+                    resume,
+                    new_allowance,
+                } => {
+                    let requested = requested
+                        .or(publication_id)
+                        .or(store.get("dossier_latest")?)
+                        .context("No saved dossier")?;
+                    publication::load(&store, Some(&requested))?;
+                    let renderer = publication::resolve_map_renderer(
+                        &store,
+                        map_worker.as_deref(),
+                        Some(&requested),
+                    )?
+                    .context("Compatible local map renderer unavailable")?;
+                    let mut root = library_atlas::analysis_assets::selection::resolve_for_maps(
+                        &store,
+                        packs.as_deref(),
+                    )?;
+                    if prepare_regions {
+                        let outcome =
+                            library_atlas::analysis_assets::regional::prepare_for_map_only(
+                                &store,
+                                &root,
+                                |p| eprintln!("{}: {}/{}", p.stage, p.completed, p.total),
+                            )?;
+                        if outcome["cancelled"] == true {
+                            let paused = maps::pause_map_preparation(&store, &requested)?;
+                            println!("{}", serde_json::to_string(&paused)?);
+                            return Ok(());
+                        }
+                        root = library_atlas::analysis_assets::selection::resolve_for_maps(
+                            &store, None,
+                        )?;
+                    }
+                    let plan = publication::prepare_maps_plan(&store, &root, Some(&renderer))?;
+                    MapCommand::PrepareMapWork {
+                        publication: Some(plan.queue_id),
+                        publication_id: None,
+                        packs: Some(root),
+                        map_worker: Some(renderer.path),
+                        prepare_regions: false,
+                        resume,
+                        new_allowance,
+                    }
+                }
+                other => other,
+            };
+            let result = maps::cli::execute_with_checkpoint(&store, action, |_, _, _| {
+                let manifest = publication::export_with_checkpoint(&store, || Ok(()))?;
+                Ok(manifest["publication_id"].as_str().map(str::to_owned))
+            })?;
+            println!("{result}");
+        }
+        Action::DossierEditContext {
+            publication,
+            prediction,
+        } => println!(
+            "{}",
+            library_atlas::prediction::review::context(
+                &store,
+                &publication,
+                prediction.as_deref()
+            )?
+        ),
+        Action::ReviewDossier { json: body } => {
+            let request = serde_json::from_str(&body)?;
+            let edit = library_atlas::prediction::review::save(&store, request)?;
+            let publication = library_atlas::prediction::publication::refresh_after_review(&store);
+            println!(
+                "{}",
+                json!({"schema_version":library_atlas::prediction::review::VERSION,"edit":edit,"publication":publication})
+            );
+        }
+        Action::RefineRelationships {
+            inference_worker,
+            model,
+        } => println!(
+            "{}",
+            library_atlas::prediction::refinement::run(
+                &store,
+                &inference_worker,
+                &model,
+                |p| eprintln!("{}", serde_json::to_string(&p).unwrap())
+            )?
+        ),
+        Action::ReconcileDossier {
+            native_worker,
+            inference_worker,
+            model,
+        } => println!(
+            "{}",
+            library_atlas::prediction::runtime::run(
+                &store,
+                &native_worker,
+                &inference_worker,
+                &model,
+                |p| eprintln!("{}", serde_json::to_string(&p).unwrap())
+            )?
+        ),
         Action::RunPilot {
             archives,
             native_worker,
             inference_worker,
             model,
+            analysis_assets,
             percent,
             max_seconds,
             stop_after,
 
             finish_face_review,
         } => {
-            println!(
-                "{}",
-                library_atlas::workflow::pipeline::run(
-                    &mut store,
-                    library_atlas::workflow::pipeline::Options {
-                        archives: &archives,
-                        native: &native_worker,
-                        inference: &inference_worker,
-                        model: &model,
-                        percent,
-                        max_seconds,
-                        stop_after: stop_after.as_deref()
-                    },
-                    finish_face_review,
-                    |p| eprintln!("{}", serde_json::to_string(&p).unwrap())
-                )?
-            );
+            let options = library_atlas::workflow::pipeline::Options {
+                archives: &archives,
+                native: &native_worker,
+                inference: &inference_worker,
+                model: &model,
+                percent,
+                max_seconds,
+                stop_after: stop_after.as_deref(),
+            };
+            let result = library_atlas::workflow::pipeline::run(
+                &mut store,
+                options,
+                finish_face_review,
+                analysis_assets.as_deref(),
+                |p| eprintln!("{}", serde_json::to_string(&p).unwrap()),
+            )?;
+            println!("{result}");
         }
         Action::PilotStatus => println!("{}", library_atlas::workflow::pipeline::status(&store)?),
         Action::CompleteBootstrap => println!("{}", sampling::complete_bootstrap(&store)?),
@@ -328,88 +482,97 @@ fn run() -> Result<()> {
             );
         }
         Action::Status => {
-            let inv = store.inventory().ok();
+            // No import yet is a normal state; a damaged saved inventory is an error.
+            let inv = match store.get("inventory")? {
+                Some(_) => Some(store.inventory()?),
+                None => None,
+            };
             println!(
                 "{}",
                 json!({"format":library_atlas::model::FORMAT,"run_id":store.run_id,"inventory":inv.as_ref().map(|i|json!({"snapshot":i.snapshot,"complete":i.complete,"coverage":i.coverage})),"candidate_plan":store.get("candidates")?,"excluded_ids":evidence::excluded(&store)?})
             );
         }
         Action::Inventory => println!("{}", serde_json::to_string(&store.inventory()?)?),
-        Action::ConnectedProfile => println!(
+        Action::PublicationStatus => println!(
             "{}",
-            serde_json::to_string(&library_atlas::connected::build(&store)?)?
+            library_atlas::prediction::publication::status(&store)?
         ),
-        Action::PublishedProfile { publication_id } => println!(
+        Action::LocatePublicationSource {
+            publication,
+            source,
+            archive,
+        } => {
+            let saved = library_atlas::prediction::publication::load(&store, Some(&publication))?;
+            let asset = saved
+                .dossier
+                .sources
+                .get(&source)
+                .context("Source not in publication")?;
+            inventory::locate_saved(&store, asset, &archive)?;
+            println!(
+                "{}",
+                json!({"schema_version":library_atlas::prediction::SCHEMA_VERSION,"publication_id":publication,"source_id":source,"located":true})
+            );
+        }
+        Action::PublishedDossier {
+            publication_id,
+            presentation,
+        } => {
+            if presentation {
+                let stdout = std::io::stdout();
+                let mut output = std::io::BufWriter::new(stdout.lock());
+                library_atlas::prediction::publication::write_presentation(
+                    &store,
+                    publication_id.as_deref(),
+                    &mut output,
+                )?;
+                std::io::Write::write_all(&mut output, b"\n")?;
+                std::io::Write::flush(&mut output)?;
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&library_atlas::prediction::publication::load(
+                        &store,
+                        publication_id.as_deref()
+                    )?)?
+                );
+            }
+        }
+        Action::ExportDossier => println!(
             "{}",
-            library_atlas::connected::presentation::published_revision(
+            library_atlas::prediction::publication::export(&store)?
+        ),
+        Action::PublicationEvidence {
+            publication,
+            prediction,
+        } => println!(
+            "{}",
+            library_atlas::prediction::publication::evidence(&store, &publication, &prediction)?
+        ),
+        Action::PublicationSourceEvidence {
+            publication,
+            sources,
+        } => println!(
+            "{}",
+            library_atlas::prediction::publication::source_evidence(
                 &store,
-                publication_id.as_deref()
+                &publication,
+                &sources
             )?
         ),
-        Action::BuildConnectedProfile {
-            inference_worker,
-            model,
-        } => {
-            let status = library_atlas::connected::extraction::run(
-                &store,
-                &inference_worker,
-                &model,
-                |p| eprintln!("{}", serde_json::to_string(&p).unwrap()),
-            )?;
-            let export = library_atlas::connected::export(&store)?;
-            println!("{}", json!({"extraction":status,"export":export}));
-        }
-        Action::ExportConnectedProfile => println!("{}", library_atlas::connected::export(&store)?),
-        Action::PreviewContextDiscovery => {
-            println!(
-                "{}",
-                json!({"plan":library_atlas::connected::discovery::preview(&store)?,"status":library_atlas::connected::discovery::status(&store)?})
-            );
-        }
-        Action::DiscoverContext {
-            native_worker,
-            inference_worker,
-            model,
-        } => {
-            let status = library_atlas::connected::discovery::run(
-                &store,
-                &native_worker,
-                &inference_worker,
-                &model,
-                |p| eprintln!("{}", serde_json::to_string(&p).unwrap()),
-            )?;
-            let export = library_atlas::connected::export(&store)?;
-            println!("{}", json!({"discovery":status,"export":export}));
-        }
-        Action::WorkflowStatus => println!("{}", library_atlas::workflow::status(&store)?),
-        Action::FinishRun {
-            native_worker,
-            inference_worker,
-            model,
-        } => {
-            println!(
-                "{}",
-                library_atlas::workflow::finish(
-                    &store,
-                    &native_worker,
-                    &inference_worker,
-                    &model,
-                    |p| eprintln!("{}", serde_json::to_string(&p).unwrap())
-                )?
-            );
-        }
-        Action::ReviewProfile { action, json: body } => println!(
+        Action::ExtractPublicationSource {
+            publication,
+            source,
+            output,
+        } => println!(
             "{}",
-            library_atlas::connected::review(&store, &action, &serde_json::from_str(&body)?)?
+            library_atlas::prediction::publication::extract_source(
+                &store,
+                &publication,
+                &source,
+                &output
+            )?
         ),
-        Action::Profile => {
-            let result = profile::preliminary(&store)?;
-            atomic_write(
-                &store.root.join("preliminary.json"),
-                &serde_json::to_vec_pretty(&result)?,
-            )?;
-            println!("{result}");
-        }
         Action::Freeze => println!("{}", serde_json::to_string(&profile::freeze(&store)?)?),
         Action::SampleStatus => println!("{}", library_atlas::expansion::status(&store)?),
         Action::Expand { percent, preview } => println!(
@@ -462,46 +625,7 @@ fn run() -> Result<()> {
                 development
             )?)?
         ),
-        Action::ExtendFindings {
-            reason,
-            development,
-        } => println!(
-            "{}",
-            serde_json::to_string(&library_atlas::completion::grant_findings(
-                &store,
-                &reason,
-                development
-            )?)?
-        ),
-        Action::PreviewSynthesis => {
-            let packets = reconcile::make_packets(&store)?;
-            println!(
-                "{}",
-                json!({"contract":reconcile::contract_version(),"packets":packets,"requests":packets.iter().map(|p|reconcile::request_for(p,&p.id,false)).collect::<Vec<_>>()})
-            );
-        }
         Action::VisualStatus => println!("{}", visual::status(&store)?),
-        Action::Reconcile {
-            inference_worker,
-            model,
-            development,
-            refresh,
-        } => {
-            ensure!(development, "Reconciliation is a development feature");
-            if refresh {
-                reconcile::refresh_plan(&store)?;
-            }
-            println!(
-                "{}",
-                reconcile::run(
-                    &store,
-                    &inference_worker,
-                    &model,
-                    development,
-                    |p| eprintln!("{}", serde_json::to_string(&p).unwrap())
-                )?
-            );
-        }
         Action::Exclude {
             asset,
             restore,
@@ -527,9 +651,11 @@ fn run() -> Result<()> {
                 .iter()
                 .find(|a| a.id == asset)
                 .ok_or_else(|| anyhow::anyhow!("Unknown asset"))?;
+            let mut observations = visual::records(&store)?;
+            observations.extend(library_atlas::prediction::discovery::records(&store)?);
             println!(
                 "{}",
-                json!({"asset":source,"excluded":evidence::excluded(&store)?.contains(&asset),"ocr":library_atlas::verification::records(&store)?.get(&asset),"original_ocr":scouting::records(&store,"ocr")?.get(&asset),"text_verification":library_atlas::verification::crop_records(&store)?.get(&asset),"visual":visual::records(&store)?.get(&asset),"capture_lineage":evidence::support(&store,std::slice::from_ref(&asset),"capture")?,"document_lineage":evidence::support(&store,std::slice::from_ref(&asset),"document")?})
+                json!({"asset":source,"excluded":evidence::excluded(&store)?.contains(&asset),"ocr":library_atlas::verification::records(&store)?.get(&asset),"original_ocr":scouting::records(&store,"ocr")?.get(&asset),"text_verification":library_atlas::verification::crop_records(&store)?.get(&asset),"visual":observations.get(&asset),"capture_lineage":evidence::support(&store,std::slice::from_ref(&asset),"capture")?,"document_lineage":evidence::support(&store,std::slice::from_ref(&asset),"document")?})
             );
         }
         Action::ObservationContract { context, asset } => {
@@ -546,11 +672,17 @@ fn run() -> Result<()> {
                     .filter(|f| f.asset == asset)
                     .collect::<Vec<_>>();
                 let ocr = library_atlas::verification::records(&store)?;
-                grounding::context(&faces, ocr.get(&asset).unwrap_or(&json!({"ocr":[]})))
+                let mut context = workflow::image_context(
+                    &store,
+                    &faces,
+                    ocr.get(&asset).unwrap_or(&json!({"ocr":[]})),
+                )?;
+                library_atlas::animals::scene::context(&store, &asset, &mut context)?;
+                context
             };
             println!(
                 "{}",
-                json!({"version":grounding::VERSION,"context":context,"prompt":library_atlas::workflow::observation_prompt(&store,&context)?,"contract":library_atlas::workflow::observation_contract(&store)?,"schema":library_atlas::workflow::observation_schema(&store,&context)?})
+                json!({"version":grounding::VERSION,"context":context,"prompt":library_atlas::workflow::observation_prompt(&context)?,"contract":library_atlas::workflow::observation_contract(&store)?,"schema":library_atlas::workflow::observation_schema(&context)?})
             );
         }
         Action::VerifyText { native_worker } => {
@@ -596,7 +728,7 @@ fn run() -> Result<()> {
             let merges = scouting::refinement_plan(&store, &people)?;
             println!(
                 "{}",
-                json!({"groups_before":people.len(),"groups_after":people.len()-merges.iter().map(|m|m.members.len()-1).sum::<usize>(),"merges":merges,"version":library_atlas::face_clustering::VERSION})
+                json!({"groups_before":people.len(),"groups_after":people.len().saturating_sub(merges.iter().map(|m|m.members.len().saturating_sub(1)).sum::<usize>()),"merges":merges,"version":library_atlas::face_clustering::VERSION})
             );
         }
         Action::People => println!("{}", serde_json::to_string(&scouting::people(&store)?)?),
@@ -649,8 +781,22 @@ fn run() -> Result<()> {
                 .find(|a| a.id == asset)
                 .ok_or_else(|| anyhow::anyhow!("Unknown asset"))?;
             let temp = inventory::extract(&store, a)?;
-            ensure!(!output.exists(), "Output already exists");
-            std::fs::copy(temp.path(), &output)?;
+            // Create atomically so a file appearing after a check is never overwritten.
+            let mut target = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => anyhow::anyhow!("Output already exists"),
+                    _ => e.into(),
+                })?;
+            let copied = std::io::copy(&mut std::fs::File::open(temp.path())?, &mut target)
+                .and_then(|_| target.sync_all());
+            if let Err(error) = copied {
+                drop(target);
+                let _ = std::fs::remove_file(&output);
+                return Err(error.into());
+            }
             println!("{}", json!({"asset":asset,"output":output}));
         }
     }

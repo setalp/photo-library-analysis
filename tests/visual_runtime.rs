@@ -3,8 +3,8 @@ mod support;
 use support::{FixtureStore, executable};
 
 use library_atlas::{
-    completion, evidence, inventory, model::digest, profile, reconcile, sampling, scouting,
-    store::Store, visual, worker::Worker,
+    completion, inventory, model::digest, profile, sampling, scouting, store::Store, visual,
+    worker::Worker,
 };
 use std::{fs, io::Write};
 #[test]
@@ -78,6 +78,7 @@ for line in sys.stdin:
   count=int(counter.read_text()) if counter.exists() else 0;counter.write_text(str(count+1))
   body={'medium':'document','layout':'text_dominant','visible':[],'documentary':[{'subject':'unspecified','role':'unlabeled text','value':'Fixture event','quote':'Fixture event','ocr_ids':['T1']}],'uncertainties':[]}
   if 'scene_context' in r['schema']: body['scene_context']={'settings':[]}
+  if 'person_observations' in r['schema']: body['person_observations']=[]
   results.append({'id':'wrong-source' if count==0 else r['id'],'body':body})
  print(json.dumps({'results':results}),flush=True)
 "#,
@@ -106,7 +107,6 @@ for line in sys.stdin:
     }).unwrap();
     if continuing {
         assert_eq!(result["successful"], 1);
-        assert!(completion::grant_findings(&store, "Before observations finish", true).is_err());
         let original = store.get("visual_config").unwrap().unwrap();
         let before = store
             .snapshot()
@@ -156,17 +156,6 @@ for line in sys.stdin:
         library_atlas::workflow::observation_contract(&store).unwrap()
     );
     if continuing {
-        let original = store.get("completion_extension").unwrap();
-        assert!(completion::grant_findings(&store, "Reason", false).is_err());
-        let extension =
-            completion::grant_findings(&store, "Complete findings after bounded timeouts", true)
-                .unwrap();
-        assert_eq!(extension.maximum_seconds, 5400);
-        assert_eq!(completion::RECONCILIATION_DEADLINE, 360);
-        let audit = store.get("findings_completion_extension").unwrap();
-        completion::grant_findings(&store, "Repeated continuation", true).unwrap();
-        assert_eq!(store.get("findings_completion_extension").unwrap(), audit);
-        assert_eq!(store.get("completion_extension").unwrap(), original);
         assert_eq!(completion::visual_limit(&store, 600).unwrap(), 7800);
     }
 
@@ -186,78 +175,7 @@ for line in sys.stdin:
         fs::read_to_string(inference.with_extension("count")).unwrap(),
         "3"
     );
-    if continuing {
-        fs::write(inference.with_extension("oversize"), "fixture").unwrap();
-        assert!(reconcile::run(&store, &inference, &model, true, |_| {}).is_err());
-        assert_eq!(
-            store
-                .snapshot()
-                .unwrap()
-                .query_row(
-                    "SELECT sum(attempts) FROM visual_jobs WHERE phase='reconcile'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            fs::read_to_string(inference.with_extension("count")).unwrap(),
-            "3"
-        );
-        fs::remove_file(inference.with_extension("oversize")).unwrap();
-    }
-    let result = reconcile::run(&store, &inference, &model, true, |_| {}).unwrap();
-    assert_eq!(result["successful_packets"], 1);
-    assert_eq!(
-        fs::read_to_string(inference.with_extension("count")).unwrap(),
-        "4"
-    );
-    let packets = reconcile::records(&store).unwrap();
-    assert!(
-        serde_json::to_string(&packets)
-            .unwrap()
-            .contains("These sources describe a fixture event")
-    );
-    if continuing {
-        store.seed("INSERT INTO runtime_ledger(phase,started_ms,status,detail) VALUES('reconciliation-request',0,'running','fixture interruption')",[]).unwrap();
-    }
-    reconcile::run(&store, &inference, &model, true, |_| {}).unwrap();
-    if continuing {
-        let charge:(i64,String)=store.snapshot().unwrap().query_row("SELECT elapsed_ms,status FROM runtime_ledger WHERE detail LIKE 'fixture interruption%'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-        assert_eq!(charge, (360000, "interrupted_upper_bound".into()));
-    }
-    assert_eq!(
-        fs::read_to_string(inference.with_extension("count")).unwrap(),
-        "4"
-    );
-    evidence::exclude(&store, &inv.assets[0].id, true, "test source removal").unwrap();
-    assert!(reconcile::records(&store).unwrap().is_empty());
-    assert!(reconcile::run(&store, &inference, &model, true, |_| {}).is_err());
-    reconcile::refresh_plan(&store).unwrap();
-    assert_eq!(
-        reconcile::run(&store, &inference, &model, true, |_| {}).unwrap()["successful_packets"],
-        1
-    );
-    assert_eq!(
-        fs::read_to_string(inference.with_extension("count")).unwrap(),
-        "5"
-    );
-    evidence::exclude(&store, &inv.assets[0].id, false, "test restore").unwrap();
-    reconcile::refresh_plan(&store).unwrap();
-    // Only the explicit extension permits one additional packet; a changed
-    // snapshot alone cannot reset the run-wide reconciliation request cap.
-    let reconciled = reconcile::run(&store, &inference, &model, true, |_| {}).unwrap();
-    assert_eq!(
-        reconciled["maximum_attempts"],
-        if continuing { 3 } else { 2 }
-    );
-    assert_eq!(reconciled["maximum_seconds"], 5400);
-    let expected = if continuing { "6" } else { "5" };
-    assert_eq!(
-        fs::read_to_string(inference.with_extension("count")).unwrap(),
-        expected
-    );
+    let expected = "3";
     let again = visual::enrich(&store, &native, &inference, &model, 600, true, |_| {}).unwrap();
     assert_eq!(again["successful"], 2);
     assert_eq!(

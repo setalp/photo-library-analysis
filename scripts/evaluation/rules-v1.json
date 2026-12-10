@@ -1,0 +1,22 @@
+{
+  "version": "atlas-predictive-scoring-1",
+  "status": "provisional_product_targets_not_empirically_validated",
+  "alignment": "greedy_iou_majority_v1",
+  "region_iou": 0.5,
+  "bootstrap_resamples": 10000,
+  "bootstrap_seed": 20261205,
+  "confidence_interval": 0.95,
+  "minimum_acceptance_households": 5,
+  "minimum_opportunities_per_domain": 20,
+  "domain_weights": {"relationships": 1, "places": 1, "dates": 1, "identity": 1, "animals": 1, "employment": 1, "education": 1, "travel": 1},
+  "model_quality_recall_gain": 0.05,
+  "model_efficiency_runtime_reduction": 0.20,
+  "model_efficiency_max_overall_loss": 0.01,
+  "model_max_domain_loss": 0.02,
+  "system_f2_gain": 0.05,
+  "system_recall_gain": 0.05,
+  "system_inferred_precision_floor": 0.70,
+  "system_max_domain_f2_loss": 0.02,
+  "unknown_truth": "excluded_and_reported",
+  "novel_claims": "blinded_audit_required_no_automatic_credit"
+}

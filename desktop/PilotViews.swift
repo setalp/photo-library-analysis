@@ -6,23 +6,32 @@ private struct PilotMilestone: Identifiable {
     let stages: [PipelineStage]
     var id: PipelineStage { stages[0] }
 
-    static let all = [
-        Self(title: "Import", stages: [.import]),
-        Self(
-            title: "Prepare",
-            stages: [
-                .candidates, .scoutBootstrap, .expandProbes,
-                .scoutFinal, .earlyDocuments, .preview,
-            ]),
-        Self(title: "Face review", stages: [.faceReview]),
-        Self(title: "Analyze", stages: [.freeze, .observe, .mainDocuments, .context, .documents]),
-        Self(title: "Report", stages: [.reconcile, .export]),
-    ]
+    static func all(combined: Bool, regional: Bool) -> [Self] {
+        [
+            Self(title: "Import", stages: [.import]),
+            Self(
+                title: "Prepare",
+                stages: (regional ? [.regionalAssets] : []) + [
+                    .candidates, .scoutBootstrap, .expandProbes,
+                    .scoutFinal,
+                ] + (combined ? [] : [.earlyDocuments, .preview])
+            ),
+            Self(title: "Feedback", stages: [.faceReview]),
+            Self(
+                title: "Analyze",
+                stages: (combined ? [.earlyDocuments, .preview] : []) + [
+                    .freeze, .observe, .mainDocuments, .context, .documents,
+                ]),
+            Self(title: "Report", stages: [.reconcile, .export]),
+        ]
+    }
 }
 
 struct AtlasView: View {
     @ObservedObject var model: AtlasModel
     @ObservedObject var setup: ModelSetup
+    @ObservedObject var assets: AnalysisAssetSetup
+    @ObservedObject var animals: AnimalReviewState
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var sample = 1
@@ -31,6 +40,8 @@ struct AtlasView: View {
     init(model: AtlasModel) {
         self.model = model
         self.setup = model.modelSetup
+        self.assets = model.analysisAssets
+        self.animals = model.animalReview
     }
 
     private var reviewing: Bool { model.pilotState == .awaitingFaceReview }
@@ -46,40 +57,44 @@ struct AtlasView: View {
                 .padding(.horizontal, 28)
                 .padding(.top, 15)
 
-            Spacer(minLength: 20)
-            VStack(spacing: 18) {
-                Image(systemName: illustration)
-                    .font(.system(size: 32, weight: .medium))
-                    .foregroundStyle(.tint)
-                    .frame(width: 72, height: 72)
-                    .background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 22))
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.system(size: 36, weight: .semibold, design: .rounded))
-                    .accessibilityAddTraits(.isHeader)
-                if let description {
-                    Text(description)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: 410)
+            ScrollView {
+                VStack(spacing: 18) {
+                    Image(systemName: illustration)
+                        .font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(.tint)
+                        .frame(width: 72, height: 72)
+                        .background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 22))
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(.system(size: 36, weight: .semibold, design: .rounded))
+                        .accessibilityAddTraits(.isHeader)
+                    if let description {
+                        Text(description)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: 410)
+                    }
+                    controls
+                        .padding(.top, 5)
+                    if !model.analysisActive && !model.restoringRun
+                        && (model.modelDirectory == nil || !assets.ready)
+                    {
+                        preparationStatus
+                    }
+                    if let error = model.error, !model.working {
+                        Text(Self.errorMessage(error))
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .lineLimit(4)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: 460)
+                    }
                 }
-                controls
-                    .padding(.top, 5)
-                if model.modelDirectory == nil && !model.analysisActive && !model.restoringRun {
-                    ModelSetupView(setup: setup)
-                }
-                if let error = model.error, !model.working {
-                    Text(Self.errorMessage(error))
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .lineLimit(4)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: 460)
-                }
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 24)
+                .frame(maxWidth: .infinity)
             }
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 24)
-            Spacer(minLength: 20)
 
             PilotProgressBar(
                 phase: model.pilotPhase,
@@ -87,7 +102,10 @@ struct AtlasView: View {
                 state: model.pilotState,
                 running: model.busy,
                 phaseFraction: model.pilotPhaseFraction,
-                eta: model.overallETA
+                eta: model.overallETA,
+                etaKind: model.etaKind, etaBasis: model.etaBasis,
+                combinedFeedback: model.hasCombinedFeedback,
+                regionalPreparation: model.runVersion == "atlas-feedback-dossier-4"
             )
         }
         .frame(minWidth: 640, minHeight: 480)
@@ -104,6 +122,23 @@ struct AtlasView: View {
         }
     }
 
+    @ViewBuilder private var preparationStatus: some View {
+        if case .failed(let message) = setup.state, model.modelDirectory == nil {
+            Text(message).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                .frame(maxWidth: 460)
+            if setup.canPrepare { Button("Try again", action: model.retryPreparation) }
+        } else if let error = assets.error {
+            Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                .frame(maxWidth: 460)
+            Button("Try again", action: model.retryPreparation)
+        } else if case .downloading(let completed, let total) = setup.state {
+            ProgressView(value: Double(completed), total: Double(total))
+                .frame(maxWidth: 300).accessibilityLabel("Preparing Library Atlas")
+        } else {
+            ProgressView("Preparing Library Atlas…").controlSize(.small)
+        }
+    }
+
     private var illustration: String {
         if reviewing { return "person.2.crop.square.stack" }
         if model.pilotFinished { return "doc.text" }
@@ -114,20 +149,25 @@ struct AtlasView: View {
 
     private var title: String {
         if model.restoringRun { return "Loading your run…" }
-        if reviewing { return "People ready for review" }
+        if reviewing {
+            return model.hasCombinedFeedback
+                ? "People and animals are ready" : "People ready for review"
+        }
         if model.pilotFinished {
             return model.publishedReport == nil ? "Analysis finished" : "Your report is ready"
         }
         if needsResume { return "Analysis paused" }
         if model.hasFreshPipeline || model.busy { return "Analyzing your library" }
-        if model.modelDirectory == nil { return "Set up Library Atlas" }
+        if model.modelDirectory == nil || !assets.ready { return "Getting ready…" }
         return "Analyze your photo library"
     }
 
     private var description: String? {
         if reviewing {
             return
-                "Name familiar people, merge matching groups, and mark yourself. Then tell Atlas you’re done."
+                model.hasCombinedFeedback
+                ? "Name important people and pets, merge matching groups, and mark ‘This is me’. Then continue analysis. You can leave other groups unnamed."
+                : "Name familiar people, merge matching groups, and mark yourself. Then tell Atlas you’re done."
         }
         if model.pilotFinished && model.publishedReport == nil {
             return "Atlas couldn’t publish a report for this run."
@@ -136,6 +176,9 @@ struct AtlasView: View {
             return "\(model.percent)% sample · Analysis on this Mac"
         }
         if !model.working && !model.pilotFinished && model.modelDirectory != nil {
+            if !assets.ready {
+                return "Atlas is preparing automatically. Your analysis will stay on this Mac."
+            }
             return "Choose a sample size, then select your Google Photos export."
         }
         return nil
@@ -149,9 +192,11 @@ struct AtlasView: View {
                     .disabled(model.isShuttingDown)
             } else if reviewing {
                 HStack(spacing: 12) {
-                    Button("Give feedback") { openWindow(id: "face-feedback") }
-                        .buttonStyle(.borderedProminent)
-                    Button("Feedback completed") {
+                    Button(
+                        model.hasCombinedFeedback ? "Review people and animals" : "Give feedback"
+                    ) { openWindow(id: "face-feedback") }
+                    .buttonStyle(.borderedProminent)
+                    Button(model.hasCombinedFeedback ? "Continue analysis" : "Feedback completed") {
                         if model.finishFaceReview() { dismissWindow(id: "face-feedback") }
                     }
                     .buttonStyle(.bordered)
@@ -159,8 +204,8 @@ struct AtlasView: View {
                 }
                 .controlSize(.large)
                 .disabled(model.working)
-                if model.personToEdit != nil {
-                    Text("Save or discard the open person review before completing feedback.")
+                if model.personToEdit != nil || model.animalToEdit != nil {
+                    Text("Save or discard the open editor before continuing analysis.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if model.error != nil && !model.working { newRunButton }
@@ -183,15 +228,22 @@ struct AtlasView: View {
                         .disabled(model.modelDirectory == nil)
                     newRunButton
                 }
-            } else if !model.hasFreshPipeline && !model.working && model.modelDirectory != nil {
+            } else if !model.hasFreshPipeline && !model.working && model.modelDirectory != nil
+                && assets.ready
+            {
                 sampleControls
+            }
+            if !model.pilotFinished, let report = model.publishedReport {
+                Button("Open saved report") { showReport(report) }
+                    .buttonStyle(.borderedProminent)
+                    .help("Read the last committed report while analysis continues.")
             }
         }
     }
 
     private var newRunButton: some View {
         Button("Start a new run…") { showingRunOptions = true }
-            .disabled(model.modelDirectory == nil)
+            .disabled(model.modelDirectory == nil || !assets.ready)
             .popover(isPresented: $showingRunOptions) {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Choose a sample size").font(.headline)
@@ -262,6 +314,10 @@ private struct PilotProgressBar: View {
     let running: Bool
     let phaseFraction: Double
     let eta: Double?
+    let etaKind: String?
+    let etaBasis: String?
+    let combinedFeedback: Bool
+    let regionalPreparation: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -271,9 +327,13 @@ private struct PilotProgressBar: View {
                     Text("Run progress").font(.subheadline.weight(.semibold))
                     Spacer()
                     Text(timeLabel).font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                        .help(etaBasis ?? "Time estimates improve as analysis progresses.")
                 }
                 HStack(alignment: .top, spacing: 12) {
-                    ForEach(PilotMilestone.all) { milestone in
+                    ForEach(
+                        PilotMilestone.all(
+                            combined: combinedFeedback, regional: regionalPreparation)
+                    ) { milestone in
                         let finished = milestone.stages.filter(completed.contains).count
                         let done = finished == milestone.stages.count
                         let current = phase.map { milestone.stages.contains($0) } ?? false
@@ -310,6 +370,13 @@ private struct PilotProgressBar: View {
                             done ? "Complete" : current ? "Current stage" : "Upcoming")
                     }
                 }
+                if phase == .regionalAssets {
+                    Text(
+                        "Regional package choices are visible to their public distributor. Analysis and map lookup stay local after preparation."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(.horizontal, 28)
             .padding(.vertical, 19)
@@ -318,30 +385,62 @@ private struct PilotProgressBar: View {
     }
 
     private var timeLabel: String {
-        if state == .awaitingFaceReview && !running { return "Waiting for your feedback" }
+        PilotTimeLabel.text(phase: phase, state: state, running: running, eta: eta, kind: etaKind)
+    }
+}
+
+// Keep timing scope explicit: early estimates cover known images, not future discovery.
+enum PilotTimeLabel {
+    static func text(
+        phase: PipelineStage?, state: RunState?, running: Bool, eta: Double?, kind: String?
+    ) -> String {
+        if state == .awaitingFaceReview { return "Waiting for your feedback" }
         if phase == .finished {
             return state == .complete ? "Complete" : "Finished with coverage gaps"
         }
-        if running {
-            guard let eta, eta.isFinite, eta > 0 else { return "Estimating total time…" }
-            let minutes = Int(ceil(eta / 60))
-            let duration = Duration.seconds(minutes * 60).formatted(
-                .units(allowed: [.hours, .minutes], width: .abbreviated, maximumUnitCount: 2)
-            )
-            return "About \(duration) remaining"
+        guard running else { return phase == nil ? "Ready to start" : "Paused" }
+        guard let eta, eta.isFinite, eta > 0 else {
+            switch phase {
+            case .import: return "Reading archives…"
+            case .regionalAssets: return "Preparing local maps…"
+            case .candidates, .scoutBootstrap, .expandProbes, .scoutFinal, .faceReview:
+                return "Preparing people and animals…"
+            case .earlyDocuments, .mainDocuments, .context, .documents:
+                return "Connecting evidence…"
+            case .reconcile, .export: return "Preparing your report…"
+            default: return "Preparing analysis…"
+            }
         }
-        return phase == nil ? "Ready to start" : "Paused"
+        let minutes = Int(min(100_000_000, ceil(eta / 60)))
+        let duration = Duration.seconds(minutes * 60).formatted(
+            .units(allowed: [.hours, .minutes], width: .abbreviated, maximumUnitCount: 2))
+        if kind == "initial_images" { return "Initial image estimate: about \(duration)" }
+        if kind == "measured_images" { return "Images: about \(duration) remaining" }
+        return "About \(duration) remaining"
     }
 }
 
 struct FaceFeedbackWindow: View {
     @ObservedObject var model: AtlasModel
+    @ObservedObject private var animals: AnimalReviewState
+    init(model: AtlasModel) {
+        self.model = model
+        self.animals = model.animalReview
+    }
 
     var body: some View {
-        PeopleReviewSection(model: model)
-            .frame(minWidth: 650, minHeight: 470)
+        PeopleReviewSection(model: model, includesAnimals: model.hasCombinedFeedback)
+            .frame(minWidth: 700, minHeight: 600)
             .sheet(item: $model.personToEdit) { person in
                 PersonReviewView(model: model, person: person).equatable()
+            }
+            .sheet(item: $model.animalToEdit) { group in
+                AnimalReviewEditor(model: model, group: group)
+            }
+            .task {
+                if model.hasCombinedFeedback && animals.snapshot == nil && !animals.loading {
+                    try? await model.refreshAnimals()
+                }
             }
     }
 }

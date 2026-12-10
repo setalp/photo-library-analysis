@@ -9,9 +9,6 @@ impl Store {
     pub(crate) fn feedback_rows(&self) -> Result<Vec<FeedbackRow>> {
         self.snapshot()?.feedback_rows()
     }
-    pub(crate) fn profile_reviews(&self) -> Result<Vec<Value>> {
-        self.snapshot()?.profile_reviews()
-    }
 }
 
 impl ReadSnapshot<'_> {
@@ -24,13 +21,6 @@ impl ReadSnapshot<'_> {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
-
-    pub(crate) fn profile_reviews(&self) -> Result<Vec<Value>> {
-        Ok(self
-            .store
-            .get_json("connected_reviews")?
-            .unwrap_or_default())
-    }
 }
 
 impl WriteSession<'_> {
@@ -40,9 +30,5 @@ impl WriteSession<'_> {
             params![action, serde_json::to_string(body)?],
         )?;
         Ok(())
-    }
-
-    pub(crate) fn save_profile_reviews(&self, rows: &[Value]) -> Result<()> {
-        self.set("connected_reviews", &serde_json::to_string(rows)?)
     }
 }

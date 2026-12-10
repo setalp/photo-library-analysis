@@ -15,9 +15,8 @@ workspaces, and measurements belong under `.local/` or outside the repository.
 | Native import, OCR, recovery, selection | [smoke_pipeline.py](../tests/native/smoke_pipeline.py); generates fictional inputs and cleans up afterward. |
 | Observation grammar | [check_observation_grammar.py](../tests/native/check_observation_grammar.py). |
 | OCR crop agreement | [check_text_verification.py](../tests/native/check_text_verification.py), [OCRFixtures.swift](../tests/native/OCRFixtures.swift). |
-| Document extraction | [check_document_holdout.py](../tests/native/check_document_holdout.py), [RenderDocumentHoldout.swift](../tests/native/RenderDocumentHoldout.swift), [expectations](../tests/fixtures/prelaunch-holdout-v1.json). |
 | Source attribution | [check_attribution.py](../tests/native/check_attribution.py), [AttributionFixtures.swift](../tests/native/AttributionFixtures.swift). |
-| Interrupted-run recovery | [check_completion_soak.py](../tests/native/check_completion_soak.py), [check_completion_artifacts.py](../tests/native/check_completion_artifacts.py). |
+| Interrupted-run recovery | [check_completion_soak.py](../tests/native/check_completion_soak.py). |
 | Packaged inference and batch parity | [check_release.py](../tests/native/check_release.py), [check_batching.py](../tests/native/check_batching.py); see [release validation](releasing.md#automated-and-hardware-checks). |
 
 Fixture audits require a declared, nonempty selection and count missing

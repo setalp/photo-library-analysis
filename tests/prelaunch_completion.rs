@@ -1,6 +1,4 @@
 #![cfg(unix)]
-mod support;
-use support::FixtureStore;
 #[path = "support/pipeline.rs"]
 mod pipeline_fixture;
 use pipeline_fixture::run_confirming_fixture_review;
@@ -57,7 +55,7 @@ for line in sys.stdin:
    print(json.dumps({'results':[{'id':q['id'],'error':'Permanent fictional failure'} for q in r['batch']]}),flush=True);continue
   if log.with_suffix('.die').exists():
    log.with_suffix('.die').unlink();os._exit(1)
-  body={'results':[{'id':q['id'],'body':dict(observation(q),person_observations=[])} for q in r['batch']]}
+  body={'results':[{'id':q['id'],'body':dict(observation(q),person_observations=[],**({'animal_observations':[]} if 'animal_observations' in json.loads(q['schema'])['properties'] else {}))} for q in r['batch']]}
  else:
   schema=json.loads(r['schema'])
   if 'facts' in schema.get('properties',{}): out={'facts':[]}
@@ -79,6 +77,7 @@ fn selected_native_failures_cannot_pass_completion_and_exclusions_are_explicit()
     for excluded in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (archive, worker, model) = fixture(root.path());
+        let assets = pipeline_fixture::analysis_assets(root.path());
         let mut store = Store::open(&root.path().join("run")).unwrap();
         let opts = |stop| Options {
             archives: std::slice::from_ref(&archive),
@@ -89,7 +88,7 @@ fn selected_native_failures_cannot_pass_completion_and_exclusions_are_explicit()
             max_seconds: Some(900),
             stop_after: stop,
         };
-        run_confirming_fixture_review(&mut store, opts(Some("freeze")), |_| {}).unwrap();
+        run_confirming_fixture_review(&mut store, opts(Some("freeze")), &assets, |_| {}).unwrap();
         let pool = library_atlas::scouting::plan(&store).unwrap();
         let sample = library_atlas::profile::freeze(&store).unwrap();
         let late: Vec<_> = sample
@@ -108,7 +107,8 @@ fn selected_native_failures_cannot_pass_completion_and_exclusions_are_explicit()
             }
         }
         fs::write(worker.with_extension("facefail"), "controlled failure").unwrap();
-        let outcome = run_confirming_fixture_review(&mut store, opts(None), |_| {}).unwrap();
+        let outcome =
+            run_confirming_fixture_review(&mut store, opts(None), &assets, |_| {}).unwrap();
         assert_eq!(
             outcome["plan"]["state"],
             if excluded {
@@ -126,7 +126,7 @@ fn selected_native_failures_cannot_pass_completion_and_exclusions_are_explicit()
             assert!(cases["failed"].as_u64().unwrap() > 0);
         }
         let saved = pipeline::saved(&store).unwrap().unwrap();
-        let again = run_confirming_fixture_review(&mut store, opts(None), |_| {}).unwrap();
+        let again = run_confirming_fixture_review(&mut store, opts(None), &assets, |_| {}).unwrap();
         assert_eq!(again["plan"]["outcomes"], outcome["plan"]["outcomes"]);
         fs::write(
             store
@@ -144,86 +144,10 @@ fn selected_native_failures_cannot_pass_completion_and_exclusions_are_explicit()
 }
 
 #[test]
-fn eta_charges_retries_and_uses_the_focused_packet_limit() {
-    let root = tempfile::tempdir().unwrap();
-    let (archive, worker, model) = fixture(root.path());
-    let mut store = Store::open(&root.path().join("run")).unwrap();
-    run_confirming_fixture_review(
-        &mut store,
-        Options {
-            archives: &[archive],
-            native: &worker,
-            inference: &worker,
-            model: &model,
-            percent: 1.,
-            max_seconds: None,
-            stop_after: Some("freeze"),
-        },
-        |_| {},
-    )
-    .unwrap();
-    store.seed("INSERT INTO runtime_ledger(phase,started_ms,elapsed_ms,status,detail) VALUES('visual-observation',0,1000,'complete','timing fixture'),('visual-observation',0,1000,'complete','timing fixture')",[]).unwrap();
-    let before = pipeline::status(&store).unwrap()["remaining_estimate_seconds"]
-        .as_f64()
-        .unwrap();
-    store.seed("INSERT INTO runtime_ledger(phase,started_ms,elapsed_ms,status,detail) VALUES('visual-observation',0,8000,'failed','timing retry fixture')",[]).unwrap();
-    let after = pipeline::status(&store).unwrap()["remaining_estimate_seconds"]
-        .as_f64()
-        .unwrap();
-    assert!(after > before + 30.);
-    assert_eq!(
-        library_atlas::reconcile::forecast_packets(&store, 10).unwrap(),
-        4
-    );
-    assert_eq!(
-        library_atlas::reconcile::forecast_packets(&store, 330).unwrap(),
-        14
-    );
-}
-
-#[test]
-fn sparse_workflow_adds_location_context_without_unnamed_relationships() {
-    let root = tempfile::tempdir().unwrap();
-    let (archive, worker, model) = fixture(root.path());
-    fs::write(
-        worker.with_extension("scenario"),
-        "diverse dated metadata and unnamed faces",
-    )
-    .unwrap();
-    let mut store = Store::open(&root.path().join("run")).unwrap();
-    let result = run_confirming_fixture_review(
-        &mut store,
-        Options {
-            archives: &[archive],
-            native: &worker,
-            inference: &worker,
-            model: &model,
-            percent: 1.,
-            max_seconds: None,
-            stop_after: None,
-        },
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(result["plan"]["state"], "complete", "{result}");
-    let context = &result["plan"]["outcomes"]["context"];
-    assert!(context["native_total"].as_u64().unwrap() > 0);
-    assert!(context["image_done"].as_u64().unwrap() > 0);
-    assert_eq!(context["image_done"].as_u64().unwrap(), 1);
-    let profile = library_atlas::connected::build(&store).unwrap();
-    assert_eq!(profile.coverage["named_people"], 0);
-    assert!(profile.claims.iter().any(|c| c.predicate == "venue_period"));
-    assert!(!profile.claims.iter().any(|c| c.domain == "relationships"));
-    assert_eq!(
-        result["plan"]["outcomes"]["completion_audit"]["complete"],
-        true
-    );
-}
-
-#[test]
 fn excluding_failed_initial_sources_settles_active_coverage_without_retrying_them() {
     let root = tempfile::tempdir().unwrap();
     let (archive, worker, model) = fixture(root.path());
+    let assets = pipeline_fixture::analysis_assets(root.path());
     fs::write(worker.with_extension("facefail"), "controlled failure").unwrap();
     let mut store = Store::open(&root.path().join("run")).unwrap();
     let opts = |stop| Options {
@@ -235,7 +159,8 @@ fn excluding_failed_initial_sources_settles_active_coverage_without_retrying_the
         max_seconds: None,
         stop_after: stop,
     };
-    let frozen = run_confirming_fixture_review(&mut store, opts(Some("freeze")), |_| {}).unwrap();
+    let frozen =
+        run_confirming_fixture_review(&mut store, opts(Some("freeze")), &assets, |_| {}).unwrap();
     assert!(
         frozen["plan"]["outcomes"]["scout_final"]["failed"]
             .as_u64()
@@ -246,7 +171,7 @@ fn excluding_failed_initial_sources_settles_active_coverage_without_retrying_the
         library_atlas::evidence::exclude(&store, &source, true, "Excluded failed fixture").unwrap();
     }
     fs::remove_file(worker.with_extension("facefail")).unwrap();
-    let done = run_confirming_fixture_review(&mut store, opts(None), |_| {}).unwrap();
+    let done = run_confirming_fixture_review(&mut store, opts(None), &assets, |_| {}).unwrap();
     assert_eq!(done["plan"]["state"], "complete", "{done}");
     assert_eq!(
         done["plan"]["outcomes"]["completion_audit"]["complete"],

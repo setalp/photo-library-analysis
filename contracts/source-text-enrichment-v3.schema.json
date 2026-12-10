@@ -1,0 +1,349 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mentions",
+    "statements",
+    "dates",
+    "normalizations"
+  ],
+  "properties": {
+    "mentions": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "field",
+          "subject",
+          "document_role",
+          "span",
+          "start",
+          "end",
+          "quote"
+        ],
+        "properties": {
+          "id": {
+            "enum": [
+              "M1",
+              "M2",
+              "M3",
+              "M4",
+              "M5",
+              "M6",
+              "M7",
+              "M8"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "person",
+              "organization",
+              "place",
+              "field"
+            ]
+          },
+          "field": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "enum": [
+                  "name",
+                  "date_of_birth",
+                  "identifier_value",
+                  "identifier_type",
+                  "identifier_issuer",
+                  "documentary_address",
+                  "employer",
+                  "employment_status",
+                  "job_title",
+                  "institution",
+                  "enrolled_at",
+                  "qualification",
+                  "phone",
+                  "email",
+                  "effective_start",
+                  "effective_end",
+                  "employment_start",
+                  "employment_end",
+                  "education_start",
+                  "education_end",
+                  "wedding_date",
+                  "birthday_window",
+                  "anniversary_window",
+                  "birthday_celebration",
+                  "anniversary_celebration",
+                  "occasion"
+                ]
+              }
+            ]
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "enum": [
+                  "M1",
+                  "M2",
+                  "M3",
+                  "M4",
+                  "M5",
+                  "M6",
+                  "M7",
+                  "M8"
+                ]
+              }
+            ]
+          },
+          "document_role": {
+            "enum": [
+              "holder",
+              "recipient",
+              "issuer",
+              "parent",
+              "employer",
+              "employee",
+              "student",
+              "named_person",
+              "speaker",
+              "unknown"
+            ]
+          },
+          "span": {
+            "enum": [
+              "S1",
+              "S2",
+              "S3",
+              "S4",
+              "S5",
+              "S6",
+              "S7",
+              "S8",
+              "S9",
+              "S10",
+              "S11",
+              "S12",
+              "S13",
+              "S14",
+              "S15",
+              "S16"
+            ]
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quote": {
+            "type": "string",
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "statements": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "predicate",
+          "subject",
+          "object",
+          "speaker",
+          "polarity",
+          "span",
+          "start",
+          "end",
+          "quote"
+        ],
+        "properties": {
+          "predicate": {
+            "enum": [
+              "parent_of",
+              "spouse_of",
+              "partner_of",
+              "sibling_of",
+              "relative_of",
+              "friend_of",
+              "colleague_of",
+              "caregiver_of",
+              "employed_by",
+              "enrolled_at",
+              "lives_at",
+              "works_at_site",
+              "studies_at_site",
+              "planned_travel"
+            ]
+          },
+          "subject": {
+            "enum": [
+              "M1",
+              "M2",
+              "M3",
+              "M4",
+              "M5",
+              "M6",
+              "M7",
+              "M8"
+            ]
+          },
+          "object": {
+            "enum": [
+              "M1",
+              "M2",
+              "M3",
+              "M4",
+              "M5",
+              "M6",
+              "M7",
+              "M8"
+            ]
+          },
+          "speaker": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "enum": [
+                  "M1",
+                  "M2",
+                  "M3",
+                  "M4",
+                  "M5",
+                  "M6",
+                  "M7",
+                  "M8"
+                ]
+              }
+            ]
+          },
+          "polarity": {
+            "enum": [
+              "positive",
+              "negative"
+            ]
+          },
+          "span": {
+            "enum": [
+              "S1",
+              "S2",
+              "S3",
+              "S4",
+              "S5",
+              "S6",
+              "S7",
+              "S8",
+              "S9",
+              "S10",
+              "S11",
+              "S12",
+              "S13",
+              "S14",
+              "S15",
+              "S16"
+            ]
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quote": {
+            "type": "string",
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "dates": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mention",
+          "role"
+        ],
+        "properties": {
+          "mention": {
+            "enum": [
+              "M1",
+              "M2",
+              "M3",
+              "M4",
+              "M5",
+              "M6",
+              "M7",
+              "M8"
+            ]
+          },
+          "role": {
+            "enum": [
+              "date_of_birth",
+              "effective_start",
+              "effective_end",
+              "employment_start",
+              "employment_end",
+              "education_start",
+              "education_end",
+              "wedding_date",
+              "birthday_window",
+              "anniversary_window",
+              "birthday_celebration",
+              "anniversary_celebration"
+            ]
+          }
+        }
+      }
+    },
+    "normalizations": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mention",
+          "kind"
+        ],
+        "properties": {
+          "mention": {
+            "enum": [
+              "M1",
+              "M2",
+              "M3",
+              "M4",
+              "M5",
+              "M6",
+              "M7",
+              "M8"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "name",
+              "place"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -115,8 +115,11 @@ struct PeopleReviewSection: View {
     }
 
     let model: AtlasModel
+    let includesAnimals: Bool
     @ObservedObject private var review: FaceReviewState
-    @State private var ordered: [Person] = []
+    @ObservedObject private var animals: AnimalReviewState
+    @Environment(\.dismissWindow) private var dismissWindow
+    @State private var ordered: [FeedbackIdentity] = []
     @State private var query = ""
     @State private var limit = 36
     @State private var namedLimit = 8
@@ -124,28 +127,27 @@ struct PeopleReviewSection: View {
     @State private var selecting = false
     @State private var selected = Set<String>()
 
-    init(model: AtlasModel) {
+    init(model: AtlasModel, includesAnimals: Bool = false) {
         self.model = model
+        self.includesAnimals = includesAnimals
         review = model.faceReview
+        animals = model.animalReview
     }
 
-    private var groups: [Person] {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return term.isEmpty
-            ? ordered
-            : ordered.filter {
-                ($0.label ?? ($0.owner ? "You" : "Unnamed person"))
-                    .localizedCaseInsensitiveContains(term)
-                    || ($0.owner && "You".localizedCaseInsensitiveContains(term))
-            }
+    private var groups: [FeedbackIdentity] { ordered.filter { $0.matches(query) } }
+    private var named: [FeedbackIdentity] {
+        FeedbackIdentity.named(
+            groups, recentPerson: review.recentPerson, recentAnimal: animals.recentGroup)
     }
-    private var named: [Person] { ReviewData.namedGroups(groups, recent: review.recentPerson) }
-    private var unnamed: [Person] { groups.filter { !ReviewData.isNamed($0) } }
-
-    private var selectedGroups: [Person] { ordered.filter { selected.contains($0.id) } }
-
+    private var unnamed: [FeedbackIdentity] { groups.filter { !$0.isNamed } }
+    private var selectedGroups: [FeedbackIdentity] { ordered.filter { selected.contains($0.id) } }
     private var conflicting: Bool {
-        selectedGroups.contains { !selected.isDisjoint(with: $0.differentFrom) }
+        selectedGroups.contains { candidate in
+            selectedGroups.contains { !candidate.canMerge(with: $0) }
+        }
+    }
+    private var selectionAllowed: Bool {
+        review.allowed && (!includesAnimals || animals.canSave)
     }
 
     var body: some View {
@@ -176,27 +178,49 @@ struct PeopleReviewSection: View {
             if selecting { selectionBar }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: review.people, initial: true) { _, people in
-            ordered = ReviewData.reviewPriority(people)
-            let previous = selected
-            selected.formIntersection(ordered.map(\.id))
-            if selected != previous && model.personToEdit == nil { clearSelection() }
-        }
+        .onChange(of: review.people, initial: true) { _, _ in updateGroups() }
+        .onChange(of: animals.snapshot) { _, _ in updateGroups() }
         .onChange(of: query) { _, _ in resetLimits() }
         .onChange(of: scope) { _, _ in resetLimits() }
     }
 
-    private func groupSection(_ title: String, groups: [Person], limit: Binding<Int>) -> some View {
+    private func updateGroups() {
+        ordered = FeedbackIdentity.prioritized(
+            people: review.people, animals: includesAnimals ? animals.snapshot?.groups ?? [] : [])
+        let previous = selected
+        selected.formIntersection(ordered.map(\.id))
+        if selected != previous && model.personToEdit == nil && model.animalToEdit == nil {
+            clearSelection()
+        }
+    }
+
+    private func groupSection(_ title: String, groups: [FeedbackIdentity], limit: Binding<Int>)
+        -> some View
+    {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.headline)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
-                ForEach(groups.prefix(limit.wrappedValue)) { person in
-                    MergeGroupCard(
-                        person: person, preferredFace: nil, selected: selected.contains(person.id),
-                        incompatible: false, enabled: review.allowed, showsCheckbox: selecting,
-                        toggle: { selectOrOpen(person) },
-                        hide: selecting ? nil : { model.hidePerson(person) }
-                    ).equatable()
+                ForEach(groups.prefix(limit.wrappedValue)) { identity in
+                    let compatible =
+                        !selecting || selectedGroups.allSatisfy { identity.canMerge(with: $0) }
+                    switch identity {
+                    case .person(let person):
+                        MergeGroupCard(
+                            person: person, preferredFace: nil,
+                            selected: selected.contains(identity.id),
+                            incompatible: false, enabled: review.allowed && compatible,
+                            showsCheckbox: selecting,
+                            toggle: { selectOrOpen(identity) },
+                            hide: selecting ? nil : { model.hidePerson(person) }
+                        ).equatable()
+                    case .animal(let animal):
+                        AnimalReviewCard(
+                            group: animal, selected: selected.contains(identity.id),
+                            enabled: animals.canSave && compatible, showsCheckbox: selecting,
+                            loadThumbnails: model.loadAnimalThumbnails,
+                            action: { selectOrOpen(identity) }
+                        ).equatable()
+                    }
                 }
             }
             if groups.count > limit.wrappedValue {
@@ -219,24 +243,55 @@ struct PeopleReviewSection: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("People").font(.largeTitle.weight(.semibold))
                 Spacer()
-                Button("Undo", systemImage: "arrow.uturn.backward", action: model.undo)
-                    .disabled(!review.canSave)
-                Button(selecting ? "Cancel selection" : "Select groups") {
-                    if selecting { clearSelection() } else { selecting = true }
+                if includesAnimals {
+                    Button("Continue analysis") {
+                        if model.finishFaceReview() { dismissWindow(id: "face-feedback") }
+                    }.buttonStyle(.borderedProminent).disabled(!model.canFinishFaceReview)
                 }
-                .disabled(!review.allowed || (!selecting && ordered.count < 2))
             }
             Text(
                 selecting
-                    ? "Select two or more groups showing the same person."
-                    : "Open a group to edit its name, mark it as you, or find matches."
-            )
-            .foregroundStyle(.secondary)
+                    ? "Select groups showing the same person or pet."
+                    : includesAnimals
+                        ? "Name important people and pets, merge duplicates, and mark yourself as ‘This is me’. Other groups can stay unnamed."
+                        : "Open a group to edit its name, mark it as you, or find matches."
+            ).foregroundStyle(.secondary)
+            HStack {
+                if includesAnimals {
+                    Menu("Undo", systemImage: "arrow.uturn.backward") {
+                        Button("Undo person change", action: model.undo).disabled(!review.canSave)
+                        Button("Undo animal change", action: model.undoAnimalFeedback)
+                            .disabled(!animals.canSave || animals.snapshot?.canUndo != true)
+                    }.fixedSize()
+                } else {
+                    Button("Undo", systemImage: "arrow.uturn.backward", action: model.undo)
+                        .disabled(!review.canSave)
+                }
+                Button(selecting ? "Cancel selection" : "Select groups") {
+                    if selecting { clearSelection() } else { selecting = true }
+                }.disabled(!selectionAllowed || (!selecting && ordered.count < 2))
+                Spacer()
+                Text(
+                    "\(review.people.count) people"
+                        + (includesAnimals
+                            ? " · \(animals.snapshot?.groups.count ?? 0) animals" : "")
+                )
+                .font(.caption).foregroundStyle(.secondary)
+            }
             if let error = review.error, model.personToEdit == nil {
                 Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             } else if !model.reviewNotice.isEmpty {
                 Label(model.reviewNotice, systemImage: "checkmark.circle")
                     .font(.callout).foregroundStyle(.tint)
+            }
+            if includesAnimals {
+                if let error = animals.error, model.animalToEdit == nil {
+                    Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                    Button("Reload animal groups") { Task { try? await model.refreshAnimals() } }
+                        .disabled(animals.loading)
+                } else if animals.loading && animals.snapshot == nil {
+                    ProgressView("Opening animal groups…").controlSize(.small)
+                }
             }
             if !ordered.isEmpty {
                 HStack {
@@ -244,8 +299,11 @@ struct PeopleReviewSection: View {
                         ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 340)
                     Spacer()
-                    TextField("Search people", text: $query, prompt: Text("Search by name"))
-                        .textFieldStyle(.roundedBorder).frame(maxWidth: 260)
+                    TextField(
+                        "Search people and pets", text: $query,
+                        prompt: Text("Search by name or animal type")
+                    )
+                    .textFieldStyle(.roundedBorder).frame(maxWidth: 260)
                 }
             }
         }
@@ -259,32 +317,33 @@ struct PeopleReviewSection: View {
             HStack {
                 Text(
                     conflicting
-                        ? "Some groups were marked as different people."
+                        ? "These groups cannot be merged together."
                         : "\(selected.count) groups selected"
                 )
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                Button("Review merge") {
-                    guard let primary = ReviewData.mainGroup(in: selectedGroups) else { return }
-                    model.openPersonReview(primary, merging: selected.subtracting([primary.id]))
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selected.count < 2 || conflicting || !review.allowed)
+                Button("Review merge", action: reviewMerge)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selected.count < 2 || conflicting || !selectionAllowed)
             }.padding(18)
         }.background(Color(nsColor: .controlBackgroundColor))
     }
 
+    private func reviewMerge() {
+        model.openFeedbackMerge(selectedGroups)
+    }
     private func clearSelection() {
         selecting = false
         selected.removeAll()
     }
-
-    private func selectOrOpen(_ person: Person) {
+    private func selectOrOpen(_ identity: FeedbackIdentity) {
         if selecting {
-            if selected.remove(person.id) == nil { selected.insert(person.id) }
+            if selected.remove(identity.id) == nil { selected.insert(identity.id) }
         } else {
-            model.openPersonReview(person)
+            switch identity {
+            case .person(let person): model.openPersonReview(person)
+            case .animal(let animal): model.openAnimalReview(animal)
+            }
         }
     }
 }
@@ -303,6 +362,8 @@ struct PersonReviewView: View, Equatable {
     @State private var browse = MergeBrowseIndex()
     @State private var loading = true
     @State private var rankingUnavailable = false
+    /// Latest ranking load; only it may clear `loading`, even when cancelled.
+    @State private var rankingGeneration = 0
     @State private var query = ""
     @State private var limit = 36
     @State private var faceLimit = 36
@@ -546,20 +607,23 @@ struct PersonReviewView: View, Equatable {
     }
 
     private func loadRanking() async {
+        rankingGeneration += 1
+        let generation = rankingGeneration
         loading = true
         rankingUnavailable = false
+        defer { if rankingGeneration == generation { loading = false } }
         do {
             let response = try await model.mergeCandidates(for: primary.id)
             guard !Task.isCancelled else { return }
             ranking = response
             bestFaces = Dictionary(
-                uniqueKeysWithValues: response.ranked.map { ($0.personId, $0.candidateFace) })
+                response.ranked.map { ($0.personId, $0.candidateFace) },
+                uniquingKeysWith: { first, _ in first })
             updateBrowse()
         } catch {
             guard !Task.isCancelled else { return }
             rankingUnavailable = true
         }
-        loading = false
     }
 }
 

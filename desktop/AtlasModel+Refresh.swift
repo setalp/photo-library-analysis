@@ -1,10 +1,21 @@
 import Foundation
 
 extension AtlasModel {
+    /// Refreshes run one at a time. A request that arrives mid-refresh is kept:
+    /// the running refresh repeats once more, so a final refresh is never lost.
     func refresh() async {
-        guard !refreshing else { return }
+        guard !refreshing else {
+            refreshQueued = true
+            return
+        }
         refreshing = true
         defer { refreshing = false }
+        repeat {
+            refreshQueued = false
+            await refreshOnce()
+        } while refreshQueued && !isShuttingDown
+    }
+    private func refreshOnce() async {
         do {
             await refreshPipelineStatus()
             guard !hasFreshPipeline || pilotState == .awaitingFaceReview else { return }
@@ -14,6 +25,7 @@ extension AtlasModel {
                 excluded = Set(state["excluded_ids"] as? [String] ?? [])
             }
             try await refreshPeople()
+            if hasCombinedFeedback { try await refreshAnimals() }
         } catch { self.error = error.localizedDescription }
     }
     func refreshPeople() async throws {

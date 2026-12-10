@@ -17,7 +17,7 @@ PRIVATE_NAMES = {'atlas.json', 'atlas.lock', 'local-pilot.json', 'inventory.md',
                  'inventory.json', 'profile.md', 'preliminary.json', 'candidates.json',
                  'visual-sample.json', 'dossier.md', 'attachment.md'}
 PRIVATE_DIRS = {'.local', 'target', '.build', '.swiftpm', 'source-cache', '__pycache__', 'runs', 'exports'}
-GENERATED_REPORT = re.compile(r'(?:connected-(?:profile|sources|complete).*|(?:dossier|attachment|evidence)-.*\.(?:md|manifest\.json)|(?:dossier|attachment|profile)\.manifest\.json|question-audit\.json|.*-validation(?:-.*)?\.json|.*-readiness-.*\.json|pre-run-review-.*|(?:attribution|document-holdout)-audit\.json)$')
+GENERATED_REPORT = re.compile(r'(?:connected-(?:profile|sources|complete).*|dossier-.*\.json|(?:dossier|attachment|evidence)-.*\.(?:md|manifest\.json)|(?:dossier|attachment|profile)\.manifest\.json|question-audit\.json|.*-validation(?:-.*)?\.json|.*-readiness-.*\.json|pre-run-review-.*|(?:attribution|document-holdout)-audit\.json)$')
 TEMPORARY = re.compile(r'(?:\.(?:tmp|temp|bak|swp|swo|orig|rej)|~)$')
 CREDENTIAL = re.compile(rb'(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)')
 

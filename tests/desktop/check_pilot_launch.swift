@@ -9,14 +9,14 @@ private actor InjectedEngine: EngineCalling {
     func shutdown() async {}
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void) async throws -> Data {
         requests.append((workspace, arguments))
+        if arguments == ["publication-status"] { return Data(#"{"legacy_available":true,"dossier_available":false}"#.utf8) }
         if arguments == ["pilot-status"] {
             return Data(#"{"available":true,"plan":{"state":"awaiting_face_review","stage":"face_review","percent":2,"completed":["import","preview"]}}"#.utf8)
         }
-        precondition(arguments == ["published-profile"])
-        return Data(##"{"publication_id":"revision-one","reader_file":"connected-reader-one.md","reader":"# Revision one\n","people":[],"relationships":[],"places":[],"phases":[],"occasions":[],"interests":[]}"##.utf8)
+        preconditionFailure("Unexpected engine request: \(arguments)")
     }
     func checkedRequests(in workspace: URL) -> Bool {
-        requests.count == 2 && requests.allSatisfy { $0.0.path == workspace.path }
+        !requests.isEmpty && requests.allSatisfy { $0.0.path == workspace.path }
     }
 }
 
@@ -63,6 +63,7 @@ private actor StatusEngine: EngineCalling {
         }
     }
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void) async throws -> Data {
+        if arguments == ["publication-status"] { return Data(#"{"legacy_available":true,"dossier_available":false}"#.utf8) }
         precondition(arguments == ["pilot-status"])
         switch reply {
         case .data(let data): return data
@@ -79,6 +80,7 @@ private actor PreparedRunEngine: EngineCalling {
     func shutdown() async {}
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void) async throws -> Data {
         if arguments.first == "run-pilot" { starts += 1; return Data("{}".utf8) }
+        if arguments == ["publication-status"] { return Data(#"{"legacy_available":false,"dossier_available":true}"#.utf8) }
         precondition(arguments == ["pilot-status"])
         return Data((starts == 0
             ? #"{"available":true,"resumable":true,"plan":{"state":"interrupted","stage":"observe","percent":1,"completed":["import"]}}"#
@@ -132,17 +134,6 @@ private actor PreparedRunEngine: EngineCalling {
         await model.refreshPipelineStatus()
         precondition(model.pilotState == .awaitingFaceReview && model.pilotPhase == .faceReview)
         precondition(model.completedPilotPhases == [.import, .preview] && model.percent == 2)
-        let snapshot = try await PublishedReportSnapshot.load(beside: workspace.appendingPathComponent("connected-profile.md"), client: client)
-        precondition(snapshot.profile.people.isEmpty && snapshot.profile.publicationID == "revision-one")
-        precondition(snapshot.profile.records.isEmpty)
-        precondition(snapshot.summary.location.lastPathComponent == "connected-reader-one.md")
-        precondition(snapshot.summary.lines.first?.text == "Revision one")
-        // No reader/alias file exists: the verified DB reader alone drives the window.
-        let repeated = try snapshot.page(at: snapshot.summary.location)
-        precondition(repeated.lines.first?.text == "Revision one")
-        let alias = workspace.appendingPathComponent("connected-profile.md")
-        let rebased = snapshot.localPage(alias)
-        precondition(rebased?.lastPathComponent == "connected-reader-one.md")
         let checked = await client.checkedRequests(in: workspace)
         precondition(checked, "Run state and report loading bypassed the injected client")
     }
@@ -215,27 +206,6 @@ private actor PreparedRunEngine: EngineCalling {
                      "A previous workspace's status replaced the current workspace")
     }
 
-    static func checkRecordProjection() throws {
-        let finding: [String: Any] = ["id":"birth-date", "title":"Birth date", "label":"", "period":"Document states 1 February 1980", "status":"source-stated", "featured":true, "body":["Date of birth: 1 February 1980", "[Source](connected-sources-fixture.md#source-test)"], "people":[], "days":0]
-        var payload: [String: Any] = ["publication_id":"fixture", "reader_file":"connected-profile-fixture.md", "reader":"", "people":[["id":"A", "name":"Avery", "owner":true, "findings":[]], ["id":"B", "name":"Blair", "owner":false, "findings":[]]], "relationships":[], "places":[], "phases":[], "occasions":[], "interests":[]]
-        func decode() throws -> PublishedProfile {
-            try JSONDecoder().decode(PublishedProfile.self, from: JSONSerialization.data(withJSONObject: payload))
-        }
-        let legacy = try decode()
-        precondition(legacy.records.isEmpty, "Older publications without records must still load")
-        payload["records"] = [finding]
-        var relationship = finding
-        relationship["id"] = "pair"; relationship["people"] = ["A", "B"]; relationship["days"] = 3
-        payload["relationships"] = [relationship]
-        let profile = try decode()
-        precondition(profile.records.count == 1 && profile.records[0].body[0].contains("1 February 1980"))
-        precondition(profile.records[0].period.contains("1 February 1980"))
-        precondition(profile.records[0].body[1].contains("#source-test"))
-        precondition(profile.graph.nodes.map(\.name) == ["Avery", "Blair"])
-        precondition(profile.graph.edges.count == 1 && profile.graph.edges[0].photos == 3,
-                     "Graph must use the published relationship's support")
-    }
-
     @MainActor static func checkLifecycle(in root: URL) async throws {
         let suite = "LibraryAtlas.lifecycle.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -278,38 +248,6 @@ private actor PreparedRunEngine: EngineCalling {
                      "An unsupported host started an inference run")
     }
 
-    static func checkReportStructure(in folder: URL) throws {
-        let summary = folder.appendingPathComponent("connected-profile.md")
-        let complete = folder.appendingPathComponent("connected-complete-fixture.md")
-        try """
-        # Your connected profile
-        ## People and relationships
-        ### Possible household or family circle
-        ## Life chapters and travel
-        ### Return visits
-        """.write(to: summary, atomically: true, encoding: .utf8)
-        try """
-        # Complete connected profile
-        ## Shared travel
-        Travel on seven dates. [Source](connected-sources-fixture.md#source-test)
-        ## Return visits
-        Repeated visits across multiple years.
-        ## Possible household or family circle
-        Found across recurring locations and travel.
-        """.write(to: complete, atomically: true, encoding: .utf8)
-
-        let overview = ReportDocument(location: summary, markdown: try String(contentsOf: summary, encoding: .utf8))
-        precondition(overview.lines.filter { $0.level == 3 }.map(\.text) ==
-                     ["Possible household or family circle", "Return visits"])
-        let details = try ReportDocument(location: complete, summary: overview)
-        precondition(details.lines.filter { $0.level > 1 }.map(\.text) ==
-                     ["Report findings", "Possible household or family circle", "Return visits",
-                      "Supporting evidence", "Shared travel"])
-        let citation = details.lines.last!.markdown(relativeTo: complete).runs.compactMap(\.link).first
-        precondition(citation?.lastPathComponent == "connected-sources-fixture.md")
-        precondition(citation?.fragment == "source-test")
-    }
-
     @MainActor static func waitForIdle(_ model:AtlasModel) async throws {
         let deadline=Date().addingTimeInterval(10)
         while model.busy {
@@ -321,8 +259,6 @@ private actor PreparedRunEngine: EngineCalling {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent("atlas-launch-\(UUID().uuidString)")
         defer {try? FileManager.default.removeItem(at:root)}
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try checkReportStructure(in: root)
-        try checkRecordProjection()
         try await checkDeferredResume(in: root)
         try await checkStatusFailures(in: root)
         try await checkInjectedClient(in: root)
@@ -335,6 +271,10 @@ private actor PreparedRunEngine: EngineCalling {
 #!/usr/bin/python3
 import json,pathlib,sys,time
 work=pathlib.Path(sys.argv[2]);command=sys.argv[3]
+if command=='analysis-assets-status':
+ print(json.dumps({'schema_version':'analysis-assets-1','ready':True,'animal':{'state':'ready_experimental','reason':'Fictional shared model','model_id':'fixture','generation':'fixture'},'maps':{'state':'ready','count':1,'regions':[{'id':'fixture','coverage':{'west':0,'south':0,'east':1,'north':1}}],'reason':None}}));sys.exit(0)
+if command=='publication-status':
+ print(json.dumps({'legacy_available':False,'dossier_available':(work/'dossier.md').exists()}));sys.exit(0)
 if command=='pilot-status':
  print((work/'status.json').read_text() if (work/'status.json').exists() else '{}')
 elif command=='run-pilot':
@@ -345,7 +285,7 @@ elif command=='run-pilot':
  sys.stderr.write('{"stage":"fixture","completed":1,"total":1}\n');sys.stderr.flush()
  (work/'arguments.json').write_text(json.dumps(sys.argv[4:]))
  p=float(sys.argv[sys.argv.index('--percent')+1])
- (work/'connected-profile.md').write_text('# Your connected profile\n')
+ (work/'dossier.md').write_text('# Your dossier\n')
  result={'available':True,'plan':{'state':'complete','stage':'finished','percent':p,'completed':['export']}}
  (work/'status.json').write_text(json.dumps(result));print(json.dumps(result))
 elif command=='people':print('[]')
@@ -363,6 +303,8 @@ else:print('{}')
         let model=AtlasModel(resources:root,loadArguments:false,pilotDefaults:defaults,modelSetup:syntheticSetup())
         precondition(model.modelDirectory == nil, "An unverified model became available")
         model.modelDirectory = root // Synthetic engine fixtures do not load an inference model.
+        await model.analysisAssets.refresh()
+        precondition(model.analysisAssets.ready, "Shared setup did not become ready before workspace creation")
         try saveSource("running")
         model.startFreshPilot(from:source,at:target,percent:2)
         try await waitForIdle(model)
@@ -374,6 +316,10 @@ else:print('{}')
         try await waitForIdle(model)
         let arguments=try JSONSerialization.jsonObject(with:Data(contentsOf:target.appendingPathComponent("arguments.json"))) as! [String]
         precondition(arguments[arguments.firstIndex(of:"--percent")!+1]=="2")
+        precondition(arguments[arguments.firstIndex(of:"--analysis-assets")!+1] == model.analysisAssets.root.path,
+                     "A new run omitted the shared asset selection")
+        precondition(!arguments.contains("--identity-feedback") && !arguments.contains("--regional-assets"),
+                     "A new desktop run passed a removed run-policy flag")
         precondition(Array(arguments.suffix(2))==["/fictional/export part 1.zip","/fictional/export part 2.zip"])
         precondition(model.percent==2)
         let logs=try FileManager.default.contentsOfDirectory(at:target,includingPropertiesForKeys:nil).filter{$0.pathExtension=="log"}
@@ -433,6 +379,7 @@ else:print('{}')
         try await waitForIdle(fromLaunch)
         let confirmed=try JSONSerialization.jsonObject(with:Data(contentsOf:target.appendingPathComponent("arguments.json"))) as! [String]
         precondition(confirmed.contains("--finish-face-review"),"The explicit action should confirm review and advance")
+        precondition(!confirmed.contains("--analysis-assets"), "Resuming an existing run reapplied mutable global assets")
         precondition(fromLaunch.publishedReport != nil && !fromLaunch.showingConnectedProfile,
                      "A completed run should offer its report without opening it automatically")
 

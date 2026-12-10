@@ -56,7 +56,7 @@ for line in sys.stdin:
  if 'measure' in r:
   print(json.dumps({'measurements':[{'id':x['id'],'input_tokens':100} for x in r['measure']]}),flush=True);continue
  if not flag.exists():flag.write_text('one injected crash');sys.exit(0)
- body={'medium':'photograph','layout':'single_scene','visible':[],'documentary':[],'uncertainties':['Fictional test image.'],'scene_context':{'settings':[]}}
+ body={'medium':'photograph','layout':'single_scene','visible':[],'documentary':[],'uncertainties':['Fictional test image.'],'scene_context':{'settings':[]},'person_observations':[]}
  print(json.dumps({'results':[{'id':x['id'],'body':body} for x in r['batch']]}),flush=True)
 "#,
     );

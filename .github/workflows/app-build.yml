@@ -22,13 +22,14 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
+      ATLAS_DIAGNOSTIC_BUILD: "1"
     steps:
       - uses: actions/checkout@v7
       - name: Prepare the selected Xcode Metal compiler
         run: xcodebuild -downloadComponent MetalToolchain
       - name: Prepare pinned dependencies without model weights
         run: sh scripts/bootstrap.sh
-      - name: Build the complete ad hoc signed app
+      - name: Build the diagnostic ad hoc signed app
         run: sh scripts/build_app.sh
       - name: Verify the portable app
         run: python3 scripts/build/verify_app.py ".local/Library Atlas.app"
@@ -36,14 +37,14 @@ jobs:
         run: |
           cargo build --offline --locked
           python3 tests/native/smoke_pipeline.py
-      - name: Create local download candidates
+      - name: Create diagnostic download candidates
         run: |
           sh scripts/package_app.sh --output .local/dist/dmg
           sh scripts/package_app.sh --format zip --output .local/dist/zip
       - name: Upload CI candidates for review
         uses: actions/upload-artifact@v4
         with:
-          name: Library-Atlas-macOS-arm64
+          name: Library-Atlas-diagnostic-macOS-arm64
           path: .local/dist/
           if-no-files-found: error
           retention-days: 14
@@ -56,7 +57,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
-          name: Library-Atlas-macOS-arm64
+          name: Library-Atlas-diagnostic-macOS-arm64
           path: .local/candidate
       - name: Extract and verify the final ZIP
         run: |
