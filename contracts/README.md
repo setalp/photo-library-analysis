@@ -11,6 +11,54 @@ and module boundaries are in [Architecture](../docs/architecture.md).
 | Source reconciliation | [Prompt](reconciliation.prompt.txt), [schema](reconciliation.schema.json), [`reconcile/`](../src/reconcile/). |
 | Model identity | [File hashes and revision](development-model.json). |
 
+## Guess-first policy
+
+The dossier prefers a plausible best guess over an empty answer. Where this
+conflicts with stricter wording further down this file, this section wins.
+
+- Observation, setting, scene and comparison prompts ask for the most likely
+  reading. Album names, captions and Google people tags from Takeout reach image
+  prompts as `owner_context`.
+- Two people pictured together once is enough to nominate partner, parent (both
+  directions), sibling, relative, friend and colleague and to ask the model for
+  one preferred role. A `nondiscriminating` fit no longer blocks that choice.
+  Rules alone still never promote a role; the reader shows model guesses as
+  "Possible ...".
+- Relationship packets carry `library_statistics`: whole-library co-appearance
+  counts, years, shared albums and tags, the names typed during review, and the
+  person's rank among people pictured with the owner. These are context, not
+  citable evidence rows.
+- First comparison attempts use the worker's thinking profile
+  (`gemma4-thought-json-v2`, 300 thought tokens; a larger budget pushed comparisons past their deadline at about 9 tokens per second) and repeat without it if the
+  thought fails or overruns.
+- A document field keeps a subject named anywhere on the same source, and keeps
+  a model-supplied label for an unlabelled value (`model_inferred_label`).
+- Faces under 40 px or with aligned-crop Laplacian variance under 20 may join
+  one clear face group on a 0.55 average match but never start or bridge groups.
+  Both thresholds are untuned.
+- Document-like images (identity markers in scouted text, or a document word in
+  the file name, caption or album) are always analysed, outside the sample
+  percentage (`document-always`).
+- OCR lines are usable from confidence 0.5; time-of-day withholding is removed.
+- A relationship the model did not settle gets a rule guess (`library-prior-v1`):
+  a kinship word in the name the owner typed, otherwise partner / relative /
+  friend from how often, how long and how exclusively the pair appear together.
+- The documentary holder with the most documents (at least two and a clear
+  lead, or any match with the owner's typed name) is proposed as the owner
+  (`owner_guess_most_frequent_holder`); that holder's name and fields are then
+  proposed for the owner.
+- GPS routine proposes the owner's home (place photographed on most days, at
+  least three) and work (another place in the same region, at least four days,
+  three quarters of them weekday 09:00-18:00 by longitude-approximated local
+  time) when no scene evidence already names one.
+- A final text-only call (`profile-narrative-v1`) writes two to four paragraphs
+  from the finding lines. It is uncited prose stored in the snapshot's optional
+  `narrative` field, reused while the lines are unchanged, and never blocks
+  publication.
+
+The prompt files were edited in place under their existing contract versions.
+Start fresh runs after this change; resumed runs would mix old and new readings.
+
 ## Workspace and source identity
 
 A run has a random 128-bit ID, an `atlas.json` marker, and `atlas.sqlite3`. The

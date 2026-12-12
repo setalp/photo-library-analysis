@@ -71,6 +71,10 @@ pub struct Packet {
     /// supplied sources survive tokenizer fitting. Empty preserves old packets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_groups: BTreeMap<String, String>,
+    /// Whole-library counts for this pair from face groups and owner-written
+    /// metadata. Context for a best guess, never a citable evidence row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_statistics: Option<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -264,6 +268,28 @@ pub fn packets(index: &EvidenceIndex, prediction: &Prediction) -> Result<Vec<Pac
     if substantive.is_empty() {
         return Ok(vec![]);
     }
+    // Guess-first: a small local model answers a photo-only role packet by
+    // picking its first option. Those roles are guessed from pair photos, names
+    // and library counts instead; the text comparison is kept for relationships
+    // only when a source states a role that can be weighed.
+    if prediction.domain == "relationships"
+        && !prediction
+            .candidates
+            .iter()
+            .any(|c| relationships::has_attributed_support(c, &index.evidence))
+    {
+        return Ok(vec![]);
+    }
+    // One answer with nothing against it needs no comparison: the rules
+    // already publish it, and asking the model only spends its allowance.
+    if substantive.len() == 1
+        && prediction
+            .candidates
+            .iter()
+            .all(|c| c.opposition.is_empty())
+    {
+        return Ok(vec![]);
+    }
     let mut roster: Vec<_> = prediction
         .candidates
         .iter()
@@ -320,6 +346,9 @@ pub fn packets(index: &EvidenceIndex, prediction: &Prediction) -> Result<Vec<Pac
             aliases: BTreeMap::new(),
             omitted_evidence,
             source_groups,
+            library_statistics: (prediction.domain == "relationships")
+                .then(|| history::library_statistics(index, &prediction.subjects))
+                .flatten(),
         };
         aliases(&mut packet);
         out.push(packet);
@@ -426,6 +455,9 @@ pub(super) fn source_packet(packet: &Packet) -> Value {
         "candidates":candidates,"evidence":evidence});
     if packet.domain == "relationships" {
         body["pair_history"] = history::summary(packet);
+        if let Some(statistics) = &packet.library_statistics {
+            body["library_statistics"] = statistics.clone();
+        }
     }
     compact(body, &subjects)
 }
@@ -673,14 +705,9 @@ pub fn validate_output(packet: &Packet, value: &Value) -> Result<ComparisonOutpu
                 relationships::substantive_input(candidate, &evidence),
                 "Relationship preference lacks sufficient evidence in the measured packet"
             );
+            // Guess-first policy: a nondiscriminating fit is a low-confidence
+            // guess, not a reason to withhold the preferred role.
             let fit = review.relationship_fit;
-            ensure!(
-                matches!(
-                    fit,
-                    RelationshipFit::DistinguishingPattern | RelationshipFit::AttributedStatement
-                ),
-                "Relationship preference requires distinguishing evidence, not an ordinary explanation alone"
-            );
             ensure!(
                 !relationships::reliable_opposition(
                     candidate.predicate,
@@ -713,6 +740,7 @@ pub fn validate_output(packet: &Packet, value: &Value) -> Result<ComparisonOutpu
                         r.feature,
                         EvidenceFeature::PersonAppearance { .. }
                             | EvidenceFeature::Statement { .. }
+                            | EvidenceFeature::Context { .. }
                     )),
                 "Relationship preference needs concrete attributed evidence"
             );
@@ -747,6 +775,13 @@ fn validate_prepared(base: &Packet, prepared: &Prepared) -> Result<()> {
     Ok(())
 }
 
+/// The contract name plus a digest of the prompt and schema text, so an edit
+/// to either retires saved answers even when the contract name is unchanged.
+fn prompt_version(contract: &str) -> String {
+    let text = crate::model::digest(format!("{PROMPT}\n{SCHEMA}").as_bytes());
+    format!("{contract}+{}", &text[..12])
+}
+
 fn job_input(packet: &Packet, worker_version: &str, model_version: &str) -> Result<JobInput> {
     Ok(JobInput {
         task: TaskKind::Comparison,
@@ -768,7 +803,7 @@ fn job_input(packet: &Packet, worker_version: &str, model_version: &str) -> Resu
         aliases: packet.aliases.clone(),
         worker_version: worker_version.into(),
         model_version: model_version.into(),
-        prompt_version: packet.contract.clone(),
+        prompt_version: prompt_version(&packet.contract),
         policy_version: policy::EFFORT.into(),
     })
 }
@@ -1402,10 +1437,24 @@ pub fn compare_under_policy_with_resolver(
                 };
                 validate_prepared(&packet, &prepared)?;
                 kind = FailureKind::Transport;
-                let raw = worker.request_bounded(
-                    &request_for(&prepared.packet, &id, repair),
+                let plain = request_for(&prepared.packet, &id, repair);
+                // First attempts think before answering when the worker can.
+                // A thought that fails or overruns falls back to the plain request.
+                let reasoned = (!repair)
+                    .then(|| worker.reasoning(policy::REASONING_PROFILE, policy::REASONING_TOKENS))
+                    .flatten()
+                    .map(|reasoning| {
+                        let mut request = plain.clone();
+                        request["reasoning"] = reasoning;
+                        request
+                    });
+                let mut raw = worker.request_bounded(
+                    reasoned.as_ref().unwrap_or(&plain),
                     left(attempt_start, reserved_ms)?,
                 )?;
+                if reasoned.is_some() && raw.get("error").is_some() {
+                    raw = worker.request_bounded(&plain, left(attempt_start, reserved_ms)?)?;
+                }
                 jobs::record_response(store, &id, raw.clone())?;
                 validate_raw(&id, &prepared, &raw, &mut kind)
             })();

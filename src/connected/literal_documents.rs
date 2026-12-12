@@ -15,7 +15,7 @@ pub fn propose(packet: &Packet) -> Proposals {
     let reliable = |row: &Value| {
         row["confidence"]
             .as_f64()
-            .is_some_and(|c| (0.8..=1.).contains(&c))
+            .is_some_and(|c| (crate::prediction::policy::OCR_USABLE_CONFIDENCE..=1.).contains(&c))
     };
     let mut subjects = BTreeSet::new();
     for (i, row) in rows.iter().enumerate() {

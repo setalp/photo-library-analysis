@@ -71,11 +71,12 @@ struct Scored {
     candidate: Candidate,
     identified: bool,
     rival: f64,
+    floor: f64,
 }
 
 impl Scored {
     fn average_match(&self) -> bool {
-        self.candidate.average >= AVERAGE && self.candidate.strongest >= STRONG
+        self.candidate.average >= self.floor && self.candidate.strongest >= STRONG
     }
 
     fn corroborated_score(&self) -> Option<f64> {
@@ -83,6 +84,8 @@ impl Scored {
         (self.identified
             && !self.candidate.hidden
             && self.candidate.strongest >= STRONG
+            // A poor face needs the strong average on this path too.
+            && (self.floor == AVERAGE || self.candidate.average >= STRONG)
             && supporting >= SUPPORTING_SIMILARITY)
             .then_some((self.candidate.strongest + supporting) / 2.0)
     }
@@ -102,11 +105,16 @@ fn score(
     let mut strongest: f64 = -1.0;
     let mut rival: f64 = -1.0;
     let mut photo_scores = BTreeMap::<&str, f64>::new();
-    for anchor in &group.faces {
-        if excluded.contains(&anchor.asset)
+    let usable = |anchor: &Face| {
+        !(excluded.contains(&anchor.asset)
             || quarantined.contains(&anchor.id)
-            || (identified && !references.unwrap().reviewed_faces.contains(&anchor.id))
-        {
+            || (identified && !references.unwrap().reviewed_faces.contains(&anchor.id)))
+    };
+    // Tiny or blurred members joined on trust: they do not vouch for a new
+    // face while the group has a clear one to compare against.
+    let clear = group.faces.iter().any(|a| usable(a) && !a.low_quality());
+    for anchor in &group.faces {
+        if !usable(anchor) || (clear && anchor.low_quality()) {
             continue;
         }
         let similarity = cosine(&anchor.embedding, &face.embedding);
@@ -141,6 +149,8 @@ fn score(
         },
         rival,
         identified,
+        // A poor face needs the strong average, as in the first grouping.
+        floor: if face.low_quality() { STRONG } else { AVERAGE },
     })
 }
 
@@ -238,5 +248,50 @@ pub(super) fn attach(
         }
         .into(),
         candidates,
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    fn face(id: &str, angle: f64, sharpness: Option<f64>) -> Face {
+        let a = angle.to_radians();
+        Face {
+            id: id.into(),
+            asset: id.into(),
+            index: 0,
+            box_normalized: vec![0.0, 0.0, 0.1, 0.1],
+            detection_confidence: 0.99,
+            embedding: vec![a.cos(), a.sin()],
+            thumbnail: String::new(),
+            pixels: None,
+            sharpness,
+        }
+    }
+
+    #[test]
+    fn poor_members_do_not_vouch_and_poor_faces_need_a_strong_average() {
+        let none = BTreeSet::new();
+        let group = Person {
+            id: "p".into(),
+            label: None,
+            owner: false,
+            faces: vec![face("clear", 0.0, None), face("blur", 60.0, Some(5.0))],
+            distinct_assets: 2,
+            basis: "fixture".into(),
+            different_from: vec![],
+        };
+        let rate = |f: &Face| score(&group, f, &none, &none, &none, None).unwrap();
+        // Next to the blurred member but far from the clear one: no match.
+        let near_blur = rate(&face("n", 60.0, None));
+        assert!((near_blur.candidate.average - 0.5).abs() < 1e-9);
+        assert!(!near_blur.average_match());
+        // A clear face passes on the ordinary average; a blurred one between
+        // the two thresholds does not.
+        assert!(rate(&face("ok", 20.0, None)).average_match());
+        let blurred = rate(&face("b", 60.0, Some(5.0)));
+        assert!(blurred.candidate.average >= AVERAGE && !blurred.average_match());
+        assert!(rate(&face("b2", 10.0, Some(5.0))).average_match());
     }
 }

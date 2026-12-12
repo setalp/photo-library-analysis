@@ -53,6 +53,9 @@ pub struct DossierSnapshot {
     pub geography: geographic::GeographicProjection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<scope::DossierScope>,
+    /// Readable profile written from the findings; prose, not a cited conclusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrative: Option<super::narrative::Narrative>,
 }
 impl DossierSnapshot {
     pub fn fingerprint(&self) -> Result<String> {
@@ -72,8 +75,12 @@ impl DossierSnapshot {
             &self.edits,
             &self.geography,
         ))?;
-        match &self.scope {
-            Some(scope) => fingerprint(&(&basis, scope)),
+        let basis = match &self.scope {
+            Some(scope) => fingerprint(&(&basis, scope))?,
+            None => basis,
+        };
+        match &self.narrative {
+            Some(narrative) => fingerprint(&(&basis, narrative)),
             None => Ok(basis),
         }
     }
@@ -311,6 +318,13 @@ fn project(
     if let Some(state) = store.get_json::<ProviderState>("dossier_followup_provider")? {
         index.providers.insert("question_discovery".into(), state);
     }
+    relationships::guess_from_pair_scenes(
+        &index,
+        &mut predictions,
+        // A guess never blocks publication.
+        &pair_scene::verdicts(store, &index).unwrap_or_default(),
+    )?;
+    relationships::guess_from_library(&index, &mut predictions)?;
     domains::refresh_wording(&index, &mut predictions);
     relationships::refresh_wording(&index, &mut predictions);
     animal_domain::refresh_wording(&index, &mut predictions)?;
@@ -379,7 +393,9 @@ fn project(
         edits,
         geography,
         scope: index.scope.clone(),
+        narrative: None,
     };
+    super::narrative::attach(store, &mut dossier)?;
     dossier.basis_hash = dossier.fingerprint()?;
     dossier.validate()?;
     Ok((index, dossier))

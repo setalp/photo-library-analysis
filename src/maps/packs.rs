@@ -328,7 +328,7 @@ fn install_pack_impl(
         .read(true)
         .write(true)
         .open(packs_root.join("install.lock"))?;
-    lock.try_lock().context("Map installation busy")?;
+    lock_soon(|| lock.try_lock()).context("Map installation busy")?;
     let destination = packs_root.join(format!("{}-{}", manifest.pack_id, &manifest_hash[..24]));
     let mut repair_lease = None;
     if fs::symlink_metadata(&destination).is_ok() {
@@ -373,9 +373,7 @@ fn install_pack_impl(
         );
         if destination.join("index.sqlite3").is_file() {
             let lease = File::open(destination.join("index.sqlite3"))?;
-            lease
-                .try_lock()
-                .context("Damaged map pack is still in use")?;
+            lock_soon(|| lease.try_lock()).context("Damaged map pack is still in use")?;
             repair_lease = Some(lease);
         }
     }
@@ -632,15 +630,34 @@ pub(crate) fn map_catalog(root: &Path) -> Result<Vec<InstalledPack>> {
 pub fn remove_pack(root: &Path, manifest_hash: &str) -> Result<()> {
     ensure!(is_digest(manifest_hash), "Invalid pack manifest hash");
     let mutex = File::open(root.join("install.lock"))?;
-    mutex.try_lock().context("Map installation/removal busy")?;
+    lock_soon(|| mutex.try_lock()).context("Map installation/removal busy")?;
     let pack = installed_packs(root)?
         .into_iter()
         .find(|p| p.manifest_hash == manifest_hash)
         .context("Installed map pack unavailable")?;
     let lease = File::open(pack.directory.join("index.sqlite3"))?;
-    lease.try_lock().context("Map pack is in use")?;
+    lock_soon(|| lease.try_lock()).context("Map pack is in use")?;
     fs::remove_dir_all(pack.directory)?;
     Ok(())
+}
+/// Takes a file lock, allowing a short grace period when it is momentarily
+/// held. A lock just released here can stay held for a few milliseconds by a
+/// child process another thread is starting: the child inherits the open file
+/// until it executes. Real contention lasts far longer and still fails.
+fn lock_soon(
+    mut attempt: impl FnMut() -> std::result::Result<(), fs::TryLockError>,
+) -> std::result::Result<(), fs::TryLockError> {
+    let started = Instant::now();
+    loop {
+        match attempt() {
+            Err(fs::TryLockError::WouldBlock)
+                if started.elapsed() < std::time::Duration::from_millis(250) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
 }
 fn normalize(s: &str) -> String {
     s.split_whitespace()
@@ -656,13 +673,10 @@ impl InstalledPack {
                 .context("Missing pack root")?
                 .join("install.lock"),
         )?;
-        root_lock
-            .try_lock_shared()
+        lock_soon(|| root_lock.try_lock_shared())
             .context("Map installation or removal in progress")?;
         let lease = File::open(self.directory.join("index.sqlite3"))?;
-        lease
-            .try_lock_shared()
-            .context("Map pack is being removed")?;
+        lock_soon(|| lease.try_lock_shared()).context("Map pack is being removed")?;
         Ok(lease)
     }
     fn connection(&self) -> Result<Connection> {

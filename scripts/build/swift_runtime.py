@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 
@@ -56,6 +57,31 @@ def verify(executable, directory, manifest_path=None):
             pending.append(target)
 
 
+def toolchain_library(name):
+    """A Swift backdeployment library shipped in the selected toolchain."""
+    developer = Path(subprocess.check_output(['xcode-select', '-p'], text=True).strip())
+    found = sorted((developer / 'Toolchains/XcodeDefault.xctoolchain/usr/lib')
+                   .glob('swift-*/macosx/' + name))
+    return found[-1] if found else None
+
+
+def copy_missing(executable, directory):
+    """Some Xcode releases' swift-stdlib-tool omits a backdeployment library the
+    executable links by @rpath (libswiftCompatibilitySpan). Copy it from the
+    toolchain so the closure check below can pass."""
+    dependencies, _ = load_commands(executable)
+    for dependency in dependencies:
+        name = dependency[len('@rpath/'):]
+        if (not dependency.startswith('@rpath/libswift') or '/' in name
+                or (directory / name).exists()):
+            continue
+        source = toolchain_library(name)
+        if source is None:
+            continue
+        shutil.copy2(source, directory / name)
+        subprocess.run(['codesign', '--force', '--sign', '-', str(directory / name)], check=True)
+
+
 def embed(executable, directory, manifest_path=None):
     directory.mkdir(parents=True, exist_ok=False)
     subprocess.run(['xcrun', 'swift-stdlib-tool', '--copy', '--platform', 'macosx',
@@ -63,6 +89,7 @@ def embed(executable, directory, manifest_path=None):
                     '--sign', '-'], check=True)
     for backup in directory.glob('*.dylib.original'):
         backup.unlink()
+    copy_missing(executable, directory)
     manifest_path = manifest_path or directory / 'manifest.json'
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(

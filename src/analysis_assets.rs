@@ -29,6 +29,10 @@ const REGIONAL_BASE: &str = "analysis_assets_regional_base_v1";
 const DEFAULT_POLICY: &str = "animal-public-transform-policy-2";
 pub const SUPPORTED_ANIMAL_GENERATION: &str =
     "a3b81b1d88202585e27ded9ea51c87ee5a3e0199d29c2583bcb44cc6cde779c6";
+const SUPPORTED_ANIMAL_MODEL: &str = "BVRA/MegaDescriptor-T-224";
+const SUPPORTED_ANIMAL_REVISION: &str = "3ea58ff6c6195bc748bb86c111ff40c32bdddcba";
+const SUPPORTED_ANIMAL_WEIGHT: &str =
+    "62f53e6335d5f8ea4d764c91b442f8daa5ce7f316d388cc890e06c943218190c";
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -49,6 +53,24 @@ pub enum Command {
         animal_policy: Option<PathBuf>,
         #[arg(long)]
         map_pack: Vec<PathBuf>,
+    },
+    /// Build one fixed public grid cell into a local map pack for build-time seeds.
+    PrepareRegionalPack {
+        /// Column of the public z11 grid, 0..2048.
+        #[arg(long)]
+        grid_x: u16,
+        /// Row of the public z11 grid, 0..2048.
+        #[arg(long)]
+        grid_y: u16,
+        /// Directory holding the pinned font, its license and style.json.
+        #[arg(long)]
+        resources: PathBuf,
+        /// Reusable verified byte-range cache.
+        #[arg(long)]
+        cache: PathBuf,
+        /// Fresh directory for the produced pack.
+        #[arg(long)]
+        output: PathBuf,
     },
 }
 
@@ -215,6 +237,22 @@ pub fn provisional_policy(generation: &str, dimensions: usize) -> Result<Policy>
         generation == SUPPORTED_ANIMAL_GENERATION,
         "This animal generation has no built-in matching policy. Supply its explicit policy or prepare the supported MegaDescriptor-T-224 body model."
     );
+    default_policy(generation, dimensions)
+}
+
+/// Core ML conversion is not byte-reproducible, so a locally converted package
+/// has its own generation. Any body-crop conversion of the pinned published
+/// weight gets the same engineering defaults as the reference generation.
+fn supported_source(manifest: &provider::Manifest) -> bool {
+    manifest.model_id == SUPPORTED_ANIMAL_MODEL
+        && manifest.revision == SUPPORTED_ANIMAL_REVISION
+        && manifest.source_weight_sha256 == SUPPORTED_ANIMAL_WEIGHT
+        && manifest.crop == Crop::Body
+        && manifest.preprocessing == "rgb-224-scale-fill-imagenet-model-normalization-1"
+        && manifest.dimensions == 768
+}
+
+fn default_policy(generation: &str, dimensions: usize) -> Result<Policy> {
     let mut p = Policy {
         generation: generation.into(),
         dimensions,
@@ -445,6 +483,9 @@ fn install_animal_checked(
     );
     let policy = match policy {
         Some(path) => read_json(path)?,
+        None if supported_source(&prepared.manifest) => {
+            default_policy(&prepared.generation, prepared.manifest.dimensions)?
+        }
         None => provisional_policy(&prepared.generation, prepared.manifest.dimensions)?,
     };
     let mut configuration = cli::configuration_for(
@@ -864,6 +905,24 @@ pub fn dispatch(command: Command) -> Result<Value> {
             animal_policy.as_deref(),
             &map_pack,
         ),
+        Command::PrepareRegionalPack {
+            grid_x,
+            grid_y,
+            resources,
+            cache,
+            output,
+        } => {
+            use crate::maps::regional as adapter;
+            let receipt = adapter::prepare_region(
+                &adapter::grid_region(grid_x, grid_y)?,
+                &adapter::resources(&resources)?,
+                &cache,
+                &output,
+                &adapter::Limits::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            Ok(serde_json::to_value(receipt)?)
+        }
     }
 }
 

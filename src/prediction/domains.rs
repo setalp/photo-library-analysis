@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use anyhow::Result;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, Timelike};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: &str = "life-domain-policy-v1";
@@ -1069,6 +1069,187 @@ fn spatial(
             )?;
         }
     }
+    gps_routine_guess(index, &units, &canonical, nominations)
+}
+
+/// Guess-first policy: where the library's photos keep being taken says where
+/// its owner lives and works, even when no analysed photo shows the owner there.
+/// Home is the place photographed on the most days; work is another place in
+/// the same region photographed mostly on weekdays in working hours. Local time
+/// is approximated from longitude. Skipped when scene evidence already named one.
+fn gps_routine_guess(
+    index: &mut EvidenceIndex,
+    units: &crate::evidence_units::EvidenceUnits,
+    canonical: &BTreeMap<String, BTreeSet<SubjectRef>>,
+    nominations: &mut BTreeMap<String, Nomination>,
+) -> Result<()> {
+    let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.clone()) else {
+        return Ok(());
+    };
+    let named = |nominations: &BTreeMap<String, Nomination>, predicate: Predicate| {
+        nominations.values().any(|n| {
+            n.candidates
+                .iter()
+                .any(|c| c.predicate == predicate && c.subject == owner)
+        })
+    };
+    struct Routine<'a> {
+        site: &'a crate::evidence_units::Place,
+        days: BTreeSet<String>,
+        work_days: BTreeSet<String>,
+        sources: Vec<String>,
+    }
+    let mut routines = vec![];
+    for site in &units.places {
+        let mut routine = Routine {
+            site,
+            days: BTreeSet::new(),
+            work_days: BTreeSet::new(),
+            sources: vec![],
+        };
+        for id in &site.source_ids {
+            let Some(asset) = index.sources.get(id) else {
+                continue;
+            };
+            let Some(day) = asset
+                .capture_day
+                .clone()
+                .filter(|_| !asset.date_conflict && !asset.gps_conflict)
+            else {
+                continue;
+            };
+            if routine.days.insert(day.clone()) {
+                routine.sources.push(id.clone());
+            }
+            if let (Some(utc), Some(gps)) = (
+                asset
+                    .capture_utc
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+                asset.gps,
+            ) {
+                let local =
+                    utc.naive_utc() + chrono::Duration::minutes((gps[1] * 4.0).round() as i64);
+                if local.weekday().number_from_monday() <= 5 && (9..18).contains(&local.hour()) {
+                    routine.work_days.insert(day);
+                }
+            }
+        }
+        routines.push(routine);
+    }
+    routines.sort_by(|a, b| {
+        b.days
+            .len()
+            .cmp(&a.days.len())
+            .then(a.site.id.cmp(&b.site.id))
+    });
+    let home = routines.first().filter(|r| r.days.len() >= 3);
+    let work = home.and_then(|home| {
+        routines
+            .iter()
+            .filter(|r| {
+                r.site.id != home.site.id
+                    && r.site.region_id == home.site.region_id
+                    && r.work_days.len() >= 4
+                    && r.work_days.len() * 4 >= r.days.len() * 3
+            })
+            .max_by(|a, b| {
+                a.work_days
+                    .len()
+                    .cmp(&b.work_days.len())
+                    .then(b.site.id.cmp(&a.site.id))
+            })
+    });
+    let guesses = [
+        (home, Predicate::LivesAt, "gps-routine-home"),
+        (work, Predicate::WorksAtSite, "gps-routine-work"),
+    ];
+    let mut planned = vec![];
+    for (routine, predicate, slot) in guesses {
+        if let Some(routine) = routine.filter(|_| !named(nominations, predicate)) {
+            planned.push((
+                routine.site.id.clone(),
+                routine.site.anchor,
+                routine.sources.clone(),
+                predicate,
+                slot,
+            ));
+        }
+    }
+    for (site_id, anchor, sources, predicate, slot) in planned {
+        // Prefer the named locality most of this site's photos resolve to.
+        let mut votes = BTreeMap::<SubjectRef, usize>::new();
+        for source in &sources {
+            if let Some(places) = canonical.get(source).filter(|p| p.len() == 1) {
+                *votes.entry(places.first().unwrap().clone()).or_default() += 1;
+            }
+        }
+        let place = match votes
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        {
+            Some((place, _)) => place,
+            None => entity(
+                index,
+                SubjectKind::Place,
+                site_id,
+                format!("Location {:.4}, {:.4}", anchor[0], anchor[1]),
+                EntityOrigin::Geographic,
+                None,
+            )?,
+        };
+        // Cite a bounded, evenly spread set of the days seen there.
+        let step = sources.len().div_ceil(12).max(1);
+        let mut cited: Vec<_> = sources
+            .iter()
+            .step_by(step)
+            .filter_map(|id| index.sources.get(id))
+            .collect();
+        cited.sort_by(|a, b| (&a.capture_day, &a.id).cmp(&(&b.capture_day, &b.id)));
+        let Some(first) = cited.first() else {
+            continue;
+        };
+        let mut record = index::row(
+            first,
+            EvidenceFeature::Context {
+                feature: ContextFeature::GeographicRecurrence,
+                subjects: vec![owner.clone(), place.clone()],
+                polarity: Polarity::Positive,
+            },
+            "gps-routine-guess-v1",
+            units,
+            BindingReliability::ProposedMultisignal,
+        );
+        for asset in &cited[1..] {
+            let more = index::row(
+                asset,
+                record.feature.clone(),
+                "gps-routine-guess-v1",
+                units,
+                BindingReliability::ProposedMultisignal,
+            );
+            record.sources.extend(more.sources);
+            record.root_sources.extend(more.root_sources);
+            record.copy_units.extend(more.copy_units);
+            record.episode_units.extend(more.episode_units);
+            // Cited photos are in date order, so the last one closes the period.
+            record.observed.end = more.observed.end;
+        }
+        let id = index.insert(record)?;
+        nominate(
+            nominations,
+            "places",
+            &format!("site-role/{slot}"),
+            predicate,
+            owner.clone(),
+            Some(place),
+            CandidateValue::Role,
+            Period::default(),
+            BTreeSet::from([id]),
+            BTreeSet::new(),
+            BindingReliability::ProposedMultisignal,
+        )?;
+    }
     Ok(())
 }
 
@@ -1225,7 +1406,163 @@ fn associations(
             binding,
         )?;
     }
+    owner_holder_guess(index, &fields, &mut nominations)?;
     materialize(index, previous, nominations, model)
+}
+
+/// Association status of the guess that a documentary holder is the owner.
+pub const OWNER_HOLDER_GUESS: &str = "owner_guess_most_frequent_holder";
+
+/// Guess-first policy: people keep their own documents. The name that holds the
+/// most saved documents (or matches the name the owner typed) is proposed as
+/// the library owner, so its recorded fields can describe them.
+fn owner_holder_guess(
+    index: &mut EvidenceIndex,
+    fields: &BTreeMap<String, BTreeMap<(String, String), Vec<EvidenceRecord>>>,
+    nominations: &mut BTreeMap<String, Nomination>,
+) -> Result<()> {
+    let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.clone()) else {
+        return Ok(());
+    };
+    let Some(owner_entity) = index.entities.get(&owner.id) else {
+        return Ok(());
+    };
+    // The owner already has fields of their own (an assigned or bound document).
+    if fields.get(&owner.id).is_some_and(|rows| !rows.is_empty()) {
+        return Ok(());
+    }
+    let owner_words: BTreeSet<String> = normalize_name(&owner_entity.display_label)
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 3 && *w != "you")
+        .map(str::to_string)
+        .collect();
+    // Each source creates its own documentary holder, so documents are counted
+    // per holder name: (owner name words matched, distinct sources, personal
+    // fields). More matched words wins before document count, so a relative
+    // who shares only the surname cannot outvote the owner's own document.
+    let mut groups = BTreeMap::<String, (usize, BTreeSet<String>, bool, Vec<SubjectRef>)>::new();
+    // A holder the user assigned or rejected, or one already associated with
+    // another person by name, settles every document under the same name.
+    let mut settled: BTreeSet<String> = index.settled_holders.clone();
+    for nomination in nominations.values() {
+        if nomination.subjects.iter().any(|s| {
+            s != &owner
+                && index
+                    .entities
+                    .get(&s.id)
+                    .is_some_and(|e| e.origin == EntityOrigin::FaceCluster)
+        }) {
+            settled.extend(nomination.subjects.iter().map(|s| s.id.clone()));
+        }
+    }
+    let mut settled_names = BTreeSet::new();
+    for (id, rows) in fields {
+        let Some(entity) = index
+            .entities
+            .get(id)
+            .filter(|e| e.origin == EntityOrigin::Documentary)
+        else {
+            continue;
+        };
+        let Some(name) = rows
+            .keys()
+            .filter(|key| key.0 == "name" && !key.1.is_empty())
+            .map(|key| key.1.clone())
+            .min()
+        else {
+            continue;
+        };
+        if settled.contains(id) {
+            settled_names.insert(name.clone());
+        }
+        let group = groups.entry(name.clone()).or_default();
+        group.0 = name
+            .split_whitespace()
+            .filter(|word| owner_words.contains(*word))
+            .collect::<BTreeSet<_>>()
+            .len();
+        group.1.extend(
+            rows.values()
+                .flatten()
+                .flat_map(|row| row.root_sources.iter().cloned()),
+        );
+        group.2 |= rows.keys().any(|key| {
+            matches!(
+                key.0.as_str(),
+                "date_of_birth" | "identifier_value" | "documentary_address"
+            )
+        });
+        group.3.push(entity.subject.clone());
+    }
+    // Only the owner's whole name decides by itself. A shared surname or
+    // given name is as likely a relative's, so it only breaks ties below.
+    let full = |matched: usize| !owner_words.is_empty() && matched == owner_words.len();
+    let mut scored: Vec<_> = groups
+        .into_iter()
+        .filter(|(name, _)| !settled_names.contains(name))
+        .map(|(name, (matched, sources, personal, holders))| {
+            (
+                (full(matched), sources.len(), personal, matched),
+                name,
+                holders,
+            )
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let Some((best, _, holders)) = scored.first().cloned() else {
+        return Ok(());
+    };
+    // Without a full name match, require two documents and a clear lead over
+    // the runner-up; one stray document is as likely to be someone else's.
+    if !best.0
+        && (best.1 < 2
+            || scored
+                .get(1)
+                .is_some_and(|next| (next.0.1, next.0.2) == (best.1, best.2)))
+    {
+        return Ok(());
+    }
+    for holder in holders {
+        let mut rows: Vec<_> = fields[&holder.id].values().flatten().collect();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows.dedup_by(|a, b| a.id == b.id);
+        let mut combined = rows[0].clone();
+        combined.feature = EvidenceFeature::Context {
+            feature: ContextFeature::IdentityCorroboration,
+            subjects: vec![holder.clone(), owner.clone()],
+            polarity: Polarity::Positive,
+        };
+        combined.producer_version = "owner-holder-guess-v1".into();
+        combined.binding = BindingReliability::ProposedMultisignal;
+        for row in rows {
+            combined.sources.extend(row.sources.iter().cloned());
+            combined
+                .root_sources
+                .extend(row.root_sources.iter().cloned());
+            combined.copy_units.extend(row.copy_units.iter().cloned());
+            combined
+                .episode_units
+                .extend(row.episode_units.iter().cloned());
+            combined.dependencies.insert(dependency(row));
+        }
+        let id = index.insert(combined)?;
+        nominate(
+            nominations,
+            "identity",
+            "document-subject-association",
+            Predicate::SameSubjectAs,
+            holder,
+            Some(owner.clone()),
+            CandidateValue::Association {
+                status: OWNER_HOLDER_GUESS.into(),
+            },
+            Period::default(),
+            BTreeSet::from([id]),
+            BTreeSet::new(),
+            BindingReliability::ProposedMultisignal,
+        )?;
+    }
+    Ok(())
 }
 
 fn propagate(index: &mut EvidenceIndex, links: &[Prediction]) -> Result<()> {
@@ -1270,7 +1607,10 @@ fn propagate(index: &mut EvidenceIndex, links: &[Prediction]) -> Result<()> {
                     else {
                         continue;
                     };
-                    if subject != source || field == "name" {
+                    // Only the owner guess carries the holder's name across.
+                    let owner_guess = matches!(&c.value,
+                        CandidateValue::Association { status } if status == OWNER_HOLDER_GUESS);
+                    if subject != source || (field == "name" && !owner_guess) {
                         continue;
                     }
                     let mut proposed = derived(
@@ -1420,6 +1760,10 @@ pub fn refresh_wording(index: &EvidenceIndex, predictions: &mut [Prediction]) {
                             Predicate::Visits => "Observed visits",
                             Predicate::TravelAttendance => "Observed travel appearance",
                             Predicate::PlannedTravel => "Planned travel",
+                            Predicate::SameSubjectAs
+                                if matches!(&c.value, CandidateValue::Association { status }
+                                    if status == OWNER_HOLDER_GUESS) =>
+                                "Probably your documents (best guess)",
                             Predicate::SameSubjectAs
                                 if c.binding == BindingReliability::Ambiguous =>
                                 "Possible same-name subject",

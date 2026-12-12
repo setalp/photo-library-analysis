@@ -11,13 +11,26 @@ or notarization. CI uploads review artifacts; public releases are manual.
 sh scripts/bootstrap.sh
 sh scripts/check.sh
 sh scripts/check_desktop.sh
-ATLAS_PREPARED_ASSETS=/path/to/verified/seeds sh scripts/build_app.sh
+sh scripts/build_app.sh
 python3 scripts/build/verify_app.py ".local/Library Atlas.app"
 sh scripts/package_app.sh
 ```
 
-Normal builds require prepared animal/map resources so the app can install them
-automatically. Create the seed directory from pinned local inputs:
+Every normal build bundles prepared animal/map resources so the app can install
+them automatically. `scripts/build/default_assets.py` prepares the defaults:
+bootstrap downloads the pinned MegaDescriptor-T-224 weight and converts it to
+Core ML with the pinned toolchain (through `uv`, or the current Python if it
+already has those exact versions); the build then has the engine produce one
+fixed public map grid cell (`prepare-regional-pack`, central Mumbai) from the
+immutable regional source and writes the verified seeds to
+`.local/analysis-seeds`. Finished inputs and seeds are reused. Core ML
+conversion is not byte-reproducible, so the engine gives any body-crop
+conversion of the pinned weight its built-in provisional matching policy. Runs
+prepare map regions around the library's own photos themselves; the seed cell
+only guarantees a working map setup.
+
+To bundle other seeds, set `ATLAS_PREPARED_ASSETS` to a seed directory created
+from pinned local inputs:
 
 ```sh
 python3 scripts/build/analysis_assets.py prepare \
@@ -30,8 +43,10 @@ The builder validates file inventories, hashes, notices and actual engine instal
 The catalog contains no developer paths or private-library data. The current
 animal asset is CC-BY-NC-4.0: local review inclusion does not authorize unrestricted
 commercial distribution. Regional pack/font attributions are retained.
-`ATLAS_DIAGNOSTIC_BUILD=1` explicitly builds a developer app without these assets;
-CI uses and labels that route as diagnostic, not a complete end-user distribution.
+`ATLAS_DIAGNOSTIC_BUILD=1` (for bootstrap and build) explicitly builds an app without these assets;
+Pull request CI uses and labels that route as diagnostic, not a complete end-user
+distribution. On `main` and on manual trigger, the `bundled` job also builds the app
+with these assets, checks that they are bundled, and launches it on macOS 15.
 The main inference weights are downloaded automatically on first launch.
 The default output is
 `.local/dist/Library-Atlas-VERSION-macOS-arm64.dmg`, with matching `.sha256` and

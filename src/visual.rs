@@ -356,6 +356,8 @@ pub fn enrich(
         &serde_json::to_vec_pretty(&model_manifest)?,
     )?;
     let version = digest(serialized.as_bytes());
+    // Preview rows are saved under the observation contract they were made with.
+    let preview_version = crate::workflow::observation_contract(store)?;
     let inv = store.inventory()?;
     let faces = scouting::faces(store)?;
     let ocr = crate::verification::records(store)?;
@@ -376,12 +378,13 @@ pub fn enrich(
         )?;
         crate::animals::scene::context(store, id, &mut context)?;
         crate::workflow::add_document_clues(&mut context, document_clues.get(id));
+        crate::workflow::add_owner_context(&mut context, inv.assets.iter().find(|a| a.id == *id));
         let request_id =
             digest(format!("{id}/{version}/{}", serde_json::to_string(&context)?).as_bytes());
         // Reuse a matching completed preview observation instead of repeating it.
         store.write(|tx| Ok(tx.execute(
-            "INSERT OR IGNORE INTO visual_jobs(id,asset,phase,version,status,attempts,context,body,raw) SELECT ?,asset,'observe',?,'done',0,context,body,raw FROM visual_jobs WHERE phase='image-preview' AND asset=? AND context=? AND status='done'",
-            params![request_id,version,id,context.to_string()],
+            "INSERT OR IGNORE INTO visual_jobs(id,asset,phase,version,status,attempts,context,body,raw) SELECT ?,asset,'observe',?,'done',0,context,body,raw FROM visual_jobs WHERE phase='image-preview' AND version=? AND asset=? AND context=? AND status='done'",
+            params![request_id,version,preview_version,id,context.to_string()],
         )?))?;
         store.write(|tx| Ok(tx.execute("INSERT OR IGNORE INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES(?,?,'observe',?,'queued',0,?)",params![request_id,id,version,context.to_string()])?))?;
     }

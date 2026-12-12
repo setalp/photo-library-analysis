@@ -24,6 +24,19 @@ pub struct Face {
     pub detection_confidence: f64,
     pub embedding: Vec<f64>,
     pub thumbnail: String,
+    /// Shorter face-box side in scout-image pixels; absent from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<f64>,
+    /// Laplacian variance of the aligned crop; absent from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpness: Option<f64>,
+}
+impl Face {
+    /// Tiny or blurred faces give unreliable embeddings. They may join a clear
+    /// group but must not start one or bridge two groups. Untuned heuristics.
+    pub fn low_quality(&self) -> bool {
+        self.pixels.is_some_and(|p| p < 40.0) || self.sharpness.is_some_and(|s| s < 20.0)
+    }
 }
 
 pub fn plan(store: &Store) -> Result<CandidatePlan> {
@@ -422,6 +435,8 @@ pub fn faces(store: &Store) -> Result<Vec<Face>> {
                 detection_confidence: f["detection_confidence"].as_f64().unwrap_or(0.0),
                 embedding: serde_json::from_value(f["embedding"].clone())?,
                 thumbnail: f["thumbnail"].as_str().unwrap_or("").into(),
+                pixels: f["pixels"].as_f64(),
+                sharpness: f["sharpness"].as_f64(),
             });
         }
     }

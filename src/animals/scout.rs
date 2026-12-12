@@ -421,7 +421,7 @@ pub(crate) fn checked_stage(store: &Store, body: &Value, stage: &str) -> Result<
     let payload = scouting::checked_native(store, payload, stage)?;
     for field in ["width", "height"] {
         ensure!(
-            payload[field].as_u64().is_some_and(|n| n > 0 && n <= 2000),
+            payload[field].as_u64().is_some_and(|n| n > 0 && n <= 3000),
             "Invalid oriented native dimensions"
         );
     }

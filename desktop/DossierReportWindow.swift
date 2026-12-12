@@ -170,6 +170,16 @@ struct DossierReportWindow: View {
                     )
                     .font(.largeTitle.weight(.semibold))
                     if section == "overview" {
+                        if let narrative = publication.dossier.narrative {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(Array(narrative.paragraphs.enumerated()), id: \.offset) {
+                                    _, paragraph in
+                                    Text(paragraph).font(.title3).textSelection(.enabled)
+                                }
+                                Text("A best-guess profile written from the findings below.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
                         let summary = publication.overviewSummary(for: focus)
                         ForEach(Array(summary.prefix(6).enumerated()), id: \.offset) {
                             _, sentence in

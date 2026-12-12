@@ -74,8 +74,15 @@ pub fn plan(store: &Store, percent: f64) -> Result<VisualSample> {
     if percent == old_percent {
         return Ok(previous);
     }
-    let target =
-        ((candidate.eligible as f64 * percent / 100.0).ceil() as usize).min(candidate.eligible);
+    // Always-analysed documents sit on top of the percentage share, so they
+    // must not use up the sources an expansion adds.
+    let documents = previous
+        .selected
+        .iter()
+        .filter(|s| s.reason == "document-always")
+        .count();
+    let target = ((candidate.eligible as f64 * percent / 100.0).ceil() as usize + documents)
+        .min(candidate.eligible);
     ensure!(
         target > previous.target,
         "This percentage does not add a source; choose a larger percentage"
@@ -101,9 +108,11 @@ pub fn plan(store: &Store, percent: f64) -> Result<VisualSample> {
         target <= available,
         "The requested target is {target}, but only {available} retained or non-excluded sources are available; restore sources or choose a smaller expansion"
     );
+    // The reserve is a fifth of the percentage share; documents are extra.
+    let reserve_target = (target - documents).div_ceil(5).max(previous.reserve.len());
     let mut reserve = previous.reserve.clone();
     for id in sampling::order(&assets, &candidate.seed) {
-        if reserve.len() >= target.div_ceil(5) {
+        if reserve.len() >= reserve_target {
             break;
         }
         if !reserve.contains(&id) && (!excluded.contains(&id) || retained.contains(&id)) {
@@ -111,7 +120,7 @@ pub fn plan(store: &Store, percent: f64) -> Result<VisualSample> {
         }
     }
     ensure!(
-        reserve.len() == target.div_ceil(5),
+        reserve.len() == reserve_target,
         "Unable to meet expanded reserve target"
     );
     let (selected, quota, relaxed, mut allocation) = profile::allocate(

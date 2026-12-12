@@ -317,7 +317,7 @@ func orientedScoutImage(_ path: String) throws -> CGImage {
             [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 2000,
+                kCGImageSourceThumbnailMaxPixelSize: 3000,
             ] as CFDictionary)
     else {
         throw NSError(

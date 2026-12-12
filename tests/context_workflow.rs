@@ -15,7 +15,8 @@ fn fresh_workspaces_use_the_current_observation_contract() {
     let prompt = workflow::observation_prompt(&context).unwrap();
     assert!(prompt.contains("scene_context"));
     assert!(!prompt.contains("private-id"));
-    assert!(prompt.contains("family, romance"));
+    assert!(prompt.contains("Prefer a suggestive guess over unknown"));
+    assert!(prompt.contains("owner_context"));
     assert!(
         workflow::observation_schema(&context).unwrap()["properties"]["scene_context"].is_object()
     );

@@ -235,7 +235,7 @@ pub(crate) fn reliable_opposition(
             }
         })
 }
-fn has_attributed_support(
+pub(crate) fn has_attributed_support(
     candidate: &Candidate,
     evidence: &BTreeMap<String, EvidenceRecord>,
 ) -> bool {
@@ -309,75 +309,44 @@ fn visual_support(
     };
     let mut actor_sources = BTreeSet::new();
     let mut other_sources = BTreeSet::new();
-    let mut linked = false;
-    let mut crowd_sources = BTreeSet::new();
+    let mut together = false;
     for row in candidate.support.iter().filter_map(|id| evidence.get(id)) {
         if row.binding != BindingReliability::SourceBound {
             continue;
         }
-        if let EvidenceFeature::PersonAppearance {
-            subject,
-            with_subject,
-            interaction,
-            scene,
-            ..
-        } = &row.feature
-        {
-            let count = [
-                "Detected people with source-supported presence: ",
-                "Visually estimated people count: ",
-            ]
-            .iter()
-            .find_map(|prefix| scene.strip_prefix(prefix))
-            .and_then(|text| text.split('.').next())
-            .and_then(|n| n.parse::<usize>().ok());
-            if count.is_some_and(|n| n >= 6) {
-                crowd_sources.extend(row.root_sources.iter().cloned());
+        match &row.feature {
+            EvidenceFeature::PersonAppearance { subject, .. } => {
+                if subject == candidate.subject {
+                    actor_sources.extend(row.root_sources.iter().cloned());
+                }
+                if subject == other {
+                    other_sources.extend(row.root_sources.iter().cloned());
+                }
             }
-            if subject == candidate.subject {
-                actor_sources.extend(row.root_sources.iter().cloned());
+            EvidenceFeature::Context {
+                feature: ContextFeature::Copresence,
+                subjects,
+                polarity: Polarity::Positive,
+            } => {
+                together |= subjects.contains(candidate.subject) && subjects.contains(other);
             }
-            if subject == other {
-                other_sources.extend(row.root_sources.iter().cloned());
-            }
-            linked |= !interaction.trim().is_empty()
-                && ((subject == candidate.subject && with_subject.as_ref() == Some(other))
-                    || (subject == other && with_subject.as_ref() == Some(candidate.subject)));
+            _ => {}
         }
     }
-    let paired: BTreeSet<_> = actor_sources
-        .intersection(&other_sources)
-        .cloned()
-        .collect();
-    if paired.is_empty() {
-        return false;
-    }
-    // Repeated attendance in large groups without a linked interaction does
-    // not distinguish family, partners or friends. A low detected count never
-    // establishes exclusivity; this guard uses only positive crowd evidence.
-    if !linked && paired.is_subset(&crowd_sources) {
-        return false;
-    }
-    // This only admits a question, never a conclusion. A validated comparison
-    // must subsequently select a role and cite concrete observations.
-    linked
-        || candidate
-            .support
-            .iter()
-            .filter_map(|id| evidence.get(id))
-            .filter(|row| !row.root_sources.is_disjoint(&paired))
-            .filter_map(|row| roots.get(&row.id))
-            .flatten()
-            .collect::<BTreeSet<_>>()
-            .len()
-            >= 2
+    // Guess-first policy: one shared, source-bound sighting is enough to ask
+    // the model for its most likely role. Crowds and single episodes lower the
+    // quality of the guess; they no longer suppress it. The reader labels every
+    // such result as a possibility.
+    let _ = roots;
+    together || !actor_sources.is_disjoint(&other_sources)
 }
 
 fn candidate_label(candidate: &Candidate) -> String {
     let label = label(candidate.predicate);
     if relationship_role(candidate.predicate)
         && (candidate.binding == BindingReliability::ProposedMultisignal
-            || (candidate.evidence_tier < 3 && candidate.model_preference.is_some()))
+            || (candidate.evidence_tier < 3
+                && (candidate.model_preference.is_some() || guessed(&candidate.assessment_method))))
     {
         format!(
             "Possible {}",
@@ -391,6 +360,272 @@ fn candidate_label(candidate: &Candidate) -> String {
         label.into()
     }
 }
+/// Assessment method of a rule-based guess made without a model preference.
+pub const LIBRARY_PRIOR: &str = "library-prior-v1";
+/// Assessment method of a guess made from cropped photos of the two people.
+pub const PAIR_SCENE: &str = "pair-scene-v1";
+fn guessed(method: &str) -> bool {
+    method == LIBRARY_PRIOR || method == PAIR_SCENE
+}
+
+/// A role read from the label typed during review, such as "Mom" or "Uncle
+/// Bob". Labels that describe someone else's relative ("John's wife", "Mom's
+/// sister"), titles before a name ("Father John", "Sister Mary") and longer
+/// descriptions ("Business Partner", "Dad's friend Bob") give no role.
+fn kinship_from_name(name: &str) -> Option<(Predicate, bool)> {
+    let lower = name.to_lowercase();
+    if lower.contains("'s") || lower.contains("\u{2019}s") {
+        return None;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty() && !["my", "our", "the"].contains(w))
+        .collect();
+    let roles: Vec<_> = words
+        .iter()
+        .filter_map(|w| kinship_word(w).map(|role| (*w, role)))
+        .collect();
+    let [(word, role)] = roles.as_slice() else {
+        return None;
+    };
+    let title = [
+        "father", "mother", "sister", "brother", "bhai", "partner", "manager", "boss",
+    ]
+    .contains(word);
+    (words.len() == 1 || (words.len() == 2 && !title)).then_some(*role)
+}
+
+fn kinship_word(name: &str) -> Option<(Predicate, bool)> {
+    // (role, named person is the parent). Matched on whole words only. Words
+    // that are also common given names or surnames (Anna, Son, Nana, Baba,
+    // Beta, Dada, Mami, Akka, Bro) are left out: a wrong role from a name
+    // would outrank what the photos show.
+    let words: Vec<String> = name
+        .to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    if any(&[
+        "mom", "mum", "mummy", "mommy", "mother", "amma", "ammi", "dad", "daddy", "papa", "father",
+        "appa", "abbu", "pitaji",
+    ]) {
+        Some((Predicate::ParentOf, true))
+    } else if any(&["daughter", "beti"]) {
+        Some((Predicate::ParentOf, false))
+    } else if any(&["brother", "sister", "bhai", "bhaiya", "didi", "behen"]) {
+        Some((Predicate::SiblingOf, false))
+    } else if any(&[
+        "wife",
+        "husband",
+        "hubby",
+        "wifey",
+        "fiance",
+        "fiancee",
+        "girlfriend",
+        "boyfriend",
+        "partner",
+    ]) {
+        Some((Predicate::PartnerOf, false))
+    } else if any(&[
+        "uncle",
+        "aunt",
+        "aunty",
+        "auntie",
+        "grandma",
+        "grandpa",
+        "grandmother",
+        "grandfather",
+        "nani",
+        "dadi",
+        "cousin",
+        "chacha",
+        "chachi",
+        "nephew",
+        "niece",
+    ]) {
+        Some((Predicate::RelativeOf, false))
+    } else if any(&["boss", "manager", "colleague", "coworker"]) {
+        Some((Predicate::ColleagueOf, false))
+    } else {
+        None
+    }
+}
+
+/// Guess-first fallback. When no role leads for the owner and a named person
+/// (the model never ran, failed, or chose none), pick one from the name typed
+/// during review and whole-library co-appearance counts. Deterministic, crude,
+/// and labelled as a rough guess; a later model preference replaces it.
+pub fn guess_from_library(index: &EvidenceIndex, predictions: &mut [Prediction]) -> Result<()> {
+    let Some(scope) = index.scope.as_ref() else {
+        return Ok(());
+    };
+    let Some(owner) = scope.owner.as_ref() else {
+        return Ok(());
+    };
+    let Some(own) = index.appearances.get(&owner.id) else {
+        return Ok(());
+    };
+    let shared = |photos: &BTreeSet<String>| own.intersection(photos).count();
+    let roots = units(&index.evidence);
+    for prediction in predictions.iter_mut().filter(|p| {
+        p.domain == "relationships"
+            && p.subjects.contains(owner)
+            && !p
+                .derivation
+                .dependencies
+                .iter()
+                .any(|d| d.kind == DependencyKind::UserCorrection)
+            && !p
+                .candidates
+                .iter()
+                .any(|c| c.leading && relationship_role(c.predicate))
+    }) {
+        let Some(other) = prediction.subjects.iter().find(|s| *s != owner).cloned() else {
+            continue;
+        };
+        let Some(theirs) = index.appearances.get(&other.id) else {
+            continue;
+        };
+        let both: BTreeSet<&String> = own.intersection(theirs).collect();
+        if both.is_empty() {
+            continue;
+        }
+        let mut faces = BTreeMap::<&String, usize>::new();
+        for photos in index.appearances.values() {
+            for photo in photos.iter().filter(|p| both.contains(p)) {
+                *faces.entry(photo).or_default() += 1;
+            }
+        }
+        let alone = faces.values().filter(|n| **n == 2).count();
+        let years: BTreeSet<_> = both
+            .iter()
+            .filter_map(|id| index.sources.get(*id)?.capture_day.as_deref()?.get(..4))
+            .collect();
+        let mine = both.len();
+        let rank = 1 + index
+            .appearances
+            .iter()
+            .filter(|(id, photos)| **id != owner.id && shared(photos) > mine)
+            .count();
+        let named = scope
+            .named_subject_ids
+            .contains(&other.id)
+            .then(|| index.entities.get(&other.id))
+            .flatten()
+            .and_then(|entity| kinship_from_name(&entity.display_label));
+        let (predicate, other_is_parent) = named.unwrap_or(
+            if rank == 1 && alone >= 3 && alone * 4 >= mine && years.len() >= 2 {
+                (Predicate::PartnerOf, false)
+            } else if rank <= 4 && years.len() >= 3 {
+                (Predicate::RelativeOf, false)
+            } else {
+                (Predicate::FriendOf, false)
+            },
+        );
+        let wanted_subject = match (predicate, other_is_parent) {
+            (Predicate::ParentOf, true) => Some(&other),
+            (Predicate::ParentOf, false) => Some(owner),
+            _ => None,
+        };
+        let Some(candidate) = prediction.candidates.iter_mut().find(|c| {
+            c.predicate == predicate
+                && !c.support.is_empty()
+                && wanted_subject.is_none_or(|subject| &c.subject == subject)
+        }) else {
+            continue;
+        };
+        candidate.assessment = Assessment::Plausible;
+        candidate.assessment_method = LIBRARY_PRIOR.into();
+        candidate.assessment_reason =
+            "Rule-based guess from the reviewed name and library co-appearance counts".into();
+        candidate.model_preference = None;
+        rank_with_roots(prediction, &index.evidence, &roots)?;
+    }
+    Ok(())
+}
+
+/// Guess-first lead. The name typed during review, then the pair-photo guess,
+/// decides the role for the owner and a named person. It replaces a preference
+/// from the long text comparison, which a small model answers unreliably, but
+/// never a user correction or a role stated outright in a source.
+pub fn guess_from_pair_scenes(
+    index: &EvidenceIndex,
+    predictions: &mut [Prediction],
+    verdicts: &BTreeMap<String, super::pair_scene::Verdict>,
+) -> Result<()> {
+    let Some(scope) = index.scope.as_ref() else {
+        return Ok(());
+    };
+    let Some(owner) = scope.owner.as_ref() else {
+        return Ok(());
+    };
+    let roots = units(&index.evidence);
+    for prediction in predictions.iter_mut().filter(|p| {
+        p.domain == "relationships"
+            && p.subjects.contains(owner)
+            && !p
+                .derivation
+                .dependencies
+                .iter()
+                .any(|d| d.kind == DependencyKind::UserCorrection)
+            && !p
+                .candidates
+                .iter()
+                .any(|c| relationship_role(c.predicate) && c.evidence_tier == 3)
+    }) {
+        let Some(other) = prediction.subjects.iter().find(|s| *s != owner).cloned() else {
+            continue;
+        };
+        let named = scope
+            .named_subject_ids
+            .contains(&other.id)
+            .then(|| index.entities.get(&other.id))
+            .flatten()
+            .and_then(|entity| kinship_from_name(&entity.display_label));
+        let (predicate, other_is_parent, method) = match (named, verdicts.get(&other.id)) {
+            (Some((predicate, parent)), _) => (predicate, parent, LIBRARY_PRIOR),
+            (None, Some(verdict)) => (verdict.predicate, verdict.other_is_parent, PAIR_SCENE),
+            (None, None) => continue,
+        };
+        let wanted_subject = match (predicate, other_is_parent) {
+            (Predicate::ParentOf, true) => Some(&other),
+            (Predicate::ParentOf, false) => Some(owner),
+            _ => None,
+        };
+        let Some(chosen) = prediction
+            .candidates
+            .iter()
+            .find(|c| {
+                c.predicate == predicate
+                    && !c.support.is_empty()
+                    && wanted_subject.is_none_or(|subject| &c.subject == subject)
+            })
+            .map(|c| c.id.clone())
+        else {
+            continue;
+        };
+        for candidate in &mut prediction.candidates {
+            if candidate.id == chosen {
+                candidate.assessment = Assessment::Plausible;
+                candidate.assessment_method = method.into();
+                candidate.assessment_reason = if method == PAIR_SCENE {
+                    "Guess from cropped photos of these two people: age gap, closeness and setting"
+                } else {
+                    "Rule-based guess from the reviewed name and library co-appearance counts"
+                }
+                .into();
+                candidate.model_preference = Some(true);
+            } else if candidate.model_preference == Some(true) {
+                candidate.model_preference = Some(false);
+            }
+        }
+        rank_with_roots(prediction, &index.evidence, &roots)?;
+    }
+    Ok(())
+}
+
 /// A derived row can cite multiple independent episodes. Its parent set is not
 /// a copy relation: only an unambiguous shared source, copy family or episode
 /// joins canonical components. Each candidate then counts their union once.
@@ -722,7 +957,8 @@ fn rank_with_roots(
                 || (matches!(
                     candidate.assessment_method.as_str(),
                     "hypothesis-comparison-v7"
-                ) && candidate.model_preference == Some(true)))
+                ) && candidate.model_preference == Some(true))
+                || guessed(&candidate.assessment_method))
     };
     let mut selected = vec![];
     for i in 0..prediction.candidates.len() {
@@ -815,6 +1051,18 @@ fn rank_with_roots(
         prediction.detail = if prediction
             .candidates
             .iter()
+            .any(|c| c.leading && c.assessment_method == LIBRARY_PRIOR)
+        {
+            "Guessed from the name you gave and how often, how long and how exclusively these two appear together. The model did not settle on a role, so treat this as a rough guess.".into()
+        } else if prediction
+            .candidates
+            .iter()
+            .any(|c| c.leading && c.assessment_method == PAIR_SCENE)
+        {
+            "Guessed by looking at photos of the two of you together: the apparent age gap, how close you stand and the setting. A likely reading, not a confirmed relationship.".into()
+        } else if prediction
+            .candidates
+            .iter()
             .any(|c| c.leading && c.model_preference == Some(true) && c.evidence_tier < 3)
         {
             "Predicted by comparing visible interactions, appearances and patterns across saved photos. This is a possibility, not a confirmed relationship; source evidence and alternatives remain available.".into()
@@ -872,6 +1120,12 @@ pub fn derive(
                     .or_default()
                     .insert(id.clone());
             }
+            // "These documents are probably yours" is an identity link, not a
+            // relationship between the owner and another person.
+            EvidenceFeature::Context {
+                feature: ContextFeature::IdentityCorroboration,
+                ..
+            } => {}
             EvidenceFeature::Context { subjects, .. } => {
                 for a in subjects.iter().filter(|s| {
                     s.kind == SubjectKind::Person
@@ -1012,7 +1266,15 @@ pub fn derive(
         );
         let visual_ids: BTreeSet<_> = features
             .iter()
-            .filter(|r| matches!(r.feature, EvidenceFeature::PersonAppearance { .. }))
+            .filter(|r| match &r.feature {
+                EvidenceFeature::PersonAppearance { .. } => true,
+                EvidenceFeature::Context {
+                    feature: ContextFeature::Copresence,
+                    subjects,
+                    polarity: Polarity::Positive,
+                } => subjects.contains(&left) && subjects.contains(&right),
+                _ => false,
+            })
             .map(|r| r.id.clone())
             .collect();
         let probe = Candidate {
@@ -1035,25 +1297,16 @@ pub fn derive(
             leading: false,
         };
         if visual_support_with_roots(&probe, &index.evidence, &root_units) {
-            let mut roles = vec![
+            // Every common role competes; the model picks its best guess.
+            let roles = [
                 (Predicate::PartnerOf, &left, &right),
                 (Predicate::ParentOf, &left, &right),
                 (Predicate::ParentOf, &right, &left),
                 (Predicate::SiblingOf, &left, &right),
                 (Predicate::RelativeOf, &left, &right),
                 (Predicate::FriendOf, &left, &right),
+                (Predicate::ColleagueOf, &left, &right),
             ];
-            if features.iter().any(|r| {
-                matches!(
-                    r.feature,
-                    EvidenceFeature::Context {
-                        feature: ContextFeature::ProfessionalInteraction,
-                        ..
-                    }
-                )
-            }) {
-                roles.push((Predicate::ColleagueOf, &left, &right));
-            }
             for (predicate, subject, object) in roles {
                 let entry = nominations
                     .entry((predicate, subject.clone(), object.clone()))

@@ -36,15 +36,15 @@ fn structured_setting_preserves_uncertainty_negation_and_unrelated_negatives() {
 
 #[test]
 fn invalid_refs_and_nonordinary_sources_cannot_supply_setting_evidence() {
-    for field in ["visible_refs", "ocr_refs"] {
-        let mut body = observation("Shared desks and chairs", "clear");
-        body["scene_context"]["settings"][0][field] = if field == "visible_refs" {
-            json!([4])
-        } else {
-            json!(["invented"])
-        };
-        assert!(grounding::validate(&body, &context()).is_err());
-    }
+    // An out-of-range visible reference is repaired to an existing item; the
+    // reading is kept. An invented OCR reference is still rejected.
+    let mut body = observation("Shared desks and chairs", "clear");
+    body["scene_context"]["settings"][0]["visible_refs"] = json!([4, 0, 0]);
+    let g = grounding::validate(&body, &context()).unwrap();
+    assert!(context_observation::signals(&g).contains_key("work"));
+    let mut body = observation("Shared desks and chairs", "clear");
+    body["scene_context"]["settings"][0]["ocr_refs"] = json!(["invented"]);
+    assert!(grounding::validate(&body, &context()).is_err());
     let mut body = observation("Shared desks and chairs", "clear");
     body["medium"] = json!("screenshot");
     body["visible"] = json!([]);

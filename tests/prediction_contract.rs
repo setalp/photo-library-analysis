@@ -261,13 +261,40 @@ fn period_extension_reuses_identity_but_split_creates_lineage() {
         && s.effective == Period::default()));
 }
 #[test]
+fn rows_sharing_sources_keep_their_segments_on_the_next_derivation() {
+    // An observed visit and a guessed role at one place cite the same photos.
+    let rows = [
+        (
+            Period::default(),
+            BTreeSet::from(["visit".to_string()]),
+            BTreeSet::from(["photo".to_string()]),
+        ),
+        (
+            Period::default(),
+            BTreeSet::from(["guess".to_string()]),
+            BTreeSet::from(["photo".to_string()]),
+        ),
+    ];
+    let first = segments::reconcile_sources(&[], &rows, "g1").unwrap();
+    let second = segments::reconcile_sources(&first, &rows, "g1").unwrap();
+    let third = segments::reconcile_sources(&second, &rows, "g1").unwrap();
+    assert_ne!(first[0].id, first[1].id);
+    let ids = |rows: &[PeriodSegment]| rows.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&first), ids(&second));
+    assert_eq!(ids(&second), ids(&third));
+}
+#[test]
 fn effort_empty_library_retains_text_work_without_new_sources() {
     let p = EffortPolicy::freeze(0, BTreeSet::new());
     assert_eq!(
         (p.additional_sources, p.native_sources, p.discovery_rounds),
         (0, 0, 0)
     );
-    assert_eq!((p.comparisons, p.enrichments, p.repairs), (12, 4, 4));
+    // A small library gets the document floor and may use it all at once.
+    assert_eq!((p.comparisons, p.enrichments, p.repairs), (12, 12, 5));
+    assert_eq!((p.initial_comparisons, p.initial_enrichments), (12, 12));
+    let p = EffortPolicy::freeze(40, BTreeSet::new());
+    assert_eq!((p.enrichments, p.initial_enrichments), (4, 2));
     let p = EffortPolicy::freeze(10_000, (0..1000).map(|i| i.to_string()).collect());
     assert_eq!(
         (

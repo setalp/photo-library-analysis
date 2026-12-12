@@ -46,11 +46,17 @@ static void failure(NSError **error, const std::exception &exception) {
             recognizer->alignCrop(bgr,row,aligned); recognizer->feature(aligned,embedding); cv::normalize(embedding,embedding);
             NSMutableArray *vector = [NSMutableArray array];
             for (size_t j=0;j<embedding.total();j++) [vector addObject:@(embedding.ptr<float>()[j])];
+            // Embedding reliability hints for clustering: shorter box side in
+            // pixels and Laplacian variance (focus) of the aligned crop.
+            cv::Mat gray,edges; cv::Scalar mean,deviation;
+            cv::cvtColor(aligned,gray,cv::COLOR_BGR2GRAY); cv::Laplacian(gray,edges,CV_64F);
+            cv::meanStdDev(edges,mean,deviation);
+            double sharpness = deviation[0]*deviation[0];
             cv::Mat thumb; cv::resize(bgr(box),thumb,{112,112});
             std::vector<uchar> bytes; cv::imencode(".jpg",thumb,bytes);
             NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
             [faces addObject:@{@"box":@[@((double)box.x/width),@((double)box.y/height),@((double)box.width/width),@((double)box.height/height)],
-                @"detection_confidence":@(point[14]),@"embedding":vector,@"thumbnail":[data base64EncodedStringWithOptions:0]}];
+                @"detection_confidence":@(point[14]),@"pixels":@(MIN(box.width,box.height)),@"sharpness":@(sharpness),@"embedding":vector,@"thumbnail":[data base64EncodedStringWithOptions:0]}];
         }
         return [NSJSONSerialization dataWithJSONObject:faces options:0 error:error];
     } catch (const std::exception &e) {failure(error,e);return nil;}

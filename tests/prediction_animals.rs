@@ -37,6 +37,8 @@ fn fixture() -> (
 ) {
     let mut index = EvidenceIndex {
         scope: None,
+        appearances: Default::default(),
+        settled_holders: Default::default(),
         schema_version: "dossier-evidence-index-v1".into(),
         revision: String::new(),
         entities: BTreeMap::new(),
@@ -200,6 +202,7 @@ fn snapshot(
 ) -> publication::DossierSnapshot {
     let mut snapshot = publication::DossierSnapshot {
         scope: None,
+        narrative: None,
         schema_version: SCHEMA_VERSION.into(),
         input_revision: index.revision.clone(),
         basis_hash: String::new(),
