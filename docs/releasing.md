@@ -44,7 +44,9 @@ The catalog contains no developer paths or private-library data. The current
 animal asset is CC-BY-NC-4.0: local review inclusion does not authorize unrestricted
 commercial distribution. Regional pack/font attributions are retained.
 `ATLAS_DIAGNOSTIC_BUILD=1` (for bootstrap and build) explicitly builds an app without these assets;
-CI uses and labels that route as diagnostic, not a complete end-user distribution.
+Pull request CI uses and labels that route as diagnostic, not a complete end-user
+distribution. On `main` and on manual trigger, the `bundled` job also builds the app
+with these assets, checks that they are bundled, and launches it on macOS 15.
 The main inference weights are downloaded automatically on first launch.
 The default output is
 `.local/dist/Library-Atlas-VERSION-macOS-arm64.dmg`, with matching `.sha256` and

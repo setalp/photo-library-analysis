@@ -68,3 +68,64 @@ jobs:
           python3 scripts/build/verify_app.py ".local/candidate/extracted/Library Atlas.app" --manifest .local/candidate/zip/*.manifest.json
       - name: Launch the packaged app without a model
         run: '".local/candidate/extracted/Library Atlas.app/Contents/MacOS/LibraryAtlas" --check-installation'
+
+  # The app as it is handed to people: animal model and map seed bundled. It
+  # downloads the pinned weight and converts it, so it runs on main and on
+  # manual trigger, not on every pull request.
+  bundled:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v6
+      - name: Prepare the selected Xcode Metal compiler
+        run: xcodebuild -downloadComponent MetalToolchain
+      - name: Prepare pinned dependencies and the default analysis assets
+        run: sh scripts/bootstrap.sh
+      - name: Build the ad hoc signed app with bundled analysis assets
+        run: sh scripts/build_app.sh
+      - name: Verify the portable app and its bundled assets
+        run: |
+          python3 scripts/build/verify_app.py ".local/Library Atlas.app"
+          python3 - <<'PY'
+          import json
+          status = json.load(open('.local/Library Atlas.app/Contents/Resources/analysis-assets-distribution.json'))
+          assert status['state'] == 'bundled', status
+          PY
+      - name: Create download candidates
+        run: |
+          sh scripts/package_app.sh --output .local/dist/dmg
+          sh scripts/package_app.sh --format zip --output .local/dist/zip
+      - name: Upload bundled candidates for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: Library-Atlas-bundled-macOS-arm64
+          path: .local/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  bundled-macos-15-compatibility:
+    needs: bundled
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: Library-Atlas-bundled-macOS-arm64
+          path: .local/candidate
+      - name: Extract and verify the final ZIP
+        run: |
+          cd .local/candidate/zip
+          shasum -a 256 -c ./*.sha256
+          ditto -x -k ./*.zip ../extracted
+          cd ../../..
+          python3 scripts/build/verify_app.py ".local/candidate/extracted/Library Atlas.app" --manifest .local/candidate/zip/*.manifest.json
+      - name: Launch the packaged app without a model
+        run: '".local/candidate/extracted/Library Atlas.app/Contents/MacOS/LibraryAtlas" --check-installation'
