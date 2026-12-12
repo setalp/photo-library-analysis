@@ -87,7 +87,7 @@ pub(crate) fn validate(body: &Value) -> Result<()> {
     );
     for field in ["width", "height"] {
         ensure!(
-            body[field].as_u64().is_some_and(|n| n > 0 && n <= 2000),
+            body[field].as_u64().is_some_and(|n| n > 0 && n <= 3000),
             "Invalid oriented animal dimensions"
         );
     }

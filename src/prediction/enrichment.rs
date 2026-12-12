@@ -652,7 +652,14 @@ fn contextual_statement(
     Ok(explicit_statement(&contextual, subject, object))
 }
 pub fn validate(packet: &Packet, raw: &Value) -> Result<Output> {
-    let out: Output = serde_json::from_value(raw.clone())?;
+    validate_statements(packet, raw, false)
+}
+
+/// With `drop_unsupported`, a statement the source text does not support is
+/// removed instead of failing the answer, so the names, fields and dates read
+/// from the same text are kept. Used only once a repair has also failed.
+fn validate_statements(packet: &Packet, raw: &Value, drop_unsupported: bool) -> Result<Output> {
+    let mut out: Output = serde_json::from_value(raw.clone())?;
     ensure!(
         out.mentions.len() <= 8
             && out.statements.len() <= 8
@@ -728,7 +735,7 @@ pub fn validate(packet: &Packet, raw: &Value) -> Result<Output> {
             _ => anyhow::bail!("Unknown mention kind"),
         }
     }
-    for statement in &out.statements {
+    let supported = |statement: &Statement| -> Result<()> {
         source_row(
             packet,
             &statement.span,
@@ -793,7 +800,18 @@ pub fn validate(packet: &Packet, raw: &Value) -> Result<Output> {
                 && contextual_statement(packet, statement, subject, object.unwrap())?,
             "Quoted statement does not support the supplied role, polarity and direction"
         );
+        Ok(())
+    };
+    let mut kept = vec![];
+    for statement in &out.statements {
+        match supported(statement) {
+            Ok(()) => kept.push(false),
+            Err(_) if drop_unsupported => kept.push(true),
+            Err(error) => return Err(error),
+        }
     }
+    let mut kept = kept.into_iter().map(|dropped| !dropped);
+    out.statements.retain(|_| kept.next().unwrap_or(false));
     for date in &out.dates {
         let mention = mentions
             .get(date.mention.as_str())
@@ -1048,6 +1066,7 @@ fn validate_raw(
     prepared: &Prepared,
     raw: &Value,
     kind: &mut FailureKind,
+    last_attempt: bool,
 ) -> Result<Value> {
     *kind = FailureKind::Provider;
     ensure!(raw["id"] == id, "Wrong enrichment response ID");
@@ -1068,9 +1087,10 @@ fn validate_raw(
     let _: Output = serde_json::from_value(raw["body"].clone())?;
     *kind = FailureKind::Reference;
     let canonical = canonicalize_offsets(&prepared.packet, &raw["body"])?;
-    Ok(serde_json::to_value(validate(
+    Ok(serde_json::to_value(validate_statements(
         &prepared.packet,
         &canonical,
+        last_attempt,
     )?)?)
 }
 fn replay_recorded(
@@ -1114,7 +1134,15 @@ fn replay_recorded(
                     .context("No measured packet for recorded enrichment")?,
             )?;
             validate_prepared(packet, &prepared)?;
-            validate_raw(&job.id, &prepared, raw, &mut kind)
+            // Same rule as live dispatch: lenient once an answer was already
+            // rejected and this response is the repair.
+            let repair = job.attempts.iter().any(|a| {
+                matches!(
+                    a.failure_kind,
+                    Some(FailureKind::Schema | FailureKind::Reference)
+                )
+            });
+            validate_raw(&job.id, &prepared, raw, &mut kind, repair)
         })();
         jobs::replay_recorded(
             store,
@@ -1372,7 +1400,7 @@ pub fn run_index_with_resolver(
                     comparison::left(start, reserved)?,
                 )?;
                 jobs::record_response(store, &id, raw.clone())?;
-                validate_raw(&id, &prepared, &raw, &mut kind)
+                validate_raw(&id, &prepared, &raw, &mut kind, repair)
             })();
             if let Err(error) = &result {
                 if error

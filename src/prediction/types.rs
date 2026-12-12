@@ -825,7 +825,22 @@ fn supports_candidate(row: &EvidenceRecord, candidate: &Candidate, polarity: Pol
                     .object
                     .as_ref()
                     .is_none_or(|s| subjects.contains(s))
-                && match candidate.predicate {
+                // Guess-first policy: being pictured together is admissible
+                // (weak) support for any personal role; the comparison ranks them.
+                && (*feature == F::Copresence
+                    && polarity == Polarity::Positive
+                    && candidate.object.is_some()
+                    && matches!(
+                        candidate.predicate,
+                        P::PartnerOf
+                            | P::SpouseOf
+                            | P::ParentOf
+                            | P::SiblingOf
+                            | P::RelativeOf
+                            | P::FriendOf
+                            | P::ColleagueOf
+                    )
+                    || match candidate.predicate {
                     P::UnresolvedConnection => polarity == Polarity::Positive,
                     P::ColleagueOf => *feature == F::ProfessionalInteraction,
                     P::SchoolConnection => *feature == F::EducationalInteraction,
@@ -844,12 +859,15 @@ fn supports_candidate(row: &EvidenceRecord, candidate: &Candidate, polarity: Pol
                     P::Visits | P::TravelAttendance => {
                         matches!(feature, F::ScenePresence | F::GeographicRecurrence)
                     }
-                    P::LivesAt => *feature == F::DomesticScene,
-                    P::WorksAtSite => *feature == F::WorkplaceScene,
+                    // A GPS routine is admissible (weak) support for a place role.
+                    P::LivesAt => matches!(feature, F::DomesticScene | F::GeographicRecurrence),
+                    P::WorksAtSite => {
+                        matches!(feature, F::WorkplaceScene | F::GeographicRecurrence)
+                    }
                     P::AnimalAssociation | P::HouseholdAnimal => *feature == F::AnimalInteraction,
                     P::SameSubjectAs => *feature == F::IdentityCorroboration,
                     _ => false,
-                }
+                })
         }
         EvidenceFeature::LiteralField {
             subject,

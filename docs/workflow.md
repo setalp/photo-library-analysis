@@ -137,9 +137,9 @@ target/release/library-atlas analysis-assets-status
 The default root is `~/Library/Application Support/LibraryAtlas`; `--root` selects
 an isolated preparation root. Installation checks inventories and hashes, retains immutable
 model generations, and selects a versioned provisional policy for the supported
-MegaDescriptor-T-224 generation. No separate experimental-feature opt-in or policy
-file is needed for that generation. Other model generations require an explicit
-matching policy. Prepared regional packs provide local coverage; the app does not
+MegaDescriptor-T-224 body model: the reference generation, or any local Core ML
+conversion of the same pinned weight. No separate experimental-feature opt-in or
+policy file is needed for it. Other models require an explicit matching policy. Prepared regional packs provide local coverage; the app does not
 download the whole planet.
 
 For a fresh CLI run, add `--analysis-assets /path/to/shared-root` to `run-pilot`
@@ -166,7 +166,8 @@ physical sightings can support explicitly uncertain recurring-animal and househo
 suggestions. Corrections remain optional. Identity accuracy is unmeasured on
 representative animals; the shared setup policy is an engineering default.
 
-Normal app builds require a verified `analysis-asset-seeds-1` catalog, prepared by
+Normal app builds always include a verified `analysis-asset-seeds-1` catalog:
+the default one from `scripts/build/default_assets.py`, or another prepared by
 `scripts/build/analysis_assets.py` and supplied as `ATLAS_PREPARED_ASSETS`. The
 catalog and all declared model/map/font files are included in the app, with
 upstream provenance and license notices. The current model asset restricts

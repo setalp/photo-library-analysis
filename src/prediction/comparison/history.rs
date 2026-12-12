@@ -134,3 +134,118 @@ pub(super) fn summary(packet: &Packet) -> Value {
         "omitted_evidence_rows":packet.omitted_evidence.len(),
         "episodes":episodes.into_iter().map(|(_,row)|row).collect::<Vec<_>>()})
 }
+
+/// Counts over every scanned photo with detected faces, not only the observed
+/// sample: how often, how long and in which owner-named albums two people
+/// appear together. Returns None when either person has no saved face group.
+pub(super) fn library_statistics(index: &EvidenceIndex, subjects: &[SubjectRef]) -> Option<Value> {
+    let [first, second] = subjects else {
+        return None;
+    };
+    let (a, b) = (
+        index.appearances.get(&first.id)?,
+        index.appearances.get(&second.id)?,
+    );
+    let both: BTreeSet<&String> = a.intersection(b).collect();
+    if both.is_empty() {
+        return None;
+    }
+    let mut faces_per_photo = BTreeMap::<&String, usize>::new();
+    for photos in index.appearances.values() {
+        for photo in photos {
+            *faces_per_photo.entry(photo).or_default() += 1;
+        }
+    }
+    let assets: Vec<_> = both
+        .iter()
+        .filter_map(|id| index.sources.get(*id))
+        .collect();
+    let days: BTreeSet<_> = assets
+        .iter()
+        .filter_map(|a| a.capture_day.as_deref())
+        .collect();
+    let years: BTreeSet<_> = days.iter().filter_map(|d| d.get(..4)).collect();
+    let places: BTreeSet<_> = assets
+        .iter()
+        .filter_map(|a| a.gps)
+        .map(|[lat, lon]| ((lat * 20.0).round() as i64, (lon * 20.0).round() as i64))
+        .collect();
+    let mut albums = BTreeMap::<String, usize>::new();
+    let mut tags = BTreeMap::<String, usize>::new();
+    for asset in &assets {
+        let mut seen = BTreeSet::new();
+        for value in &asset.metadata.values {
+            let counts = match value.field.as_str() {
+                "album" => &mut albums,
+                "people_tag" => &mut tags,
+                _ => continue,
+            };
+            if let Some(text) = value.value.as_str()
+                && seen.insert((value.field.as_str(), text))
+            {
+                *counts.entry(text.chars().take(80).collect()).or_default() += 1;
+            }
+        }
+    }
+    let top = |counts: BTreeMap<String, usize>| {
+        let mut rows: Vec<_> = counts.into_iter().collect();
+        rows.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+        rows.into_iter()
+            .take(6)
+            .map(|(name, photos)| json!({"name":name,"photos":photos}))
+            .collect::<Vec<_>>()
+    };
+    let mut statistics = json!({
+        "scope":"all_scanned_photos_with_detected_faces",
+        "photos_with_both": both.len(),
+        "photos_with_only_these_two": both.iter().filter(|p| faces_per_photo.get(*p) == Some(&2)).count(),
+        "first_subject_photos": a.len(),
+        "second_subject_photos": b.len(),
+        "days_with_both": days.len(),
+        "years_with_both": years,
+        "distinct_places_with_both": places.len(),
+        "albums_with_both": top(albums),
+        "people_tags_on_shared_photos": top(tags),
+    });
+    // Names the owner typed during review ("Mom", a shared surname) are often
+    // the strongest single cue for a guess.
+    let name = |subject: &SubjectRef| {
+        index
+            .scope
+            .as_ref()
+            .filter(|scope| scope.named_subject_ids.contains(&subject.id))
+            .and_then(|_| index.entities.get(&subject.id))
+            .map(|entity| entity.display_label.chars().take(80).collect::<String>())
+    };
+    statistics["first_subject_name"] = json!(name(first));
+    statistics["second_subject_name"] = json!(name(second));
+    if let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.as_ref()) {
+        statistics["library_owner"] = json!(if owner == first {
+            "first_subject"
+        } else if owner == second {
+            "second_subject"
+        } else {
+            "neither"
+        });
+    }
+    // How this person ranks among everyone pictured with the dossier owner.
+    if let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.as_ref())
+        && let Some(other) = [first, second].into_iter().find(|s| *s != owner)
+        && [first, second].contains(&owner)
+        && let Some(own) = index.appearances.get(&owner.id)
+    {
+        let shared = |photos: &BTreeSet<String>| own.intersection(photos).count();
+        let mine = shared(&index.appearances[&other.id]);
+        let others: Vec<_> = index
+            .appearances
+            .iter()
+            .filter(|(id, _)| **id != owner.id)
+            .map(|(_, photos)| shared(photos))
+            .filter(|n| *n > 0)
+            .collect();
+        statistics["rank_among_people_pictured_with_owner"] =
+            json!(1 + others.iter().filter(|n| **n > mine).count());
+        statistics["people_pictured_with_owner"] = json!(others.len());
+    }
+    Some(statistics)
+}

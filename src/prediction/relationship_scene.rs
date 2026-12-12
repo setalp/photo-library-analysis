@@ -383,21 +383,14 @@ fn diverse_sources(
     selected
 }
 
-fn select(store: &Store, index: &EvidenceIndex, mode: Selection<'_>) -> Result<Plan> {
-    let mut plan = Plan {
-        version: VERSION.into(),
-        selection_policy: SELECTION_POLICY.into(),
-        input_revision: String::new(),
-        scope_revision: scope::identity_revision(index)?,
-        sources: vec![],
-        eligible_pairs: 0,
-        covered_pairs: 0,
-    };
-    let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.as_ref()) else {
-        plan.input_revision = plan_revision(&plan)?;
-        return Ok(plan);
-    };
-    let rows = originals(store)?;
+/// Photos where the owner and at least one other in-scope person are visibly
+/// present, with one supported face per person.
+pub(super) fn faces_with_owner(
+    store: &Store,
+    index: &EvidenceIndex,
+    owner: &SubjectRef,
+    rows: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, BTreeMap<String, scouting::Face>>> {
     let people = scouting::people(store)?;
     let mut by_source = BTreeMap::<String, BTreeMap<String, scouting::Face>>::new();
     for person in people {
@@ -427,6 +420,27 @@ fn select(store: &Store, index: &EvidenceIndex, mode: Selection<'_>) -> Result<P
         }
     }
     by_source.retain(|_, faces| faces.contains_key(&owner.id) && faces.len() > 1);
+    Ok(by_source)
+}
+pub(super) fn observed_originals(store: &Store) -> Result<BTreeMap<String, Value>> {
+    originals(store)
+}
+fn select(store: &Store, index: &EvidenceIndex, mode: Selection<'_>) -> Result<Plan> {
+    let mut plan = Plan {
+        version: VERSION.into(),
+        selection_policy: SELECTION_POLICY.into(),
+        input_revision: String::new(),
+        scope_revision: scope::identity_revision(index)?,
+        sources: vec![],
+        eligible_pairs: 0,
+        covered_pairs: 0,
+    };
+    let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.as_ref()) else {
+        plan.input_revision = plan_revision(&plan)?;
+        return Ok(plan);
+    };
+    let rows = originals(store)?;
+    let by_source = faces_with_owner(store, index, owner, &rows)?;
     let mut pairs = BTreeMap::<String, Vec<String>>::new();
     for (source, faces) in &by_source {
         for id in faces.keys().filter(|id| *id != &owner.id) {
@@ -565,7 +579,8 @@ fn select(store: &Store, index: &EvidenceIndex, mode: Selection<'_>) -> Result<P
             .chain(targets.iter())
             .map(|id| by_source[&source][id].clone())
             .collect();
-        let context = crate::workflow::image_context(store, &faces, &json!({"ocr":[]}))?;
+        let mut context = crate::workflow::image_context(store, &faces, &json!({"ocr":[]}))?;
+        crate::workflow::add_owner_context(&mut context, index.sources.get(&source));
         let mut bindings = BTreeMap::new();
         for (alias, id) in context["face_aliases"]
             .as_object()
@@ -810,7 +825,9 @@ pub fn validate(body: &Value, input: &SceneInput) -> Result<Observation> {
         out.people.is_empty() || (out.medium == "photograph" && out.layout == "single_scene"),
         "Nonphysical scene cannot supply people"
     );
-    let check = |text: &str, limit| -> Result<()> {
+    // `occasion` is the scene line: it may name a family occasion, which says
+    // nothing about any one person. Text about a person may not carry a role.
+    let check = |text: &str, limit, occasion: bool| -> Result<()> {
         ensure!(
             text.chars().count() <= limit && !text.chars().any(char::is_control),
             "Oversized or invalid scene description"
@@ -857,39 +874,29 @@ pub fn validate(body: &Value, input: &SceneInput) -> Result<Observation> {
                 "family",
                 "girlfriend",
                 "boyfriend",
-                "married",
-                "male",
-                "female",
-                "man",
-                "woman",
-                "boy",
-                "girl",
-                "he",
-                "she",
-                "his",
-                "her"
+                "married"
             ]
             .iter()
-            .any(|w| words.contains(w)),
-            "Scene description inferred a role or gender"
+            .any(|w| words.contains(w) && !(occasion && *w == "family")),
+            "Scene description inferred a role"
         );
         Ok(())
     };
-    check(&out.scene, 180)?;
+    check(&out.scene, 180, true)?;
     let mut seen = BTreeSet::new();
     for person in &out.people {
         ensure!(
             input.faces.contains_key(&person.face_id) && seen.insert(&person.face_id),
             "Unknown or duplicate scene face"
         );
-        check(&person.description, 180)?;
+        check(&person.description, 180, false)?;
         for text in [
             &person.clothing,
             &person.action,
             &person.expression,
             &person.interaction,
         ] {
-            check(text, 120)?;
+            check(text, 120, false)?;
         }
         if let Some(other) = &person.with_face_id {
             ensure!(
@@ -1233,7 +1240,7 @@ pub fn run(
                     let mut request = request(input, &id, original.path())?;
                     if repair {
                         request["prompt"] = json!(format!(
-                            "{}\nRepair: use only supplied face aliases; describe visible appearance/actions, without gender, exact ages or relationship roles. Return every required field.",
+                            "{}\nRepair: use only supplied face aliases; describe visible appearance/actions, without exact ages or relationship words for any person. Return every required field.",
                             request["prompt"].as_str().unwrap()
                         ));
                     }

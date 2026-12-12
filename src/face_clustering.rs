@@ -7,36 +7,90 @@ pub const VERSION: &str = "development-average-link-1";
 pub const AVERAGE: f64 = 0.45;
 pub const STRONG: f64 = 0.55;
 
+/// Similarity sums between two sets of faces, kept separately for all faces
+/// and for clear faces only, so they stay exact when groups merge.
 #[derive(Clone, Copy, Default)]
 struct Score {
+    all: f64,
+    clear: f64,
+    strongest_all: f64,
+    strongest_clear: f64,
+}
+/// (all faces, clear faces) in one set.
+type Size = (usize, usize);
+struct Link {
     average: f64,
     strongest: f64,
+    /// The average this pair must reach.
+    floor: f64,
+}
+impl Score {
+    /// A tiny or blurred face joins a group on trust, so it must not then pull
+    /// that group towards another: clear faces alone decide whenever both sides
+    /// have one. A side with no clear face needs the strong average instead.
+    fn link(&self, a: Size, b: Size) -> Link {
+        if a.1 > 0 && b.1 > 0 {
+            Link {
+                average: self.clear / (a.1 * b.1) as f64,
+                strongest: self.strongest_clear,
+                floor: AVERAGE,
+            }
+        } else {
+            Link {
+                average: self.all / (a.0 * b.0) as f64,
+                strongest: self.strongest_all,
+                floor: if a.0 == a.1 && b.0 == b.1 {
+                    AVERAGE
+                } else {
+                    STRONG
+                },
+            }
+        }
+    }
+    fn plus(self, other: Score) -> Score {
+        Score {
+            all: self.all + other.all,
+            clear: self.clear + other.clear,
+            strongest_all: self.strongest_all.max(other.strongest_all),
+            strongest_clear: self.strongest_clear.max(other.strongest_clear),
+        }
+    }
+}
+fn size(faces: &[Face]) -> Size {
+    (
+        faces.len(),
+        faces.iter().filter(|f| !f.low_quality()).count(),
+    )
 }
 fn score(a: &[Face], b: &[Face]) -> Score {
-    let mut total = 0.0;
-    let mut strongest: f64 = -1.0;
+    let mut out = Score {
+        strongest_all: -1.0,
+        strongest_clear: -1.0,
+        ..Score::default()
+    };
     for left in a {
         for right in b {
             let s = cosine(&left.embedding, &right.embedding);
-            total += s;
-            strongest = strongest.max(s);
+            out.all += s;
+            out.strongest_all = out.strongest_all.max(s);
+            if !left.low_quality() && !right.low_quality() {
+                out.clear += s;
+                out.strongest_clear = out.strongest_clear.max(s);
+            }
         }
     }
-    Score {
-        average: total / (a.len() * b.len()) as f64,
-        strongest,
-    }
+    out
 }
 pub fn accepts(a: &[Face], b: &[Face]) -> bool {
-    let s = score(a, b);
-    s.average >= AVERAGE
+    let s = score(a, b).link(size(a), size(b));
+    s.average >= s.floor
         && s.strongest >= STRONG
         && !a.iter().any(|x| b.iter().any(|y| x.asset == y.asset))
 }
 #[derive(Clone)]
 struct Group {
     members: Vec<usize>,
-    count: usize,
+    size: Size,
     assets: BTreeSet<String>,
     anchors: usize,
     fixed: bool,
@@ -49,7 +103,7 @@ fn clusters(people: &[Person], protect: bool) -> Vec<Vec<usize>> {
         .map(|(i, p)| {
             Some(Group {
                 members: vec![i],
-                count: p.faces.len(),
+                size: size(&p.faces),
                 assets: p.faces.iter().map(|f| f.asset.clone()).collect(),
                 anchors: usize::from(
                     protect && (p.label.is_some() || p.owner || p.basis.starts_with("participant")),
@@ -75,8 +129,8 @@ fn clusters(people: &[Person], protect: bool) -> Vec<Vec<usize>> {
             }
             for b in a + 1..n {
                 let Some(right) = &groups[b] else { continue };
-                let s = scores[a][b];
-                if s.average < AVERAGE
+                let s = scores[a][b].link(left.size, right.size);
+                if s.average < s.floor
                     || s.strongest < STRONG
                     || right.fixed
                     || left.anchors + right.anchors > 1
@@ -100,19 +154,15 @@ fn clusters(people: &[Person], protect: bool) -> Vec<Vec<usize>> {
         let Some((_, a, b)) = best else { break };
         let right = groups[b].take().unwrap();
         let left = groups[a].as_mut().unwrap();
-        let (na, nb) = (left.count as f64, right.count as f64);
         left.members.extend(right.members);
-        left.count += right.count;
+        left.size = (left.size.0 + right.size.0, left.size.1 + right.size.1);
         left.assets.extend(right.assets);
         left.anchors += right.anchors;
         for c in 0..n {
             if c == a || groups[c].is_none() {
                 continue;
             }
-            let s = Score {
-                average: (scores[a][c].average * na + scores[b][c].average * nb) / (na + nb),
-                strongest: scores[a][c].strongest.max(scores[b][c].strongest),
-            };
+            let s = scores[a][c].plus(scores[b][c]);
             scores[a][c] = s;
             scores[c][a] = s;
         }
@@ -127,6 +177,30 @@ fn clusters(people: &[Person], protect: bool) -> Vec<Vec<usize>> {
         .collect()
 }
 pub fn initial(faces: Vec<Face>) -> Vec<Vec<Face>> {
+    // Cluster clear faces first; each tiny/blurred face then joins at most one
+    // existing group on a strong average match, so it cannot chain groups.
+    let (poor, faces): (Vec<Face>, Vec<Face>) = faces.into_iter().partition(Face::low_quality);
+    let mut groups = initial_clear(faces);
+    // Each poor face is measured against the clear faces only, so a group can
+    // take several of them without the earlier ones shifting the match.
+    let clear = groups.clone();
+    for face in poor {
+        let one = std::slice::from_ref(&face);
+        let best = clear
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !groups[*i].iter().any(|f| f.asset == face.asset))
+            .map(|(i, group)| (score(one, group).all / group.len() as f64, i))
+            .filter(|(average, _)| *average >= STRONG)
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        match best {
+            Some((_, i)) => groups[i].push(face),
+            None => groups.push(vec![face]),
+        }
+    }
+    groups
+}
+fn initial_clear(faces: Vec<Face>) -> Vec<Vec<Face>> {
     let people: Vec<Person> = faces
         .into_iter()
         .map(|face| Person {

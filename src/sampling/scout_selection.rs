@@ -206,7 +206,7 @@ impl<'a> Events<'a> {
             .map(|asset| asset.id.as_str())
             .collect();
         let ranked = reviewed_order(assets, &format!("{seed}/ocr-text"));
-        let text_slots = (cap - retained.len()) * 2 / 3;
+        let text_slots = cap.saturating_sub(retained.len()) * 2 / 3;
         let text = self.order(
             ranked
                 .iter()
@@ -217,11 +217,27 @@ impl<'a> Events<'a> {
             usize::MAX,
         );
         let chosen = fill(retained, text, retained.len() + text_slots);
-        fill(
+        let capped = fill(
             &chosen,
-            self.order(ranked, &chosen, usize::MAX, usize::MAX),
+            self.order(ranked.clone(), &chosen, usize::MAX, usize::MAX),
             cap,
-        )
+        );
+        // Photos named or filed as documents are few and carry the most
+        // identity information: read all of them, beyond the first share. They
+        // count towards the later, larger cap, so a second tranche adds fewer
+        // other photos when many documents were already read.
+        let named: Vec<_> = ranked
+            .into_iter()
+            .filter(|id| {
+                self.by_asset
+                    .get(id.as_str())
+                    .is_some_and(|photo| named_document(photo.asset))
+            })
+            .collect();
+        // An earlier tranche may already hold its share of these, so the
+        // allowance is counted against the cap rather than added per tranche.
+        let limit = capped.len().max(cap + ALWAYS_READ_DOCUMENTS);
+        fill(&capped, named, limit)
     }
 
     pub(super) fn same_day_faces(
@@ -391,6 +407,63 @@ fn trusted_day(asset: &Asset) -> Option<&str> {
         .capture_day
         .as_deref()
         .filter(|day| !asset.date_conflict && NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok())
+}
+
+/// Extra named documents read by OCR beyond the percentage-based pool.
+pub(crate) const ALWAYS_READ_DOCUMENTS: usize = 300;
+
+/// A file, caption or album name that says this photo is a personal document.
+pub(crate) fn named_document(asset: &Asset) -> bool {
+    let has_hint = |value: &str| {
+        value.split(|c: char| !c.is_alphabetic()).any(|word| {
+            [
+                "scan",
+                "scanned",
+                "camscanner",
+                "document",
+                "documents",
+                "docs",
+                "certificate",
+                "certificates",
+                "passport",
+                "visa",
+                "aadhaar",
+                "aadhar",
+                "pan",
+                "pancard",
+                "license",
+                "licence",
+                "identity",
+                "idcard",
+                "marksheet",
+                "transcript",
+                "reportcard",
+                "degree",
+                "diploma",
+                "resume",
+                "payslip",
+                "offerletter",
+                "insurance",
+                "prescription",
+                "boardingpass",
+                "ticket",
+                "tickets",
+                "invoice",
+                "receipt",
+                "statement",
+            ]
+            .iter()
+            .any(|hint| word.eq_ignore_ascii_case(hint))
+        })
+    };
+    asset
+        .copies
+        .iter()
+        .any(|copy| has_hint(copy.member.rsplit('/').next().unwrap_or("")))
+        || asset.metadata.values.iter().any(|value| {
+            matches!(value.field.as_str(), "title" | "description" | "album")
+                && value.value.as_str().is_some_and(has_hint)
+        })
 }
 
 fn likely_text(asset: &Asset) -> bool {

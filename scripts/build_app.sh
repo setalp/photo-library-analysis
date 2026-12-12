@@ -2,10 +2,6 @@
 set -eu
 atlas_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$atlas_root"
-if [ -z "${ATLAS_PREPARED_ASSETS:-}" ] && [ "${ATLAS_DIAGNOSTIC_BUILD:-0}" != 1 ]; then
-    echo 'Normal builds require ATLAS_PREPARED_ASSETS; ATLAS_DIAGNOSTIC_BUILD=1 permits a diagnostic app without automatic asset setup.' >&2
-    exit 2
-fi
 python3 scripts/build/toolchain.py
 export MACOSX_DEPLOYMENT_TARGET=15.0
 case "${1:-}" in
@@ -22,6 +18,15 @@ case "${1:-}" in
   *) echo "Usage: sh scripts/build_app.sh [--desktop-only]" >&2; exit 2 ;;
 esac
 python3 scripts/build/artifacts.py verify
+# Every normal build bundles the animal model and a map seed. Without an explicit
+# seed directory, use (and on first build create) the default one.
+if [ -z "${ATLAS_PREPARED_ASSETS:-}" ] && [ "${ATLAS_DIAGNOSTIC_BUILD:-0}" != 1 ]; then
+    python3 scripts/build/default_assets.py seed --engine target/release/library-atlas >/dev/null
+    export ATLAS_PREPARED_ASSETS="$atlas_root/.local/analysis-seeds"
+fi
+if [ "${ATLAS_DIAGNOSTIC_BUILD:-0}" = 1 ]; then
+    echo "Warning: ATLAS_DIAGNOSTIC_BUILD=1, so this app has no bundled analysis assets and cannot start a fresh analysis. Do not distribute it." >&2
+fi
 atlas_stage=$(mktemp -d "$atlas_root/.local/app-stage.XXXXXX")
 trap 'rm -rf "$atlas_stage"' EXIT
 atlas_app="$atlas_stage/Library Atlas.app"

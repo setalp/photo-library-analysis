@@ -47,7 +47,33 @@ func prepareAtlasInput(_ request: Request, context: ModelContext) async throws -
                 domain: "AtlasBatch", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "Cannot decode selected image"])
         }
-        images.append(.ciImage(image))
+        if let crop = request.crop {
+            guard crop.count == 4, crop.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }),
+                crop[2] > 0, crop[3] > 0, crop[0] + crop[2] <= 1.0001, crop[1] + crop[3] <= 1.0001
+            else {
+                throw NSError(
+                    domain: "AtlasBatch", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid image crop"])
+            }
+            // Core Image's origin is bottom-left; the request's is top-left.
+            let full = image.extent
+            let region = CGRect(
+                x: full.minX + crop[0] * full.width,
+                y: full.minY + (1 - crop[1] - crop[3]) * full.height,
+                width: crop[2] * full.width, height: crop[3] * full.height
+            ).integral.intersection(full)
+            guard region.width >= 16, region.height >= 16 else {
+                throw NSError(
+                    domain: "AtlasBatch", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Image crop is too small"])
+            }
+            images.append(
+                .ciImage(
+                    image.cropped(to: region).transformed(
+                        by: CGAffineTransform(translationX: -region.minX, y: -region.minY))))
+        } else {
+            images.append(.ciImage(image))
+        }
     }
     let input = UserInput(
         chat: [.user(request.fullPrompt, images: images)], processing: .init(resize: nil),

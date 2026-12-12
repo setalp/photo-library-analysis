@@ -109,7 +109,7 @@ def notice(animal, packs):
         for source in pack['sources']:
             lines += [source['attribution'], 'Source: ' + source['url'],
                       'Release: ' + source['release'], 'License: ' + source['license']]
-            if source['license'] == 'ODbL-1.0':
+            if 'ODbL-1.0' in source['license']:
                 lines.append('License terms: https://opendatacommons.org/licenses/odbl/1-0/')
         lines += ['Included map/font notices: ' + ', '.join(relative + '/' + f['path']
                    for f in pack['files'] if f.get('role') == 'license'), '']
@@ -259,7 +259,7 @@ def bundle(resources, engine, source=None, diagnostic=False):
     resources = Path(resources)
     if source is None:
         if not diagnostic:
-            raise ValueError('Normal builds require ATLAS_PREPARED_ASSETS. Use ATLAS_DIAGNOSTIC_BUILD=1 only for a diagnostic app without automatic asset setup.')
+            raise ValueError('Normal builds need prepared analysis assets (build_app.sh prepares the defaults, or set ATLAS_PREPARED_ASSETS). Use ATLAS_DIAGNOSTIC_BUILD=1 only for a diagnostic app without automatic asset setup.')
         status = {'schema_version': DISTRIBUTION_SCHEMA, 'state': 'unavailable',
                   'reason': 'Diagnostic build lacks bundled analysis assets; new analysis setup cannot finish.'}
     else:

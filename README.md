@@ -35,7 +35,8 @@ Security → Open Anyway**. See [Apple's instructions](https://support.apple.com
 ### Build from source
 
 Install full Xcode with **Swift 6.3+** and the Metal Toolchain, native ARM64 Rust,
-Python 3.9+, and CMake. Rust is pinned in `rust-toolchain.toml`. Xcode's build-host
+Python 3.9+, CMake, and [uv](https://docs.astral.sh/uv/) (it runs the one-time
+animal model conversion in a throwaway Python environment). Rust is pinned in `rust-toolchain.toml`. Xcode's build-host
 requirements are newer than the app's runtime target; see the
 [build notes](docs/workflow.md#build-notes) for toolchain selection.
 
@@ -43,14 +44,16 @@ From the repository root:
 
 ```sh
 sh scripts/bootstrap.sh
-ATLAS_PREPARED_ASSETS=/path/to/verified/seeds sh scripts/build_app.sh
+sh scripts/build_app.sh
 open ".local/Library Atlas.app"
 ```
 
-Bootstrap prepares dependencies in ignored build directories. A normal app build
-includes verified prepared animal/map resources; see [release preparation](docs/releasing.md).
-For a developer diagnostic build without those resources, use
-`ATLAS_DIAGNOSTIC_BUILD=1 sh scripts/build_app.sh`. Inference weights download
+Bootstrap prepares dependencies in ignored build directories, including the pinned
+animal model. Every normal app build bundles that model and a map seed, so the
+app can always start a fresh analysis; the first build downloads the small map
+seed. See [release preparation](docs/releasing.md) for supplying other seeds.
+CI sets `ATLAS_DIAGNOSTIC_BUILD=1` for bootstrap and build to skip these
+resources; such an app cannot prepare a fresh analysis. Inference weights download
 automatically on first launch and are reused afterward. For CLI development, use
 `sh scripts/bootstrap.sh --with-model` to download them during setup.
 

@@ -3,6 +3,9 @@ use super::*;
 pub fn literal_kind(label: &str) -> Option<&'static str> {
     let l = label.trim().to_lowercase();
     match l.trim_end_matches('.') {
+        "licence no" | "license no" | "licence number" | "license number" | "dl no"
+        | "driving licence no" | "employee id" | "id no" | "id number" => Some("identification"),
+        "job title" | "position" | "company" | "office" => Some("employment"),
         "pan" | "pan no" | "pan number" | "passport no" | "passport number" | "aadhaar"
         | "aadhaar number" | "aadhar number" | "vid" | "enrollment no" => Some("identification"),
         "dob" | "date of birth" | "जन्म तारीख / dob" => Some("birth_date"),
@@ -42,16 +45,56 @@ pub fn document_facts(store: &Store, ocr: &BTreeMap<String, Value>) -> Result<Ve
                 let (label, value) = q.split_once([':', '：'])?;
                 [
                     "name",
+                    "full name",
+                    "holder",
+                    "holder name",
+                    "card holder",
+                    "account holder",
+                    "passenger",
+                    "passenger name",
+                    "applicant",
+                    "applicant name",
+                    "candidate name",
+                    "insured",
                     "patient name",
                     "patient",
                     "employee name",
+                    "employee",
                     "student name",
                 ]
                 .contains(&label.trim().to_lowercase().as_str())
                 .then_some((value.trim(), q))
             })
             .collect();
-        let (subject, subject_quote) = if named.len() == 1 { named[0] } else { ("", "") };
+        // Passports print the name as separate surname and given-name rows.
+        let part = |wanted: &[&str]| {
+            let found: Vec<_> = rows
+                .iter()
+                .filter_map(|r| {
+                    let (label, value) = r["text"].as_str()?.split_once([':', '：'])?;
+                    wanted
+                        .contains(&label.trim().to_lowercase().as_str())
+                        .then(|| value.trim().to_string())
+                })
+                .filter(|v| !v.is_empty())
+                .collect();
+            (found.len() == 1).then(|| found[0].clone())
+        };
+        let composed = match (
+            part(&["given names", "given name", "first name"]),
+            part(&["surname", "last name", "family name"]),
+        ) {
+            (Some(given), Some(surname)) => format!("{given} {surname}"),
+            _ => String::new(),
+        };
+        let (subject, subject_quote) = if named.len() == 1 {
+            named[0]
+        } else if named.is_empty() && !composed.is_empty() {
+            // The composed name is quoted as itself so the name row is recorded.
+            (composed.as_str(), composed.as_str())
+        } else {
+            ("", "")
+        };
         for (i, row) in rows.iter().enumerate() {
             let Some(quote) = row["text"].as_str() else {
                 continue;

@@ -17,6 +17,13 @@ pub const MAX_EXAMPLES: usize = 8;
 pub const INPUT_TOKENS: usize = 6144;
 pub const COMPARISON_OUTPUT_TOKENS: usize = 900;
 pub const ENRICHMENT_OUTPUT_TOKENS: usize = 1400;
+/// Thinking before the constrained answer. Input, thought and answer must fit
+/// the worker's 8,192-token context: 6144 + 300 + 900.
+pub const REASONING_PROFILE: &str = "gemma4-thought-json-v2";
+pub const REASONING_TOKENS: usize = 300;
+/// OCR at or above this recognizer score is used as an ordinary reading.
+/// Guess-first default; lower scores stay marked uncertain.
+pub const OCR_USABLE_CONFIDENCE: f64 = 0.5;
 pub const MAX_ATTEMPTS: usize = 2;
 pub const TRANCHE: usize = 6;
 pub const MODEL_DEADLINE_MS: u64 = 360_000;
@@ -41,12 +48,21 @@ pub struct EffortPolicy {
     pub followup_runtime_ms: u64,
     pub text_runtime_ms: u64,
 }
+/// Photo count at or below which the text allowance is not split in half.
+const SMALL_LIBRARY: usize = 30;
 impl EffortPolicy {
     pub fn freeze(main_target: usize, eligible_sources: BTreeSet<String>) -> Self {
         let u = eligible_sources.len();
         let b = u.min(main_target.div_ceil(10).clamp(6, 64));
         let h = main_target.div_ceil(4).clamp(12, 96);
-        let j = main_target.div_ceil(20).clamp(4, 24);
+        // A small library still has a handful of documents worth reading in
+        // full: its floor covers them and the first pass may use all of it.
+        let small = main_target <= SMALL_LIBRARY;
+        let j = if small {
+            12
+        } else {
+            main_target.div_ceil(20).clamp(4, 24)
+        };
         Self {
             version: EFFORT.into(),
             main_target,
@@ -56,9 +72,9 @@ impl EffortPolicy {
             broad_reserve: b.div_ceil(5),
             native_sources: u.min((3 * b).max(24)),
             comparisons: h,
-            initial_comparisons: h / 2,
+            initial_comparisons: if small { h } else { h / 2 },
             enrichments: j,
-            initial_enrichments: j / 2,
+            initial_enrichments: if small { j } else { j / 2 },
             repairs: (h + j).div_ceil(5),
             followup_runtime_ms: 1_800_000,
             text_runtime_ms: 5_400_000,

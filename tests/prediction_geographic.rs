@@ -25,6 +25,8 @@ fn source(id: &str, lat: f64, lon: f64, day: Option<&str>) -> Asset {
 fn make_index(sources: Vec<Asset>) -> EvidenceIndex {
     EvidenceIndex {
         scope: None,
+        appearances: Default::default(),
+        settled_holders: Default::default(),
         schema_version: "dossier-evidence-index-v1".into(),
         revision: String::new(),
         entities: BTreeMap::new(),

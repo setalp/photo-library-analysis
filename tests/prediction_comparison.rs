@@ -56,9 +56,22 @@ fn row(source: &str, predicate: Predicate, polarity: Polarity) -> EvidenceRecord
     row.id = row.content_id().unwrap();
     row
 }
+/// Two stated roles: the smallest question the comparison still asks.
+fn contested(source: &str) -> Vec<EvidenceRecord> {
+    vec![
+        row(source, Predicate::FriendOf, Polarity::Positive),
+        row(
+            &format!("{source}-work"),
+            Predicate::ColleagueOf,
+            Polarity::Positive,
+        ),
+    ]
+}
 fn index(rows: Vec<EvidenceRecord>) -> EvidenceIndex {
     EvidenceIndex {
         scope: None,
+        appearances: Default::default(),
+        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: "fixture".into(),
         entities: BTreeMap::new(),
@@ -113,7 +126,7 @@ fn packets_preserve_opposition_bounds_and_stable_aliases() {
 
 #[test]
 fn grouping_keeps_every_candidate_and_an_unresolved_anchor() {
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, "baseline").remove(0);
     expand_roster(&mut p, 23);
     let packets = packets(&index, &p).unwrap();
@@ -233,7 +246,7 @@ fn direction_scope_is_engine_validated_before_dispatch() {
 
 #[test]
 fn model_outputs_and_display_labels_never_change_comparison_input() {
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, "baseline").remove(0);
     let before = packets(&index, &p).unwrap();
     for c in &mut p.candidates {
@@ -385,7 +398,7 @@ for line in sys.stdin:
 #[test]
 fn successful_worker_uses_current_model_caps_and_reuses_unchanged_success() {
     let h = Harness::new("success");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     let result = h.compare(&index, &mut p);
     assert_eq!(result.completed, 1);
@@ -416,11 +429,7 @@ fn successful_worker_uses_current_model_caps_and_reuses_unchanged_success() {
 #[test]
 fn partially_cached_refinement_dispatches_only_the_new_question_across_policies() {
     let h = Harness::new("success");
-    let mut index = index(vec![row(
-        "existing",
-        Predicate::FriendOf,
-        Polarity::Positive,
-    )]);
+    let mut index = index(contested("existing"));
     let mut initial = predictions(&mut index, &h.model_pin);
     assert_eq!(h.compare(&index, &mut initial).completed, 1);
     let original_job = h.jobs().remove(0);
@@ -433,6 +442,13 @@ fn partially_cached_refinement_dispatches_only_the_new_question_across_policies(
     }
     new_row.id = new_row.content_id().unwrap();
     index.evidence.insert(new_row.id.clone(), new_row);
+    // A second stated role makes the new pair a question worth asking.
+    let mut rival = row("new-rival", Predicate::PartnerOf, Polarity::Positive);
+    if let EvidenceFeature::Statement { object, .. } = &mut rival.feature {
+        *object = Some(subject("p3"));
+    }
+    rival.id = rival.content_id().unwrap();
+    index.evidence.insert(rival.id.clone(), rival);
     let mut current = predictions(&mut index, &h.model_pin);
     assert_eq!(current.len(), 2);
     let version = format!("{}{}", jobs::COMPARISON_PASS_PREFIX, "e".repeat(64));
@@ -524,7 +540,10 @@ fn numeric_cycle_regions_reuse_success_and_replay_saved_raw_without_dispatch() {
         evidence.content_id().unwrap(),
         reloaded.content_id().unwrap()
     );
-    let mut index = index(vec![evidence]);
+    let mut index = index(vec![
+        evidence,
+        row("s-work", Predicate::ColleagueOf, Polarity::Positive),
+    ]);
     let mut p = predictions(&mut index, &original.model_pin);
     assert_eq!(original.compare(&index, &mut p).completed, 1);
     let complete = original.jobs().remove(0);
@@ -583,8 +602,9 @@ fn numeric_cycle_regions_reuse_success_and_replay_saved_raw_without_dispatch() {
 fn only_the_stable_oversize_code_lets_fitting_drop_rows() {
     let six = || {
         index(
-            (0..6)
+            (0..5)
                 .map(|i| row(&format!("s{i}"), Predicate::FriendOf, Polarity::Positive))
+                .chain([row("s5", Predicate::ColleagueOf, Polarity::Positive)])
                 .collect(),
         )
     };
@@ -607,8 +627,9 @@ fn only_the_stable_oversize_code_lets_fitting_drop_rows() {
 fn fitting_removes_whole_low_priority_rows_and_saves_measured_packet() {
     let h = Harness::new("trim");
     let mut index = index(
-        (0..6)
+        (0..5)
             .map(|i| row(&format!("s{i}"), Predicate::FriendOf, Polarity::Positive))
+            .chain([row("s5", Predicate::ColleagueOf, Polarity::Positive)])
             .collect(),
     );
     let mut p = predictions(&mut index, &h.model_pin);
@@ -627,7 +648,7 @@ fn fitting_removes_whole_low_priority_rows_and_saves_measured_packet() {
 fn schema_repair_has_same_saved_inputs_one_shared_job_and_raw_attempts() {
     for scenario in ["repair", "native_invalid"] {
         let h = Harness::new(scenario);
-        let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+        let mut index = index(contested("s"));
         let mut p = predictions(&mut index, &h.model_pin);
         assert_eq!(h.compare(&index, &mut p).completed, 1);
         let jobs = h.jobs();
@@ -655,7 +676,7 @@ fn schema_repair_has_same_saved_inputs_one_shared_job_and_raw_attempts() {
 #[test]
 fn transport_exhausts_two_dispatches_without_consuming_content_repair() {
     let h = Harness::new("transport");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     assert_eq!(h.compare(&index, &mut p).failed, 1);
     let job = h.jobs().remove(0);
@@ -674,7 +695,7 @@ fn transport_exhausts_two_dispatches_without_consuming_content_repair() {
 #[test]
 fn oversize_has_no_generation_and_keeps_rules() {
     let h = Harness::new("oversize");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     assert_eq!(h.compare(&index, &mut p).failed, 1);
     assert!(h.logs().iter().all(|v| v["operation"] != "generate"));
@@ -690,7 +711,7 @@ fn oversize_has_no_generation_and_keeps_rules() {
 fn unavailable_provider_consumes_no_allowance() {
     let h = Harness::new("success");
     fs::remove_file(&h.worker).unwrap();
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     assert_eq!(h.compare(&index, &mut p).fallback, 1);
     assert!(h.jobs().is_empty());
@@ -700,7 +721,7 @@ fn unavailable_provider_consumes_no_allowance() {
 #[test]
 fn stale_dependencies_keep_charged_response_but_never_adopt() {
     let h = Harness::new("success");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     let result = compare_with_resolver(
         &h.store,
@@ -729,7 +750,7 @@ fn stale_dependencies_keep_charged_response_but_never_adopt() {
 #[test]
 fn saved_success_invalidates_only_changed_question_inputs() {
     let h = Harness::new("success");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     h.compare(&index, &mut p);
     let irrelevant = row("unrelated", Predicate::ParentOf, Polarity::Positive);
@@ -758,7 +779,7 @@ fn saved_success_invalidates_only_changed_question_inputs() {
 #[test]
 fn interrupted_attempt_retains_charge_and_resumes_prepared_inputs_without_measurement() {
     let original = Harness::new("success");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &original.model_pin);
     original.compare(&index, &mut p);
     let complete = original.jobs().remove(0);
@@ -791,7 +812,7 @@ fn shared_deadline_includes_startup_measurement_and_generation() {
     h.store
         .write(|tx| persistence::runtime(tx, RecordKind::Ledger, "dossier-run-ledger-v1", &ledger))
         .unwrap();
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     assert_eq!(h.compare(&index, &mut p).failed, 1);
     let job = h.jobs().remove(0);
@@ -807,7 +828,7 @@ fn shared_deadline_includes_startup_measurement_and_generation() {
 #[test]
 fn recorded_comparison_replays_without_provider_or_new_attempt_after_crash() {
     let original = Harness::new("success");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &original.model_pin);
     original.compare(&index, &mut p);
     let complete = original.jobs().remove(0);
@@ -858,7 +879,7 @@ fn recorded_comparison_replays_without_provider_or_new_attempt_after_crash() {
 #[test]
 fn changed_worker_pin_does_not_dispatch_or_reuse_a_previous_success() {
     let h = Harness::new("success");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     h.compare(&index, &mut p);
     h.store
@@ -965,9 +986,67 @@ fn unresolved_anchor_does_not_suppress_supported_professional_role() {
 }
 
 #[test]
+fn photo_only_roles_skip_the_text_question_and_stated_ones_carry_library_counts() {
+    let h = Harness::new("success");
+    let mut evidence = row("scene", Predicate::FriendOf, Polarity::Positive);
+    evidence.feature = EvidenceFeature::Context {
+        feature: ContextFeature::Copresence,
+        subjects: vec![subject("p1"), subject("p2")],
+        polarity: Polarity::Positive,
+    };
+    evidence.id = evidence.content_id().unwrap();
+    let mut photo_only = index(vec![evidence.clone()]);
+    let p = predictions(&mut photo_only, &h.model_pin);
+    // Guess-first: one shared sighting nominates the common roles, but a
+    // photo-only pair is guessed from pair photos, not the text comparison.
+    assert!(packets(&photo_only, &p[0]).unwrap().is_empty());
+    assert!(
+        p[0].candidates
+            .iter()
+            .any(|c| c.predicate == Predicate::PartnerOf)
+    );
+    // No role leads until the model has actually preferred one.
+    assert!(
+        p[0].candidates
+            .iter()
+            .filter(|c| c.leading)
+            .all(|c| c.predicate == Predicate::UnresolvedConnection)
+    );
+    // A stated role gives the comparison something to weigh. Whole-library
+    // face counts reach the model when face groups are known.
+    let mut index = index(vec![
+        evidence,
+        row("stated", Predicate::FriendOf, Polarity::Positive),
+    ]);
+    let p = predictions(&mut index, &h.model_pin);
+    assert!(
+        packets(&index, &p[0]).unwrap()[0]
+            .library_statistics
+            .is_none()
+    );
+    let photos = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    index.appearances = BTreeMap::from([
+        ("p1".to_string(), photos(&["a", "b", "c", "d"])),
+        ("p2".to_string(), photos(&["b", "c", "z"])),
+        ("p3".to_string(), photos(&["c"])),
+    ]);
+    let packet = packets(&index, &p[0]).unwrap().remove(0);
+    let statistics = packet.library_statistics.clone().unwrap();
+    assert_eq!(statistics["photos_with_both"], 2);
+    assert_eq!(statistics["photos_with_only_these_two"], 1);
+    assert_eq!(statistics["first_subject_photos"], 4);
+    assert_eq!(statistics["second_subject_photos"], 3);
+    let prompt = request_for(&packet, "fictional-statistics", false)["prompt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(prompt.contains("\"library_statistics\""));
+    assert!(prompt.contains("\"photos_with_both\":2"));
+}
+
+#[test]
 fn anchor_only_and_generic_scene_questions_never_start_a_worker_or_charge_allowance() {
     for feature in [
-        ContextFeature::Copresence,
         ContextFeature::SocialInteraction,
         ContextFeature::ProfessionalInteraction,
     ] {
@@ -1017,7 +1096,14 @@ fn later_id_owner_competing_roles_are_compared_before_an_unrelated_question() {
                 *object = Some(subject("other-target"));
             }
             other.id = other.content_id().unwrap();
-            let mut ix = index(owner_rows.iter().cloned().chain([other]).collect());
+            // A second stated role keeps the unrelated pair a real question.
+            let mut rival = other.clone();
+            rival.sources[0].source_id = "other-work".into();
+            if let EvidenceFeature::Statement { predicate, .. } = &mut rival.feature {
+                *predicate = Predicate::ColleagueOf;
+            }
+            rival.id = rival.content_id().unwrap();
+            let mut ix = index(owner_rows.iter().cloned().chain([other, rival]).collect());
             let ps = predictions(&mut ix, &h.model_pin);
             ps.iter().any(|p| p.id < owner_id).then_some((ix, ps))
         })
@@ -1060,7 +1146,7 @@ fn later_id_owner_competing_roles_are_compared_before_an_unrelated_question() {
 #[test]
 fn initial_job_cap_leaves_omitted_candidates_rules_assessed() {
     let h = Harness::new("success");
-    let mut index = index(vec![row("s", Predicate::FriendOf, Polarity::Positive)]);
+    let mut index = index(contested("s"));
     let mut p = predictions(&mut index, &h.model_pin);
     expand_roster(&mut p[0], 60);
     let result = h.compare(&index, &mut p);

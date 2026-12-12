@@ -60,6 +60,8 @@ struct PresentedSnapshot<'a> {
     geography: PresentedGeography<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<&'a crate::prediction::scope::DossierScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    narrative: Option<&'a crate::prediction::narrative::Narrative>,
 }
 #[derive(Serialize)]
 struct PresentedGeography<'a> {
@@ -84,6 +86,7 @@ impl<'a> From<&'a DossierSnapshot> for PresentedSnapshot<'a> {
             maps: &saved.maps,
             animals: &saved.animals,
             scope: saved.scope.as_ref(),
+            narrative: saved.narrative.as_ref(),
             geography: PresentedGeography {
                 sites: saved
                     .geography

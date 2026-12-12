@@ -590,6 +590,18 @@ fn assemble(store: &Store) -> Result<Inventory> {
         coverage.matched_sidecars += 1;
     }
     for asset in assets.values_mut() {
+        let mut albums = std::collections::BTreeSet::new();
+        for copy in &asset.copies {
+            if let Some(album) = metadata::album(&copy.member)
+                && albums.insert(album.clone())
+            {
+                asset.metadata.values.push(crate::model::EvidenceValue {
+                    source: format!("takeout-path:{}:{}", copy.archive, copy.member),
+                    field: "album".into(),
+                    value: serde_json::json!(album),
+                });
+            }
+        }
         metadata::resolve(asset);
         if asset.kind == "still" {
             coverage.unique_stills += 1;

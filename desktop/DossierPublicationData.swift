@@ -81,6 +81,9 @@ struct DossierPublication: Decodable, Sendable {
         let predictionIds: [String]
         let subjects: [DossierSubject]
     }
+    struct Narrative: Decodable, Sendable {
+        let paragraphs: [String]
+    }
     struct Lineage: Decodable, Sendable {
         let predecessors: [DossierSubject]
         let successors: [DossierSubject]
@@ -117,6 +120,7 @@ struct DossierPublication: Decodable, Sendable {
         let animals: [DossierAnimalCard]?
         let geography: Geography?
         let scope: Scope?
+        let narrative: Narrative?
     }
     let manifest: Manifest
     let dossier: Snapshot
@@ -345,7 +349,9 @@ extension DossierCandidateValue {
         case .role: return nil
         case .date: return date?.label
         case .literal: return literal
-        case .association: return status?.replacingOccurrences(of: "_", with: " ").capitalized
+        case .association:
+            if status?.hasPrefix("owner_guess") == true { return "Guessed to be your documents" }
+            return status?.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
 }
@@ -354,6 +360,10 @@ extension DossierCandidate {
         if assessmentMethod == "participant_confirmed" { return "Confirmed by you" }
         if assessmentMethod.hasPrefix("participant") { return "Your correction" }
         if assessmentMethod.hasPrefix("hypothesis-comparison") { return "Local model assessment" }
+        if assessmentMethod.hasPrefix("pair-scene") { return "Guess from photos of you together" }
+        if assessmentMethod.hasPrefix("library-prior") {
+            return "Rough guess from names and photo counts"
+        }
         return "Source-based assessment"
     }
 }

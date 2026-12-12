@@ -352,3 +352,62 @@ fn v2_freeze_omits_excluded_reserve_and_preserves_a_coherent_evidence_revision()
         assert_eq!(sample.allocation["available_target"], 10 - excluded.len());
     }
 }
+
+#[test]
+fn named_documents_are_read_beyond_the_cap_without_breaking_the_second_tranche_or_expansion() {
+    let mut f = Fixture::new();
+    for i in 0..1000 {
+        let id = f.add(
+            &format!("2020-{:02}-{:02}", 1 + i % 12, 1 + (i / 12) % 28),
+            None,
+        );
+        if i % 25 == 0 {
+            let asset = f.inv.assets.iter_mut().find(|a| a.id == id).unwrap();
+            asset.metadata.add("takeout", "album", "Documents");
+        }
+    }
+    f.save();
+    let named: BTreeSet<_> = f
+        .inv
+        .assets
+        .iter()
+        .filter(|a| !a.metadata.values.is_empty())
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(named.len(), 40);
+    // The first tranche already holds more than the frozen cap of 20.
+    let initial = f.plan(1.);
+    assert_eq!(initial.target, 10);
+    assert!(initial.ocr.len() > 20 && initial.ocr.len() <= 10 + 40);
+    assert!(named.iter().all(|id| initial.ocr.contains(id)));
+    f.scout(&initial, true);
+    let expanded = sampling::complete_bootstrap(&f.s).unwrap();
+    assert_eq!(expanded["ocr_cap"], 20);
+    let plan = scouting::plan(&f.s).unwrap();
+    assert!(initial.ocr.iter().all(|id| plan.ocr.contains(id)));
+    // Named documents count against one allowance across both tranches.
+    assert_eq!(plan.ocr.len(), initial.ocr.len());
+    f.scout(&plan, true);
+    for id in &named {
+        f.native(
+            id,
+            "ocr",
+            json!({"ocr":[{"text":"Certificate of completion awarded to the holder"}]}),
+        );
+    }
+    let sample = profile::freeze(&f.s).unwrap();
+    let documents = sample
+        .selected
+        .iter()
+        .filter(|s| s.reason == "document-always")
+        .count();
+    assert!(documents > 0 && sample.target == 10 + documents);
+    // The documents sit on top of the share, so 2% still adds ten sources.
+    let larger = library_atlas::expansion::plan(&f.s, 2.).unwrap();
+    assert_eq!(larger.target, 20 + documents);
+    assert_eq!(larger.allocation["added_count"], 10);
+    // The reserve follows the percentage share, not the documents, so a small
+    // step still fits beside many always-read documents.
+    assert_eq!(larger.reserve.len(), 4);
+    assert!(library_atlas::expansion::plan(&f.s, 1.2).is_ok());
+}

@@ -1154,6 +1154,29 @@ fn automatic_policy_is_generation_bound_and_contains_no_accuracy_measurements() 
     assert!(!t.path().join("assets/AnimalModels/selected.json").exists());
 }
 
+#[test]
+fn a_local_conversion_of_the_pinned_weight_installs_with_the_built_in_policy() {
+    let t = tempfile::tempdir().unwrap();
+    let path = animal(&t.path().join("converted"), "b");
+    let mut manifest: provider::Manifest =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest.model_id = "BVRA/MegaDescriptor-T-224".into();
+    manifest.revision = "3ea58ff6c6195bc748bb86c111ff40c32bdddcba".into();
+    manifest.source_weight_sha256 =
+        "62f53e6335d5f8ea4d764c91b442f8daa5ce7f316d388cc890e06c943218190c".into();
+    manifest.dimensions = 768;
+    fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    let generation = digest(&fs::read(&path).unwrap());
+    assert_ne!(generation, assets::SUPPORTED_ANIMAL_GENERATION);
+    let status = assets::install(&t.path().join("assets"), Some(&path), None, &[]).unwrap();
+    assert_eq!(status["animal"]["state"], "ready_experimental");
+    assert_eq!(status["animal"]["generation"], generation);
+    // The same package under another upstream weight still needs its own policy.
+    manifest.source_weight_sha256 = "0".repeat(64);
+    fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    assert!(assets::install(&t.path().join("other"), Some(&path), None, &[]).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn pilot_flag_freezes_setup_and_resume_keeps_pins_after_global_change() {

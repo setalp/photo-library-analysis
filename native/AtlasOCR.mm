@@ -122,7 +122,7 @@ static bool checkNumerals(tesseract::TessBaseAPI &api, const std::vector<uint8_t
 - (nullable NSData *)readImage:(CGImageRef)image error:(NSError **)error {
     const size_t width = CGImageGetWidth(image);
     const size_t height = CGImageGetHeight(image);
-    if (width == 0 || height == 0 || width > 2000 || height > 2000) {
+    if (width == 0 || height == 0 || width > 3000 || height > 3000) {
         fail(error, 2, @"OCR raster exceeds the fallback dimensions");
         return nil;
     }

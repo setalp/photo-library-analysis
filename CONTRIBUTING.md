@@ -25,13 +25,17 @@ sh scripts/check_desktop.sh
 Native or dependency changes require an app build and the fictional smoke test:
 
 ```sh
-ATLAS_DIAGNOSTIC_BUILD=1 sh scripts/build_app.sh
+sh scripts/build_app.sh
 cargo build --offline --locked
 python3 tests/native/smoke_pipeline.py
 ```
 
-For a release build, prepare and supply the asset seeds as described in the
-[release instructions](docs/releasing.md). Inference or MLX changes also require
+Bootstrap and the app build fetch and bundle the animal model and a map seed by
+default; the one-time model conversion needs [uv](https://docs.astral.sh/uv/).
+Set `ATLAS_DIAGNOSTIC_BUILD=1` for both commands to skip them when you only need
+a build that compiles (such an app cannot start a fresh analysis). The bundled
+animal model is licensed for non-commercial use; see the
+[release instructions](docs/releasing.md) before distributing a build. Inference or MLX changes also require
 single/batch parity with real model weights;
 packaging changes require portable app verification. See
 [release validation](docs/releasing.md#automated-and-hardware-checks).

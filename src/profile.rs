@@ -135,8 +135,17 @@ pub fn freeze(store: &Store) -> Result<VisualSample> {
             .count(),
     );
     let basis = selection_basis(store, &inv, &plan, "original discovery at initial freeze")?;
-    let (selected, quota, cap_relaxed, mut allocation) =
+    let (mut selected, quota, cap_relaxed, mut allocation) =
         allocate(&inv, &plan, &basis, target, &[], &reserve, &excluded)?;
+    // Personal documents are analysed in full, on top of the sampled share.
+    let documents = always_documents(store, &inv, &plan, &selected)?;
+    allocation["always_analysed_documents"] = json!(documents);
+    selected.extend(documents.into_iter().map(|asset| Selected {
+        asset,
+        reason: "document-always".into(),
+        coverage_tags: vec![],
+    }));
+    let target = selected.len();
     allocation["requested_target"] = json!(plan.target);
     allocation["excluded_reserve"] = json!(
         plan.reserve
@@ -165,6 +174,69 @@ pub fn freeze(store: &Store) -> Result<VisualSample> {
     tx.commit()?;
     atomic_write(&store.root.join("visual-sample.json"), body.as_bytes())?;
     Ok(sample)
+}
+
+/// Scouted photos that read as personal documents: named as one, or whose OCR
+/// text carries identity, education or employment wording. Bounded and ordered.
+fn always_documents(
+    store: &Store,
+    inv: &crate::model::Inventory,
+    plan: &sampling::CandidatePlan,
+    selected: &[Selected],
+) -> Result<Vec<String>> {
+    const MARKERS: [&str; 22] = [
+        "passport",
+        "date of birth",
+        "d.o.b",
+        "dob:",
+        "driving licen",
+        "aadhaar",
+        "permanent account number",
+        "identity card",
+        "government of",
+        "republic of",
+        "university",
+        "certificate",
+        "employee id",
+        "employee code",
+        "date of issue",
+        "date of expiry",
+        "nationality",
+        "roll no",
+        "registration no",
+        "date of joining",
+        "boarding pass",
+        "policy no",
+    ];
+    let chosen: BTreeSet<_> = selected.iter().map(|s| s.asset.as_str()).collect();
+    let frame: BTreeSet<_> = plan.eligible_assets.iter().collect();
+    let text = scouting::records(store, "ocr")?;
+    let mut out = vec![];
+    for asset in inv
+        .assets
+        .iter()
+        .filter(|a| a.kind == "still" && frame.contains(&a.id) && !chosen.contains(a.id.as_str()))
+    {
+        let Some(body) = text.get(&asset.id).filter(|_| plan.ocr.contains(&asset.id)) else {
+            continue;
+        };
+        let read = body["ocr"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        if read.len() >= 24
+            && (sampling::named_document(asset) || MARKERS.iter().any(|m| read.contains(m)))
+        {
+            out.push(asset.id.clone());
+        }
+    }
+    out.sort();
+    out.truncate(sampling::ALWAYS_READ_DOCUMENTS);
+    Ok(out)
 }
 
 pub(crate) fn selection_basis(

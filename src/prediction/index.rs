@@ -19,6 +19,15 @@ pub struct EvidenceIndex {
     pub providers: BTreeMap<String, ProviderState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<scope::DossierScope>,
+    /// Person ID to every scanned photo holding one of their faces. Derived
+    /// transport for library statistics; never saved or fingerprinted.
+    #[serde(skip)]
+    pub appearances: BTreeMap<String, BTreeSet<String>>,
+    /// Document holders the user assigned to a person, or whose "probably your
+    /// documents" guess the user rejected. The owner guess leaves them alone.
+    /// Rebuilt from the review history on every derivation.
+    #[serde(skip)]
+    pub settled_holders: BTreeSet<String>,
 }
 pub fn capture_date(asset: &Asset) -> Option<DateValue> {
     if asset.date_conflict {
@@ -389,6 +398,8 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
         sources,
         providers: BTreeMap::new(),
         scope: None,
+        appearances: BTreeMap::new(),
+        settled_holders: BTreeSet::new(),
     };
     let generation = store
         .get("scout_version")?
@@ -415,6 +426,11 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
                 .entry(face.asset.clone())
                 .or_default()
                 .push((subject.clone(), face.id.clone()));
+            index
+                .appearances
+                .entry(person.id.clone())
+                .or_default()
+                .insert(face.asset.clone());
         }
         let days = faces
             .iter()
@@ -621,7 +637,10 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
                 BindingReliability::SourceBound,
             );
             record.sources[0].region_id = Some(format!("T{}", i + 1));
-            record.transcription = if text["confidence"].as_f64().is_some_and(|c| c >= 0.8) {
+            record.transcription = if text["confidence"]
+                .as_f64()
+                .is_some_and(|c| c >= policy::OCR_USABLE_CONFIDENCE)
+            {
                 TranscriptionQuality::SupportedOcr
             } else {
                 TranscriptionQuality::UncertainOcr
@@ -643,7 +662,10 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
         let Some(asset) = index.sources.get(&fact.source).cloned() else {
             continue;
         };
-        let transcription = if fact.confidence.is_some_and(|c| c >= 0.8) {
+        let transcription = if fact
+            .confidence
+            .is_some_and(|c| c >= policy::OCR_USABLE_CONFIDENCE)
+        {
             TranscriptionQuality::SupportedOcr
         } else {
             TranscriptionQuality::UncertainOcr
