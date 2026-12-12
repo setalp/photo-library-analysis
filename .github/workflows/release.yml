@@ -1,0 +1,105 @@
+name: Release
+
+# Manually triggered. Builds the asset-bundled app from main, checks it on
+# macOS 15, and publishes a GitHub release tagged with the app's version.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version and refuse to reuse a released one
+        id: version
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' desktop/Info.plist)
+          grep -q "^version = \"$version\"$" Cargo.toml
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release v$version already exists; bump the version first." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@v6
+      - name: Prepare the selected Xcode Metal compiler
+        run: xcodebuild -downloadComponent MetalToolchain
+      - name: Prepare pinned dependencies and the default analysis assets
+        run: sh scripts/bootstrap.sh
+      - name: Build the ad hoc signed app with bundled analysis assets
+        run: sh scripts/build_app.sh
+      - name: Verify the portable app and its bundled assets
+        run: |
+          python3 scripts/build/verify_app.py ".local/Library Atlas.app"
+          python3 - <<'PY'
+          import json
+          status = json.load(open('.local/Library Atlas.app/Contents/Resources/analysis-assets-distribution.json'))
+          assert status['state'] == 'bundled', status
+          PY
+      - name: Create the release files
+        run: |
+          sh scripts/package_app.sh --output .local/dist/release
+          sh scripts/package_app.sh --format zip --output .local/dist/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Library-Atlas-release-macOS-arm64
+          path: .local/dist/release/
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-15-compatibility:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: Library-Atlas-release-macOS-arm64
+          path: .local/candidate
+      - name: Extract and verify the final ZIP
+        run: |
+          cd .local/candidate
+          shasum -a 256 -c ./*.sha256
+          ditto -x -k ./*.zip ../extracted
+          cd ../..
+          python3 scripts/build/verify_app.py ".local/extracted/Library Atlas.app" --manifest .local/candidate/*.zip.manifest.json
+      - name: Launch the packaged app without a model
+        run: '".local/extracted/Library Atlas.app/Contents/MacOS/LibraryAtlas" --check-installation'
+
+  publish:
+    needs: [build, macos-15-compatibility]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Library-Atlas-release-macOS-arm64
+          path: release
+      - name: Publish the GitHub release
+        run: |
+          gh release create "v$VERSION" release/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Library Atlas $VERSION" --generate-notes \
+            --notes "Apple Silicon, macOS 15 or later, 16 GB RAM. Ad hoc signed and not notarized: on first launch, allow it under System Settings > Privacy & Security. The bundled animal model is licensed CC-BY-NC-4.0."

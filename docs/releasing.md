@@ -3,7 +3,11 @@
 Use the [source setup](../README.md#build-from-source) and
 [build notes](workflow.md#build-notes) for prerequisites. The app targets Apple
 Silicon M1+, 16 GB RAM, and macOS 15+. It uses ad hoc signing without Developer ID
-or notarization. CI uploads review artifacts; public releases are manual.
+or notarization. CI uploads review artifacts. To publish, bump the version in
+`Cargo.toml` and `desktop/Info.plist`, merge, then run the manually triggered
+[Release workflow](../.github/workflows/release.yml) on `main`: it builds the
+asset-bundled app, checks it on macOS 15 and publishes a GitHub release tagged
+`vVERSION`. It refuses a version that is already released.
 
 ## Produce local artifacts
 
