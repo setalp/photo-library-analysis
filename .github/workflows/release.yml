@@ -54,8 +54,8 @@ jobs:
           PY
       - name: Create the release files
         run: |
-          sh scripts/package_app.sh --output .local/dist/release
-          sh scripts/package_app.sh --format zip --output .local/dist/release
+          sh scripts/package_app.sh --output .local/dist/release/dmg
+          sh scripts/package_app.sh --format zip --output .local/dist/release/zip
       - uses: actions/upload-artifact@v4
         with:
           name: Library-Atlas-release-macOS-arm64
@@ -75,13 +75,15 @@ jobs:
           path: .local/candidate
       - name: Extract and verify the final ZIP
         run: |
-          cd .local/candidate
+          cd .local/candidate/dmg
+          shasum -a 256 -c ./*.sha256
+          cd ../zip
           shasum -a 256 -c ./*.sha256
           ditto -x -k ./*.zip ../extracted
-          cd ../..
-          python3 scripts/build/verify_app.py ".local/extracted/Library Atlas.app" --manifest .local/candidate/*.zip.manifest.json
+          cd ../../..
+          python3 scripts/build/verify_app.py ".local/candidate/extracted/Library Atlas.app" --manifest .local/candidate/zip/*.manifest.json
       - name: Launch the packaged app without a model
-        run: '".local/extracted/Library Atlas.app/Contents/MacOS/LibraryAtlas" --check-installation'
+        run: '".local/candidate/extracted/Library Atlas.app/Contents/MacOS/LibraryAtlas" --check-installation'
 
   publish:
     needs: [build, macos-15-compatibility]
@@ -99,7 +101,21 @@ jobs:
           path: release
       - name: Publish the GitHub release
         run: |
-          gh release create "v$VERSION" release/* \
+          # The packager names checksum and manifest files without the format,
+          # so give each format's pair a distinct name before uploading.
+          mkdir upload
+          for format in dmg zip; do
+            mv release/$format/*.$format upload/
+            for kind in sha256 manifest.json; do
+              for file in release/$format/*.$kind; do
+                name=$(basename "$file" ".$kind")
+                mv "$file" "upload/$name.$format.$kind"
+              done
+            done
+          done
+          ls -l upload
+          test "$(ls upload | wc -l)" -eq 6
+          gh release create "v$VERSION" upload/* \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Library Atlas $VERSION" --generate-notes \
             --notes "Apple Silicon, macOS 15 or later, 16 GB RAM. Ad hoc signed and not notarized: on first launch, allow it under System Settings > Privacy & Security. The bundled animal model is licensed CC-BY-NC-4.0."
