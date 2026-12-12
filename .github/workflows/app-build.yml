@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Prepare the selected Xcode Metal compiler
         run: xcodebuild -downloadComponent MetalToolchain
-      - name: Prepare pinned dependencies without model weights
+      - name: Prepare pinned dependencies without model weights or analysis assets
         run: sh scripts/bootstrap.sh
       - name: Build the diagnostic ad hoc signed app
         run: sh scripts/build_app.sh

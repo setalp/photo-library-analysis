@@ -19,6 +19,8 @@ fn person(id: &str) -> SubjectRef {
 fn empty() -> EvidenceIndex {
     EvidenceIndex {
         scope: None,
+        appearances: Default::default(),
+        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: String::new(),
         entities: BTreeMap::new(),
@@ -646,4 +648,290 @@ fn returned_visits_preserve_separate_observed_periods_and_are_idempotent() {
             .map(|p| (&p.id, &p.revision))
             .collect::<Vec<_>>()
     );
+}
+
+fn doc_subject(id: &str) -> SubjectRef {
+    SubjectRef {
+        kind: SubjectKind::DocumentSubject,
+        id: id.into(),
+        generation: "fictional-v1".into(),
+        membership_revision: None,
+    }
+}
+
+#[test]
+fn the_most_frequent_document_holder_is_guessed_to_be_the_owner() {
+    let mut index = empty();
+    let (me, holder, other) = (person("me"), doc_subject("d1"), doc_subject("d2"));
+    add_entity(&mut index, &me, EntityOrigin::FaceCluster);
+    add_entity(&mut index, &holder, EntityOrigin::Documentary);
+    add_entity(&mut index, &other, EntityOrigin::Documentary);
+    field(
+        &mut index, "passport", &holder, "name", "Asha Rao", "holder",
+    );
+    field(
+        &mut index,
+        "passport",
+        &holder,
+        "identifier_value",
+        "X1234567",
+        "holder",
+    );
+    // As in production, each source has its own documentary holder record.
+    let second = doc_subject("d3");
+    add_entity(&mut index, &second, EntityOrigin::Documentary);
+    field(&mut index, "licence", &second, "name", "ASHA RAO", "holder");
+    field(
+        &mut index,
+        "ticket",
+        &other,
+        "name",
+        "Vikram Shah",
+        "named_person",
+    );
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(me.clone()),
+        named_subject_ids: BTreeSet::from(["d1".to_string(), "d2".to_string(), "d3".to_string()]),
+        status: "ready".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    let predictions = run(&mut index, &[]);
+    let link = predictions
+        .iter()
+        .find(|p| {
+            p.candidates
+                .iter()
+                .any(|c| c.predicate == Predicate::SameSubjectAs)
+        })
+        .expect("owner association guess");
+    assert_eq!(link.subjects[1], me);
+    assert!([&holder, &second].contains(&&link.subjects[0]));
+    assert!(link.wording.contains("Probably your documents"));
+    // The holder's name and identifier now describe the owner, as a proposal.
+    let owned: BTreeSet<_> = index
+        .evidence
+        .values()
+        .filter_map(|row| match &row.feature {
+            EvidenceFeature::LiteralField {
+                field,
+                literal,
+                subject,
+                ..
+            } if subject == &me => {
+                assert_eq!(row.binding, BindingReliability::ProposedMultisignal);
+                Some((field.as_str(), literal.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        owned,
+        BTreeSet::from([
+            ("name", "Asha Rao"),
+            ("name", "ASHA RAO"),
+            ("identifier_value", "X1234567")
+        ])
+    );
+    // A single holder on a single document is not enough without a name match.
+    let mut index = empty();
+    add_entity(&mut index, &me, EntityOrigin::FaceCluster);
+    add_entity(&mut index, &other, EntityOrigin::Documentary);
+    field(
+        &mut index,
+        "ticket",
+        &other,
+        "name",
+        "Vikram Shah",
+        "named_person",
+    );
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(me.clone()),
+        named_subject_ids: BTreeSet::from(["d2".to_string()]),
+        status: "ready".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    assert!(run(&mut index, &[]).iter().all(|p| {
+        p.candidates
+            .iter()
+            .all(|c| c.predicate != Predicate::SameSubjectAs)
+    }));
+}
+
+#[test]
+fn gps_routine_guesses_home_and_a_weekday_workplace_for_the_owner() {
+    let mut index = empty();
+    let me = person("me");
+    add_entity(&mut index, &me, EntityOrigin::FaceCluster);
+    let mut photo = |id: &str, day: &str, hour: u32, gps: [f64; 2]| {
+        source(&mut index, id, day, Some(gps));
+        // Longitude 0 keeps the approximate local hour equal to UTC.
+        index.sources.get_mut(id).unwrap().capture_utc = Some(format!("{day}T{hour:02}:00:00Z"));
+    };
+    // Home: photographed on eight days, evenings and a weekend.
+    for (n, day) in [
+        "2025-06-01",
+        "2025-06-03",
+        "2025-06-07",
+        "2025-06-10",
+        "2025-06-14",
+        "2025-06-18",
+        "2025-06-21",
+        "2025-06-25",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        photo(&format!("home{n}"), day, 20, [10.0, 0.0]);
+    }
+    // Work: five weekdays, mid-day, about 3 km away.
+    for (n, day) in [
+        "2025-06-02",
+        "2025-06-04",
+        "2025-06-09",
+        "2025-06-11",
+        "2025-06-16",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        photo(&format!("work{n}"), day, 11, [10.03, 0.0]);
+    }
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(me.clone()),
+        named_subject_ids: BTreeSet::new(),
+        status: "ready".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    let predictions = run(&mut index, &[]);
+    let role = |predicate: Predicate| {
+        predictions
+            .iter()
+            .filter(|p| p.domain == "places")
+            .find(|p| {
+                p.candidates
+                    .iter()
+                    .any(|c| c.predicate == predicate && c.leading)
+            })
+            .unwrap_or_else(|| panic!("missing {predicate:?}"))
+    };
+    let (home, work) = (role(Predicate::LivesAt), role(Predicate::WorksAtSite));
+    assert!(home.wording.contains("Possible home"), "{}", home.wording);
+    assert!(
+        work.wording.contains("Possible workplace"),
+        "{}",
+        work.wording
+    );
+    assert_ne!(home.subjects[1], work.subjects[1]);
+    for p in [home, work] {
+        assert_eq!(p.subjects[0], me);
+        assert_eq!(
+            p.candidates[0].binding,
+            BindingReliability::ProposedMultisignal
+        );
+    }
+}
+
+#[test]
+fn a_relative_sharing_the_surname_does_not_outvote_the_owners_own_document() {
+    let mut index = empty();
+    let me = person("me");
+    add_entity(&mut index, &me, EntityOrigin::FaceCluster);
+    index.entities.get_mut("me").unwrap().display_label = "Asha Rao".into();
+    let mine = doc_subject("d1");
+    add_entity(&mut index, &mine, EntityOrigin::Documentary);
+    field(&mut index, "passport", &mine, "name", "Asha Rao", "holder");
+    let mut named = BTreeSet::from(["d1".to_string()]);
+    for (i, source) in ["licence", "card", "letter"].into_iter().enumerate() {
+        let theirs = doc_subject(&format!("v{i}"));
+        add_entity(&mut index, &theirs, EntityOrigin::Documentary);
+        field(&mut index, source, &theirs, "name", "Vikram Rao", "holder");
+        named.insert(theirs.id.clone());
+    }
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(me.clone()),
+        named_subject_ids: named,
+        status: "ready".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    run(&mut index, &[]);
+    let owned: BTreeSet<_> = index
+        .evidence
+        .values()
+        .filter_map(|row| match &row.feature {
+            EvidenceFeature::LiteralField {
+                literal, subject, ..
+            } if subject == &me => Some(literal.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(owned, BTreeSet::from(["Asha Rao"]));
+}
+
+#[test]
+fn a_shared_surname_alone_or_a_settled_holder_gives_no_owner_guess() {
+    let build = |documents: &[(&str, &str)], settled: &[&str]| {
+        let mut index = empty();
+        let me = person("me");
+        add_entity(&mut index, &me, EntityOrigin::FaceCluster);
+        index.entities.get_mut("me").unwrap().display_label = "Asha Rao".into();
+        let mut named = BTreeSet::new();
+        for (i, (source, name)) in documents.iter().enumerate() {
+            let holder = doc_subject(&format!("d{i}"));
+            add_entity(&mut index, &holder, EntityOrigin::Documentary);
+            field(&mut index, source, &holder, "name", name, "holder");
+            named.insert(holder.id.clone());
+        }
+        index.settled_holders = settled.iter().map(|s| s.to_string()).collect();
+        index.scope = Some(scope::DossierScope {
+            version: "fixture".into(),
+            owner: Some(me.clone()),
+            named_subject_ids: named,
+            status: "ready".into(),
+            owner_source_ids: BTreeSet::new(),
+            owner_document_source_ids: BTreeSet::new(),
+            relevant_source_ids: BTreeSet::new(),
+        });
+        run(&mut index, &[]);
+        index
+            .evidence
+            .values()
+            .filter_map(|row| match &row.feature {
+                EvidenceFeature::LiteralField {
+                    literal, subject, ..
+                } if subject == &me => Some(literal.clone()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    // One document of a relative who shares only the surname.
+    assert!(build(&[("letter", "Suresh Rao")], &[]).is_empty());
+    // The owner's full name on one document is enough.
+    assert_eq!(
+        build(&[("passport", "Asha Rao")], &[]),
+        BTreeSet::from(["Asha Rao".to_string()])
+    );
+    // Three documents of one unrelated name lead without a name match...
+    let spouse = [
+        ("a", "Vikram Shah"),
+        ("b", "Vikram Shah"),
+        ("c", "Vikram Shah"),
+    ];
+    assert_eq!(
+        build(&spouse, &[]),
+        BTreeSet::from(["Vikram Shah".to_string()])
+    );
+    // ...unless the user assigned or rejected any one of them.
+    assert!(build(&spouse, &["d1"]).is_empty());
 }

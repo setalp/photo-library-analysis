@@ -44,8 +44,11 @@ struct Request: Decodable {
     let maxTokens: Int
     let traceTokens: Bool?
     let reasoning: Reasoning?
+    /// Optional region of the oriented image to show the model instead of the
+    /// whole photo: normalized [x, y, width, height] from the top-left corner.
+    let crop: [Double]?
     enum CodingKeys: String, CodingKey {
-        case id, prompt, image, schema, reasoning
+        case id, prompt, image, schema, reasoning, crop
         case maxTokens = "max_tokens"
         case traceTokens = "trace_tokens"
     }
@@ -162,6 +165,7 @@ func emit(_ object: [String: Any]) throws {
                             Request.sampledReasoningProfile,
                         ] : [],
                     "reasoning_template_sha256": templateDigest,
+                    "image_crop": true,
                 ])
                 while let line = readLine() {
                     var requestID = "unknown"

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -307,6 +307,12 @@ impl Worker {
                 vec![value]
             };
         for request in requests {
+            if request.get("crop").is_some_and(|crop| !crop.is_null()) {
+                ensure!(
+                    self.ready["image_crop"] == true,
+                    "Worker cannot crop request images"
+                );
+            }
             if let Some(reasoning) = request.get("reasoning") {
                 ensure!(
                     self.ready["reasoning_profiles"]
@@ -318,6 +324,16 @@ impl Worker {
             }
         }
         Ok(())
+    }
+    /// The pinned thinking capability for text-only requests, when this worker
+    /// advertises it. Callers must be ready to repeat the request without it.
+    pub(crate) fn reasoning(&self, profile: &str, max_tokens: usize) -> Option<Value> {
+        let template = self.ready["reasoning_template_sha256"].as_str()?;
+        self.ready["reasoning_profiles"]
+            .as_array()?
+            .iter()
+            .any(|p| p == profile)
+            .then(|| json!({"profile":profile,"max_tokens":max_tokens,"template_sha256":template}))
     }
     pub fn is_alive(&mut self) -> Result<bool> {
         Ok(self.healthy && self.child.try_wait()?.is_none())

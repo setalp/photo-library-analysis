@@ -485,9 +485,36 @@ pub fn validate(body: &Value, context: &Value) -> Result<Grounded> {
                 contains_literal(&text, &subject) && contains_literal(&text, &value)
             })
         };
+        // Guess-first policy: a holder named elsewhere on the same document
+        // (an ID card's name line) may own its other fields. Only a subject
+        // absent from every text region of this source is removed.
+        // A name split across lines (surname and given names on separate rows)
+        // still counts when every word of it appears somewhere on the source.
+        let source_words: BTreeSet<String> = texts
+            .values()
+            .flat_map(|text| {
+                normalized(text)
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let subject_words: Vec<&str> = subject
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 2)
+            .collect();
+        let subject_in_source = contains_literal(&quote, &subject)
+            || texts.values().any(|text| contains_literal(&normalized(text), &subject))
+            || (!subject_words.is_empty()
+                && subject_words.iter().all(|w| source_words.contains(*w)));
         if row.subject != "unspecified" && !subject_in_same_region {
-            warnings.push("Unsupported documentary subject link removed; the literal field is retained with subject unspecified".into());
-            row.subject="unspecified".into();
+            if subject_in_source {
+                warnings.push("Documentary subject is named in another region of this source; the link is a likely reading, not a printed one".into());
+            } else {
+                warnings.push("Unsupported documentary subject link removed; the literal field is retained with subject unspecified".into());
+                row.subject="unspecified".into();
+            }
         }
         if let Some(reason) = reason {
             rejected_fields.push(json!({"field":row,"reason":reason}));
@@ -498,6 +525,10 @@ pub fn validate(body: &Value, context: &Value) -> Result<Grounded> {
             let printed_label=quote.strip_prefix(label).is_some_and(|tail|tail.trim_start().starts_with([':', '：', 'ः']));
             if row.role!="unlabeled text" && !label.is_empty() && printed_label {
                 field_role_status.push("literal_printed_label".into());
+            } else if row.role != "unlabeled text" && !label.is_empty() {
+                // The model's reading of what an unlabelled value is ("date of
+                // birth", "holder name") is kept as a guess, marked as such.
+                field_role_status.push("model_inferred_label".into());
             } else {
                 row.role = "unlabeled text".into();
                 field_role_status.push("no_literal_field_label".into());

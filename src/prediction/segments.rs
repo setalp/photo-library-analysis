@@ -34,10 +34,30 @@ pub fn reconcile_sources(
                 .collect()
         })
         .collect();
+    // A saved segment with exactly this row's evidence is the same segment.
+    // Without this, rows of one question that share sources (an observed visit
+    // and a guessed role at the same place) would be re-identified on every
+    // derivation and the dossier revision would never settle.
+    let mut taken = BTreeSet::new();
+    let exact: Vec<Option<usize>> = observed
+        .iter()
+        .map(|(_, evidence, sources)| {
+            let found = previous.iter().enumerate().position(|(i, p)| {
+                !taken.contains(&i) && p.evidence_ids == *evidence && p.source_ids == *sources
+            });
+            taken.extend(found);
+            found
+        })
+        .collect();
     observed
         .iter()
         .enumerate()
         .map(|(i, (period, evidence, sources))| {
+            if let Some(old) = exact[i] {
+                let mut segment = previous[old].clone();
+                segment.observed = period.clone();
+                return Ok(segment);
+            }
             let matches = &overlaps[i];
             if let [old] = matches.as_slice()
                 && overlaps.iter().filter(|rows| rows.contains(old)).count() == 1

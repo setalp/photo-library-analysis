@@ -93,6 +93,14 @@ pub fn run(
         false,
         &mut progress,
     )?;
+    // A short left/right question on crops of the owner with each named person.
+    // Its guesses lead the relationship rows; saved answers are reused.
+    let pair_scenes = if components.comparison {
+        let index = publication::derive(store)?.0;
+        super::pair_scene::run(store, &index, inference, model, &mut progress)
+    } else {
+        json!({"state":"skipped"})
+    };
     // Both results own full source metadata. End their scopes before another
     // derive/model operation; last use alone does not release their allocations.
     let mut comparisons = {
@@ -112,7 +120,7 @@ pub fn run(
     };
     publication::export(store)?;
     let mut passes = vec![
-        json!({"enrichment":enrichment_status,"relationship_scenes":relationship_scenes,"comparison":comparisons}),
+        json!({"enrichment":enrichment_status,"relationship_scenes":relationship_scenes,"pair_scenes":pair_scenes,"comparison":comparisons}),
     ];
     let initial_basis = publication::derive(store)?.1.basis_hash;
     jobs::checkpoint(store, "initial-publication", &initial_basis, true, None)?;
@@ -261,6 +269,25 @@ pub fn run(
     } else {
         json!({"state":"disabled_by_frozen_evaluation","reason":"Evaluation component switch; ordinary runs enable all components"})
     };
+    // Last model call: a readable profile written from the final findings.
+    let narrative = if discovery_finished && components.comparison {
+        progress(Progress {
+            stage: "Writing your profile".into(),
+            completed: 0,
+            total: 1,
+            reused: 0,
+            failed: 0,
+            elapsed_seconds: 0.0,
+        });
+        let dossier = publication::derive(store)?.1;
+        super::narrative::run(store, &dossier, inference, model)
+    } else {
+        json!({"state":"skipped"})
+    };
+    // Reported on the final pass; never a pass of its own.
+    if let Some(last) = passes.last_mut() {
+        last["narrative"] = narrative;
+    }
     let mut publication = publication::export(store)?;
     // Map work has an independent cumulative allowance and can never block
     // publication of text conclusions. Its CLI writes publication checkpoints.

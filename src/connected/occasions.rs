@@ -23,7 +23,7 @@ pub(crate) fn kind(text: &str) -> Option<&'static str> {
 /// being treated as visual evidence or an attributed calendar entry.
 pub(crate) fn caption_event(asset: &crate::model::Asset) -> bool {
     asset.metadata.values.iter().any(|v| {
-        matches!(v.field.as_str(), "title" | "description")
+        matches!(v.field.as_str(), "title" | "description" | "album")
             && v.value.as_str().is_some_and(|text| kind(text).is_some())
     })
 }

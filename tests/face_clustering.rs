@@ -18,6 +18,8 @@ fn face(id: &str, angle: f64) -> Face {
         detection_confidence: 0.99,
         embedding: vec![a.cos(), a.sin()],
         thumbnail: String::new(),
+        pixels: None,
+        sharpness: None,
     }
 }
 fn person(id: &str, angle: f64) -> Person {
@@ -215,4 +217,62 @@ fn person_review_saves_name_merge_and_owner_as_one_undoable_edit() {
     let unchanged = scouting::people(&store).unwrap();
     assert!(unchanged.iter().any(|p| &p.id == c && p.owner));
     assert!(unchanged.iter().any(|p| &p.id == a && p.label.is_none()));
+}
+
+#[test]
+fn blurred_or_tiny_faces_join_one_clear_group_but_never_bridge_two() {
+    // Clear A (0 deg) and D (70 deg) are different people. A poor face at 35 deg
+    // sits between them; average linkage would otherwise chain all three.
+    let mut bridge = face("B", 35.0);
+    bridge.sharpness = Some(5.0);
+    let groups = face_clustering::initial(vec![face("A", 0.0), bridge.clone(), face("D", 70.0)]);
+    assert_eq!(
+        groups.len(),
+        2,
+        "an unreliable face must not merge clear groups"
+    );
+    let group_of = |id: &str| groups.iter().position(|g| g.iter().any(|f| f.id == id));
+    assert_ne!(group_of("A"), group_of("D"));
+    // Without the quality flag the same three faces chain into one group.
+    let chained = face_clustering::initial(vec![face("A", 0.0), face("B", 35.0), face("D", 70.0)]);
+    assert_eq!(chained.len(), 1);
+    // The same poor face next to a clear match joins exactly that group.
+    bridge.embedding = face("X", 10.0).embedding;
+    let groups = face_clustering::initial(vec![face("A", 0.0), bridge, face("D", 150.0)]);
+    assert_eq!(groups.len(), 2);
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.len() == 2 && g.iter().any(|f| f.id == "A"))
+    );
+    // Tiny faces are treated the same way.
+    let mut tiny = face("T", 200.0);
+    tiny.pixels = Some(18.0);
+    assert!(tiny.low_quality() && !face("A", 0.0).low_quality());
+}
+
+#[test]
+fn poor_faces_do_not_bridge_groups_on_regrouping_and_several_can_join_one_group() {
+    let poor = |id: &str, angle: f64| {
+        let mut f = face(id, angle);
+        f.sharpness = Some(5.0);
+        f
+    };
+    // Two poor faces of the same person both join the clear group.
+    let groups = face_clustering::initial(vec![
+        face("A", 0.0),
+        poor("B", 8.0),
+        poor("C", 12.0),
+        face("D", 150.0),
+    ]);
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().any(|g| g.len() == 3));
+    // A group that took in a poor face is compared by its clear faces only, so
+    // the automatic regroup cannot merge it with a different clear person.
+    let mut joined = person("A", 0.0);
+    joined.faces.push(poor("B", 35.0));
+    assert!(face_clustering::plan(&[joined.clone(), person("D", 70.0)]).is_empty());
+    assert!(!face_clustering::accepts(&joined.faces, &[face("D", 70.0)]));
+    // Clear faces still merge as before.
+    assert_eq!(face_clustering::plan(&[joined, person("E", 20.0)]).len(), 1);
 }

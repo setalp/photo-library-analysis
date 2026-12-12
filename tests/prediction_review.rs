@@ -539,3 +539,44 @@ fn documentary_assignment_resolves_hidden_endpoints_and_reassigns_exclusively() 
     assert_eq!(historical.reader, original.reader);
     assert!(assigned_holders(&historical.dossier).is_empty());
 }
+
+#[test]
+fn saved_narrative_is_published_only_while_it_matches_the_findings() {
+    use library_atlas::prediction::narrative;
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    seed(&store, 2);
+    let (_, dossier) = publication::derive(&store).unwrap();
+    assert!(dossier.narrative.is_none());
+    let lines = narrative::findings(&dossier);
+    assert!(!lines.is_empty());
+    narrative::save(
+        &store,
+        &lines,
+        vec!["You probably know this person well.".into()],
+    )
+    .unwrap();
+    let (_, with) = publication::derive(&store).unwrap();
+    assert_eq!(
+        with.narrative.as_ref().unwrap().paragraphs,
+        vec!["You probably know this person well."]
+    );
+    assert_ne!(with.basis_hash, dossier.basis_hash);
+    assert_eq!(with.summary.len(), dossier.summary.len());
+    publication::export(&store).unwrap();
+    assert!(
+        publication::load(&store, None)
+            .unwrap()
+            .dossier
+            .narrative
+            .is_some()
+    );
+    // Text written from other findings is stale and is not shown.
+    narrative::save(
+        &store,
+        &["[places] something else".to_string()],
+        vec!["Old.".into()],
+    )
+    .unwrap();
+    assert!(publication::derive(&store).unwrap().1.narrative.is_none());
+}

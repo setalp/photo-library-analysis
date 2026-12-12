@@ -366,6 +366,7 @@ pub fn apply_bindings(store: &Store, index: &mut EvidenceIndex) -> Result<()> {
     let rows = history(store)?;
     let events = active(&rows);
     let latest_links = latest_document_links(&events);
+    let mut settled = BTreeSet::new();
     for event in events {
         // An unresolved replacement must never silently revive an earlier assignment.
         if let Edit::LinkSubject { document, .. } = &event.request.edit
@@ -380,7 +381,23 @@ pub fn apply_bindings(store: &Store, index: &mut EvidenceIndex) -> Result<()> {
             Edit::Rename { entity, label } => {
                 index.entities.get_mut(entity).unwrap().display_label = label.clone();
             }
+            // Rejecting a finding that pairs a document holder with a person
+            // rejects that pairing for the owner guess too.
+            Edit::Reject { .. }
+                if entities.len() == 2
+                    && entities
+                        .iter()
+                        .any(|e| e.origin == EntityOrigin::FaceCluster) =>
+            {
+                let holders: Vec<_> = entities
+                    .iter()
+                    .filter(|e| e.origin == EntityOrigin::Documentary)
+                    .map(|e| e.subject.id.clone())
+                    .collect();
+                settled.extend(holders);
+            }
             Edit::LinkSubject { document, person } => {
+                settled.insert(document.clone());
                 let from = entities
                     .iter()
                     .find(|e| e.subject.id == *document)
@@ -429,6 +446,7 @@ pub fn apply_bindings(store: &Store, index: &mut EvidenceIndex) -> Result<()> {
             _ => {}
         }
     }
+    index.settled_holders = settled;
     Ok(())
 }
 /// Late provider entities (animals/sites) have display names without creating

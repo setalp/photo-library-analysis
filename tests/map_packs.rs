@@ -375,6 +375,8 @@ fn geographic_lookup_retries_a_restored_pack_without_changing_its_pin() {
     let store = Store::open(&tmp.path().join("run")).unwrap();
     let mut index = EvidenceIndex {
         scope: None,
+        appearances: Default::default(),
+        settled_holders: Default::default(),
         schema_version: "dossier-evidence-index-v1".into(),
         revision: String::new(),
         entities: BTreeMap::new(),

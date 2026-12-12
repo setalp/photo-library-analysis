@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod scout_selection;
+pub(crate) use scout_selection::{ALWAYS_READ_DOCUMENTS, named_document};
 use scout_selection::{Events, FACE_DAY_LIMIT};
 
 const BOOTSTRAP_VERSION: &str = "atlas-native-bootstrap-4";

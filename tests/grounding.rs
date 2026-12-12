@@ -29,13 +29,34 @@ fn literal_document_subject_and_date_keep_their_evidence_role() {
 }
 
 #[test]
-fn combining_unrelated_ocr_rows_does_not_create_a_subject_link() {
+fn a_holder_named_elsewhere_on_the_document_keeps_its_fields_as_a_likely_reading() {
     let context = json!({"faces":[],"ocr":[{"id":"T1","text":"Guest: Alex River"},{"id":"T2","text":"Payment due: 25 April"}]});
     let mut body = document();
     body["documentary"][0] = json!({"subject":"Alex River","role":"Payment due","value":"25 April","quote":null,"ocr_ids":["T1","T2"]});
     let grounded = grounding::validate(&body, &context).unwrap();
-    assert_eq!(grounded.observation.documentary[0].subject, "unspecified");
+    // Guess-first: the name is printed on this source, so the link is kept and flagged.
+    assert_eq!(grounded.observation.documentary[0].subject, "Alex River");
     assert_eq!(grounded.observation.documentary[0].value, "25 April");
+    assert!(
+        grounded
+            .warnings
+            .iter()
+            .any(|w| w.contains("likely reading"))
+    );
+    // A subject printed nowhere on the source is still removed.
+    body["documentary"][0]["subject"] = json!("Jordan Lake");
+    let grounded = grounding::validate(&body, &context).unwrap();
+    assert_eq!(grounded.observation.documentary[0].subject, "unspecified");
+}
+#[test]
+fn a_model_supplied_label_for_an_unlabelled_value_is_kept_and_marked_inferred() {
+    let context = json!({"faces":[],"ocr":[{"id":"T1","text":"Alex River"},{"id":"T2","text":"14 March 1990"}]});
+    let mut body = document();
+    body["documentary"][0] = json!({"subject":"Alex River","role":"date of birth","value":"14 March 1990","quote":null,"ocr_ids":["T2"]});
+    let grounded = grounding::validate(&body, &context).unwrap();
+    assert_eq!(grounded.observation.documentary[0].role, "date of birth");
+    assert_eq!(grounded.observation.documentary[0].subject, "Alex River");
+    assert_eq!(grounded.field_role_status, ["model_inferred_label"]);
 }
 #[test]
 fn invented_names_dates_citations_and_geometry_do_not_become_source_facts() {
@@ -154,6 +175,8 @@ fn short_model_face_references_resolve_only_through_the_native_map() {
         detection_confidence: 0.99,
         embedding: vec![],
         thumbnail: String::new(),
+        pixels: None,
+        sharpness: None,
     };
     let ctx = grounding::context(&[face], &json!({"ocr":[]}));
     let prompt = grounding::prompt(&ctx).unwrap();

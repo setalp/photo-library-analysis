@@ -52,11 +52,16 @@ def download(url, output, expected, max_bytes):
     if output.exists() and sha(output) == expected:
         return output
     partial = output.with_name(output.name + '.partial')
+    if partial.exists() and sha(partial) == expected:
+        partial.replace(output)
+        return output
     offset = partial.stat().st_size if partial.exists() else 0
     request = urllib.request.Request(url, headers={'Range': 'bytes=%d-' % offset} if offset else {})
     with urllib.request.urlopen(request, timeout=60) as response:
         append = offset and response.status == 206
         total = offset if append else 0
+        length = response.headers.get('Content-Length')
+        wanted = total + int(length) if length and length.isdigit() else None
         with partial.open('ab' if append else 'wb') as f:
             while True:
                 chunk = response.read(128 * 1024)
@@ -66,7 +71,12 @@ def download(url, output, expected, max_bytes):
                 if total > max_bytes:
                     raise ValueError('Download exceeded its declared ceiling')
                 f.write(chunk)
+    if wanted is not None and total < wanted:
+        # The connection closed early: keep the partial so a retry resumes.
+        raise ValueError('Download was interrupted; run the command again to resume.')
     if sha(partial) != expected:
+        # A wrong file must not be resumed from on the next attempt.
+        partial.unlink()
         raise ValueError('Public asset hash mismatch; the pinned release is unavailable. '
                          'Install a previously verified local pack or update the catalog explicitly.')
     partial.replace(output)

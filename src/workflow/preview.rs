@@ -78,6 +78,7 @@ pub(crate) fn run(
         )?;
         crate::animals::scene::context(store, source, &mut context)?;
         super::add_document_clues(&mut context, clues.get(source));
+        super::add_owner_context(&mut context, Some(asset));
         let context_body = context.to_string();
         let job = digest(format!("{PHASE}/{source}/{version}/{context_body}").as_bytes());
         let state: Option<String> = store

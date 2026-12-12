@@ -58,6 +58,8 @@ fn statement(source: &str, predicate: Predicate) -> EvidenceRecord {
 fn fixture(rows: Vec<EvidenceRecord>) -> (EvidenceIndex, Prediction) {
     let mut index = EvidenceIndex {
         scope: None,
+        appearances: Default::default(),
+        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: "fixture".into(),
         entities: BTreeMap::new(),
@@ -79,7 +81,7 @@ fn leading(p: &Prediction) -> BTreeSet<Predicate> {
 }
 
 #[test]
-fn generic_context_cannot_establish_roles_even_when_a_model_says_supported() {
+fn copresence_nominates_guessable_roles_and_the_model_preference_selects_one() {
     let (index, mut p) = fixture(vec![
         context("home", ContextFeature::Copresence),
         context("home", ContextFeature::DomesticRoutine),
@@ -89,52 +91,12 @@ fn generic_context_cannot_establish_roles_even_when_a_model_says_supported() {
         context("office", ContextFeature::ProfessionalInteraction),
         context("school", ContextFeature::EducationalInteraction),
     ]);
-    assert_eq!(
-        p.candidates.len(),
-        1,
-        "Generic context must not populate role alternatives"
-    );
-    // A historical/arbitrary packet can still contain those roles. Neither its
-    // positive model label nor duplicate contextual features may promote them.
-    for predicate in [
-        Predicate::PartnerOf,
-        Predicate::RelativeOf,
-        Predicate::HouseholdConnection,
-        Predicate::FriendOf,
-        Predicate::ColleagueOf,
-        Predicate::SchoolConnection,
-    ] {
-        let mut legacy = p.candidates[0].clone();
-        legacy.id = format!("legacy-{predicate:?}");
-        legacy.predicate = predicate;
-        legacy.support = index
-            .evidence
-            .values()
-            .filter(|row| {
-                let EvidenceFeature::Context { feature, .. } = &row.feature else {
-                    return false;
-                };
-                match predicate {
-                    Predicate::FriendOf => matches!(
-                        feature,
-                        ContextFeature::DomesticRoutine
-                            | ContextFeature::PairedTravel
-                            | ContextFeature::SocialInteraction
-                    ),
-                    Predicate::ColleagueOf => *feature == ContextFeature::ProfessionalInteraction,
-                    Predicate::SchoolConnection => {
-                        *feature == ContextFeature::EducationalInteraction
-                    }
-                    _ => matches!(
-                        feature,
-                        ContextFeature::DomesticRoutine | ContextFeature::PairedTravel
-                    ),
-                }
-            })
-            .map(|row| row.id.clone())
-            .collect();
-        p.candidates.push(legacy);
-    }
+    // Guess-first policy: the anchor plus partner, both parent directions,
+    // sibling, relative, friend and colleague compete.
+    assert_eq!(p.candidates.len(), 8);
+    // Photo-only roles are guessed from pair photos, not the text comparison.
+    assert!(comparison::packets(&index, &p).unwrap().is_empty());
+    // Rules alone never promote a role, even when labelled supported.
     for c in &mut p.candidates {
         c.assessment = Assessment::Supported;
         c.assessment_method = "hypothesis-comparison-v1".into();
@@ -146,13 +108,21 @@ fn generic_context_cannot_establish_roles_even_when_a_model_says_supported() {
     );
     assert_eq!(p.wording, "Observed connection");
     assert!(p.detail.contains("2 independent source groups"));
-    assert!(p.detail.contains("relationship is not established"));
-    assert!(comparison::packets(&index, &p).unwrap().is_empty());
+    // The current comparison's preferred role becomes the published guess.
+    for c in &mut p.candidates {
+        c.assessment = Assessment::Plausible;
+        c.assessment_method = "hypothesis-comparison-v7".into();
+        c.model_preference = Some(c.predicate == Predicate::PartnerOf);
+    }
+    relationships::rank(&mut p, &index.evidence).unwrap();
+    assert_eq!(leading(&p), BTreeSet::from([Predicate::PartnerOf]));
+    assert_eq!(p.wording, "Possible partner");
+    assert!(p.detail.contains("possibility"));
     p.validate(&index.evidence).unwrap();
 }
 
 #[test]
-fn repeated_generic_social_context_stays_observational() {
+fn repeated_copresence_stays_observational_without_a_text_question() {
     let (index, mut p) = fixture(
         (0..8)
             .flat_map(|n| {
@@ -169,6 +139,7 @@ fn repeated_generic_social_context_stays_observational() {
         BTreeSet::from([Predicate::UnresolvedConnection])
     );
     assert!(p.detail.contains("8 independent source groups"));
+    // With no stated role there is nothing for the text comparison to weigh.
     assert!(comparison::packets(&index, &p).unwrap().is_empty());
 }
 
@@ -397,4 +368,152 @@ fn owner_named_scope_filters_before_context_neighbor_caps_and_comparison_dispatc
             .is_empty()
     );
     assert!(comparison::packets(&index, &original).unwrap().is_empty());
+}
+
+fn guess_fixture(name: Option<&str>, photos_b: &[&str]) -> (EvidenceIndex, Vec<Prediction>) {
+    let (mut index, prediction) = fixture(vec![
+        context("s1", ContextFeature::Copresence),
+        context("s2", ContextFeature::Copresence),
+    ]);
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(person("a")),
+        named_subject_ids: BTreeSet::from(["b".to_string()]),
+        status: "fixture".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    index.appearances = BTreeMap::from([
+        ("a".to_string(), set(&["s1", "s2", "s3", "s4", "s5"])),
+        ("b".to_string(), set(photos_b)),
+        ("c".to_string(), set(&["s5"])),
+    ]);
+    if let Some(name) = name {
+        index.entities.insert(
+            "b".into(),
+            DossierEntity {
+                subject: person("b"),
+                entity_revision: "fixture".into(),
+                display_label: name.into(),
+                aliases: vec![],
+                origin: EntityOrigin::FaceCluster,
+                owner: false,
+                source_subject_links: BTreeSet::new(),
+                thumbnail_source: None,
+                distinct_days: 0,
+                coverage: BTreeMap::new(),
+            },
+        );
+    }
+    (index, vec![prediction])
+}
+
+#[test]
+fn without_a_model_choice_a_kinship_name_gives_the_guess_and_its_direction() {
+    let (index, mut p) = guess_fixture(Some("Mom"), &["s1", "s2"]);
+    assert_eq!(
+        leading(&p[0]),
+        BTreeSet::from([Predicate::UnresolvedConnection])
+    );
+    relationships::guess_from_library(&index, &mut p).unwrap();
+    let lead: Vec<_> = p[0].candidates.iter().filter(|c| c.leading).collect();
+    assert_eq!(lead.len(), 1);
+    assert_eq!(lead[0].predicate, Predicate::ParentOf);
+    // The named person is the parent of the owner, not the reverse.
+    assert_eq!(lead[0].subject, person("b"));
+    assert_eq!(lead[0].assessment_method, relationships::LIBRARY_PRIOR);
+    assert_eq!(p[0].wording, "Possible parent");
+    assert!(p[0].detail.contains("rough guess"));
+    p[0].validate(&index.evidence).unwrap();
+}
+
+#[test]
+fn without_a_name_cue_library_counts_give_a_default_guess_and_a_model_choice_wins() {
+    let (index, mut p) = guess_fixture(None, &["s1", "s2"]);
+    relationships::guess_from_library(&index, &mut p).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::FriendOf]));
+    assert_eq!(p[0].wording, "Possible friend");
+    // A role the current comparison preferred is never replaced by the rule.
+    let (index, mut p) = guess_fixture(Some("Mom"), &["s1", "s2"]);
+    for c in &mut p[0].candidates {
+        c.assessment = Assessment::Plausible;
+        c.assessment_method = "hypothesis-comparison-v7".into();
+        c.model_preference = Some(c.predicate == Predicate::SiblingOf);
+    }
+    relationships::rank(&mut p[0], &index.evidence).unwrap();
+    relationships::guess_from_library(&index, &mut p).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::SiblingOf]));
+}
+
+#[test]
+fn a_pair_photo_guess_leads_with_its_direction_and_ordinary_names_carry_no_role() {
+    let verdict = |predicate, other_is_parent| {
+        BTreeMap::from([(
+            "b".to_string(),
+            pair_scene::Verdict {
+                predicate,
+                other_is_parent,
+            },
+        )])
+    };
+    // "Anna" and "Son" are names, not roles: the photos decide.
+    for name in [
+        "Anna",
+        "Min Son",
+        "Nana Patel",
+        "John's wife",
+        "Sam\u{2019}s mom",
+        "Father John",
+        "Business Partner",
+        "Dad's friend Bob",
+    ] {
+        let (index, mut p) = guess_fixture(Some(name), &["s1", "s2"]);
+        relationships::guess_from_pair_scenes(
+            &index,
+            &mut p,
+            &verdict(Predicate::PartnerOf, false),
+        )
+        .unwrap();
+        assert_eq!(
+            leading(&p[0]),
+            BTreeSet::from([Predicate::PartnerOf]),
+            "{name}"
+        );
+    }
+    // The owner is the parent when the named person is the child.
+    let (index, mut p) = guess_fixture(None, &["s1", "s2"]);
+    relationships::guess_from_pair_scenes(&index, &mut p, &verdict(Predicate::ParentOf, false))
+        .unwrap();
+    let lead: Vec<_> = p[0].candidates.iter().filter(|c| c.leading).collect();
+    assert_eq!(lead.len(), 1);
+    assert_eq!(
+        (lead[0].predicate, &lead[0].subject),
+        (Predicate::ParentOf, &person("a"))
+    );
+    assert_eq!(lead[0].assessment_method, relationships::PAIR_SCENE);
+    p[0].validate(&index.evidence).unwrap();
+    // The later library rule keeps the photo guess.
+    relationships::guess_from_library(&index, &mut p).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::ParentOf]));
+    // A role word in the reviewed name still outranks the photos.
+    let (index, mut p) = guess_fixture(Some("Mom"), &["s1", "s2"]);
+    relationships::guess_from_pair_scenes(&index, &mut p, &verdict(Predicate::FriendOf, false))
+        .unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::ParentOf]));
+    for name in ["My Mom", "Mom Jane", "mum"] {
+        let (index, mut p) = guess_fixture(Some(name), &["s1", "s2"]);
+        relationships::guess_from_pair_scenes(&index, &mut p, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            leading(&p[0]),
+            BTreeSet::from([Predicate::ParentOf]),
+            "{name}"
+        );
+    }
+    // No verdict and no name cue changes nothing.
+    let (index, mut p) = guess_fixture(None, &["s1", "s2"]);
+    let before = leading(&p[0]);
+    relationships::guess_from_pair_scenes(&index, &mut p, &BTreeMap::new()).unwrap();
+    assert_eq!(leading(&p[0]), before);
 }

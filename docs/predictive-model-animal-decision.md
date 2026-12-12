@@ -538,7 +538,7 @@ source/native parity on identical prepared RGB224 rasters has minimum
 cosine0.999999935 and maximum component error2.38e-7. This is conversion parity,
 not identity quality.
 
-Full-source crop parity remains unverified: the2000-pixel scout decode, tight
+Full-source crop parity remains unverified: the 3000-pixel scout decode, tight
 region/integer expansion, interpolation and color handling must be compared on
 identical oriented/non-square crops. The existing eight-orientation smoke checks
 geometry and zero detection; it does not close this empirical boundary. Do not

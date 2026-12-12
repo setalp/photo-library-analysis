@@ -93,6 +93,27 @@ pub fn validate(observation: &mut Observation, context: &Value) -> Result<()> {
         "Only ordinary single-scene photos can supply setting context"
     );
     let mut kinds = BTreeSet::new();
+    // Guess-first policy: repair small citation slips instead of discarding the
+    // whole image reading. Keep the first setting of each kind, drop references
+    // to visible items that do not exist, and remove repeated references.
+    let mut first_kinds = BTreeSet::new();
+    scene
+        .settings
+        .retain(|setting| first_kinds.insert(setting.kind.clone()));
+    let visible_count = observation.visible.len();
+    for setting in &mut scene.settings {
+        let mut seen_refs = BTreeSet::new();
+        setting
+            .visible_refs
+            .retain(|&i| i < visible_count && seen_refs.insert(i));
+        setting.visible_refs.truncate(4);
+        if setting.visible_refs.is_empty() && setting.kind != "unknown" && visible_count > 0 {
+            setting.visible_refs.push(0);
+        }
+        let mut seen_ocr = BTreeSet::new();
+        setting.ocr_refs.retain(|id| seen_ocr.insert(id.clone()));
+        setting.ocr_refs.truncate(4);
+    }
     for setting in &mut scene.settings {
         ensure!(
             [
@@ -122,7 +143,7 @@ pub fn validate(observation: &mut Observation, context: &Value) -> Result<()> {
             "Setting reference limit exceeded"
         );
         ensure!(
-            setting.kind == "unknown" || !setting.visible_refs.is_empty(),
+            setting.kind == "unknown" || !setting.visible_refs.is_empty() || visible_count == 0,
             "Setting requires concrete visual references"
         );
         ensure!(

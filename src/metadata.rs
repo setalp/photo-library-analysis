@@ -170,7 +170,73 @@ pub fn sidecar(value: &Value, source: &str) -> Metadata {
             result.add(source, key, v.clone());
         }
     }
+    // Google's own people tags: names the library owner already assigned.
+    for name in value["people"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.chars().count() <= 80)
+        .take(16)
+    {
+        result.add(source, "people_tag", json!(name));
+    }
     result
+}
+
+/// The user-named album a Takeout member was exported from. Google's automatic
+/// year folders and the export roots are not albums.
+pub fn album(member: &str) -> Option<String> {
+    let mut parts = member.rsplit('/');
+    parts.next()?;
+    let folder = parts.next()?.trim();
+    let lower = folder.to_lowercase();
+    let generic = lower.starts_with("photos from ")
+        || matches!(
+            lower.as_str(),
+            "" | "takeout"
+                | "google photos"
+                | "google fotos"
+                | "archive"
+                | "bin"
+                | "trash"
+                | "untitled"
+                | "failed videos"
+        )
+        || lower.starts_with("untitled(");
+    (!generic && folder.chars().count() <= 120).then(|| folder.to_string())
+}
+
+/// Owner-written context for one photo: albums, caption and people tags.
+/// These are guesses' raw material, not verified facts about the image.
+pub fn owner_context(asset: &crate::model::Asset) -> Value {
+    let pick = |fields: &[&str], limit: usize| {
+        let mut out: Vec<String> = vec![];
+        for value in &asset.metadata.values {
+            if fields.contains(&value.field.as_str())
+                && let Some(text) = value.value.as_str().map(str::trim)
+                && !text.is_empty()
+                && !out.iter().any(|old| old == text)
+            {
+                out.push(text.chars().take(160).collect());
+            }
+        }
+        out.truncate(limit);
+        out
+    };
+    let mut context = serde_json::Map::new();
+    for (key, fields, limit) in [
+        ("albums", &["album"][..], 3),
+        ("captions", &["description"][..], 2),
+        ("people_tags", &["people_tag"][..], 8),
+    ] {
+        let values = pick(fields, limit);
+        if !values.is_empty() {
+            context.insert(key.into(), json!(values));
+        }
+    }
+    Value::Object(context)
 }
 
 pub fn valid_gps(lat: f64, lon: f64) -> bool {
@@ -305,4 +371,50 @@ pub fn resolve(asset: &mut Asset) {
         "unknown"
     }
     .into();
+}
+
+#[cfg(test)]
+mod owner_context_tests {
+    use super::*;
+
+    #[test]
+    fn user_albums_are_kept_and_automatic_folders_are_not() {
+        assert_eq!(
+            album("Takeout/Google Photos/Goa trip 2019/IMG_1.jpg").as_deref(),
+            Some("Goa trip 2019")
+        );
+        for member in [
+            "Takeout/Google Photos/Photos from 2019/IMG_1.jpg",
+            "Takeout/Google Photos/IMG_1.jpg",
+            "Takeout/Google Photos/Untitled(3)/IMG_1.jpg",
+            "IMG_1.jpg",
+        ] {
+            assert_eq!(album(member), None, "{member}");
+        }
+    }
+
+    #[test]
+    fn sidecar_people_tags_and_albums_form_the_owner_context() {
+        let mut metadata = sidecar(
+            &json!({"description":"Mum's 60th","people":[{"name":"Asha"},{"name":" "},{"name":"Ravi"}]}),
+            "takeout:fixture",
+        );
+        metadata.add("takeout-path:fixture", "album", "Family 2020");
+        let asset = crate::model::Asset {
+            id: "A".into(),
+            kind: "still".into(),
+            copies: vec![],
+            metadata,
+            capture_day: None,
+            capture_utc: None,
+            date_conflict: false,
+            gps: None,
+            gps_conflict: false,
+            origin: "unknown".into(),
+        };
+        assert_eq!(
+            owner_context(&asset),
+            json!({"albums":["Family 2020"],"captions":["Mum's 60th"],"people_tags":["Asha","Ravi"]})
+        );
+    }
 }
