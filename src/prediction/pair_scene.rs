@@ -51,7 +51,8 @@ const RELATIONS: [&str; 8] = [
     "unclear",
 ];
 const PROMPT: &str = "This photo was cropped around two people from one person's photo library: \
-the person nearest the LEFT edge and the person nearest the RIGHT edge. Ignore anyone else. \
+the person nearest the LEFT edge and the person nearest the RIGHT edge. Their faces are outlined \
+in yellow and tagged L and R. Ignore anyone else. \
 Never identify anyone from memory or give names.\n\
 For each of the two, estimate the visible life stage. Say which of the two looks older, or \
 similar_age when they look within about ten years of each other. Describe in a few words how \
@@ -88,6 +89,8 @@ struct Target {
     input: String,
     crop: [f64; 4],
     owner_left: bool,
+    /// Face boxes of the left and right person, in whole-image coordinates.
+    marks: [[f64; 4]; 2],
 }
 
 /// The role guessed for one named person, from the owner's side.
@@ -98,13 +101,27 @@ pub struct Verdict {
     pub other_is_parent: bool,
 }
 
+/// A usable face box: four finite numbers, positive size, starting inside
+/// the photo. Anything else would be refused as an image mark by the worker.
 fn boxed(face: &Face) -> bool {
-    face.box_normalized.len() == 4 && face.box_normalized.iter().all(|n| n.is_finite())
+    let b = &face.box_normalized;
+    b.len() == 4
+        && b.iter().all(|n| n.is_finite())
+        && b[2] > 0.0
+        && b[3] > 0.0
+        && (0.0..1.0).contains(&b[0])
+        && (0.0..1.0).contains(&b[1])
 }
 
 /// Only called on faces that passed `boxed`.
 fn centre(face: &Face) -> f64 {
     face.box_normalized[0] + face.box_normalized[2] / 2.0
+}
+
+/// Only called on faces that passed `boxed`.
+fn face_box(face: &Face) -> [f64; 4] {
+    let b = &face.box_normalized;
+    [b[0], b[1], b[2], b[3]].map(|n| n.clamp(0.0, 1.0))
 }
 
 /// Region bounded by the two faces, with room for hair and upper body.
@@ -189,6 +206,14 @@ fn eligible(store: &Store, index: &EvidenceIndex) -> Result<(Option<SubjectRef>,
                 ]))?,
                 crop,
                 owner_left: centre(mine) < centre(theirs),
+                marks: {
+                    let (left, right) = if centre(mine) < centre(theirs) {
+                        (mine, theirs)
+                    } else {
+                        (theirs, mine)
+                    };
+                    [face_box(left), face_box(right)]
+                },
             });
         }
         out.push((other.clone(), targets));
@@ -196,7 +221,7 @@ fn eligible(store: &Store, index: &EvidenceIndex) -> Result<(Option<SubjectRef>,
     Ok((Some(owner.clone()), out))
 }
 
-fn request(id: &str, image: &Path, crop: [f64; 4]) -> Value {
+fn request(id: &str, image: &Path, crop: [f64; 4], marks: [[f64; 4]; 2]) -> Value {
     let stage: Vec<_> = STAGES.iter().copied().chain(["unclear"]).collect();
     let person = json!({"type":"object","additionalProperties":false,"required":["life_stage"],
         "properties":{"life_stage":{"enum":stage}}});
@@ -206,7 +231,8 @@ fn request(id: &str, image: &Path, crop: [f64; 4]) -> Value {
             "older":{"enum":["left","right","similar_age"]},
             "interaction":{"type":"string","maxLength":120},
             "relationship":{"enum":RELATIONS}}});
-    json!({"id":id,"image":image,"crop":crop,"prompt":PROMPT,"schema":crate::worker::schema_text(&schema),
+    let marks = json!([{"label":"L","box":marks[0]},{"label":"R","box":marks[1]}]);
+    json!({"id":id,"image":image,"crop":crop,"marks":marks,"prompt":PROMPT,"schema":crate::worker::schema_text(&schema),
         "max_tokens":OUTPUT_TOKENS})
 }
 
@@ -341,7 +367,7 @@ pub fn run(
                 }
                 let id = format!("pair-scene-{}", target.input);
                 let raw = worker.as_mut().unwrap().request_bounded(
-                    &request(&id, original.path(), target.crop),
+                    &request(&id, original.path(), target.crop, target.marks),
                     left.min(Duration::from_secs(REQUEST_SECONDS)),
                 )?;
                 accept(target, &id, &raw)
@@ -533,8 +559,9 @@ pub fn decide(rows: &[Row]) -> BTreeMap<String, Verdict> {
 }
 
 /// Named people whose cropped photos put them a generation from the owner
-/// (median life-stage gap of at least `GENERATION_GAP`), from any number of
-/// readings. Used to keep rule guesses from calling them a partner.
+/// (median life-stage gap of at least `GENERATION_GAP`) across at least
+/// `MIN_ANSWERS` readings: one crop no more decides this than a role. Used to
+/// keep rule guesses from calling them a partner.
 pub fn generation_apart(rows: &[Row]) -> BTreeSet<String> {
     let mut gaps = BTreeMap::<&String, Vec<i64>>::new();
     for row in rows {
@@ -545,6 +572,7 @@ pub fn generation_apart(rows: &[Row]) -> BTreeSet<String> {
         }
     }
     gaps.into_iter()
+        .filter(|(_, values)| values.len() >= MIN_ANSWERS)
         .filter(|(_, values)| median(values.clone()).is_some_and(|gap| gap.abs() >= GENERATION_GAP))
         .map(|(other, _)| other.clone())
         .collect()
@@ -778,11 +806,11 @@ mod tests {
         let verdicts = decide(&rows);
         assert_eq!(verdicts["in-law"].predicate, Predicate::RelativeOf);
         assert!(!verdicts["in-law"].other_is_parent);
-        // One reading is enough to mark a generation gap, though not a role.
-        let apart = generation_apart(&[
-            row("toddler", "young_adult", "baby", "owner", "unclear"),
-            row("peer", "young_adult", "young_adult", "similar", "friends"),
-        ]);
+        // A generation gap needs two readings, like a role.
+        let toddler = || row("toddler", "young_adult", "baby", "owner", "unclear");
+        let peer = || row("peer", "young_adult", "young_adult", "similar", "friends");
+        assert!(generation_apart(&[toddler(), peer()]).is_empty());
+        let apart = generation_apart(&[toddler(), toddler(), peer(), peer()]);
         assert_eq!(apart, BTreeSet::from(["toddler".to_string()]));
     }
 
@@ -950,6 +978,7 @@ mod tests {
             input: "i".into(),
             crop: [0.0, 0.0, 1.0, 1.0],
             owner_left: false,
+            marks: [[0.1, 0.1, 0.2, 0.2], [0.6, 0.1, 0.2, 0.2]],
         };
         let raw = json!({"id":"x","body":{"left_person":{"life_stage":"child"},
             "right_person":{"life_stage":"middle_adult"},"older":"right",
@@ -965,7 +994,9 @@ mod tests {
         );
         assert_eq!(row.interaction, "holding hands");
         assert!(accept(&target, "y", &raw).is_err());
-        let request = request("x", Path::new("/tmp/a.jpg"), target.crop);
+        let request = request("x", Path::new("/tmp/a.jpg"), target.crop, target.marks);
         assert_eq!(request["crop"], json!([0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(request["marks"][0]["label"], "L");
+        assert_eq!(request["marks"][1]["box"], json!([0.6, 0.1, 0.2, 0.2]));
     }
 }

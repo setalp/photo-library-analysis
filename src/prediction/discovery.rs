@@ -616,6 +616,7 @@ fn observe(
     let mut context = crate::workflow::image_context(store, &faces, &ocr)?;
     crate::animals::scene::context(store, source, &mut context)?;
     crate::workflow::add_owner_context(&mut context, Some(&asset));
+    crate::workflow::add_capture_context(&mut context, Some(&asset));
     let prompt = crate::workflow::observation_prompt(&context)?;
     let schema = crate::workflow::observation_schema(&context)?;
     let input = job_input(

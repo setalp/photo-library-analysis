@@ -1214,10 +1214,13 @@ fn negative_in_observed_period(
 /// occasions, before "pet" leads over "recurring companion" without a home scene.
 pub const PET_MIN_SPAN_DAYS: i64 = 90;
 pub const PET_MIN_OCCASIONS: usize = 3;
+/// Separate occasions with the animal in a home scene that make it a pet.
+pub const PET_MIN_HOME_OCCASIONS: usize = 2;
 
 /// Household evidence beyond two visits: sightings spread over months on
-/// several separate occasions, or a sighting in a domestic scene. A friend's
-/// dog seen on two visits stays a recurring companion, not "your pet".
+/// several separate occasions, or home scenes on at least two separate
+/// occasions. A friend's dog seen on two visits, or once in their living room,
+/// stays a recurring companion, not "your pet".
 fn household_signal(index: &EvidenceIndex, candidate: &Candidate) -> bool {
     let rows: Vec<_> = candidate
         .support
@@ -1238,17 +1241,23 @@ fn household_signal(index: &EvidenceIndex, candidate: &Candidate) -> bool {
         (Some(first), Some(last)) => (*last - *first).num_days() >= PET_MIN_SPAN_DAYS,
         _ => false,
     };
-    let domestic = index.evidence.values().any(|row| {
-        matches!(
-            &row.feature,
-            EvidenceFeature::Context {
-                feature: ContextFeature::DomesticScene,
-                polarity: Polarity::Positive,
-                ..
-            }
-        ) && row.root_sources.iter().any(|s| sources.contains(s))
-    });
-    domestic || (spread && occasions.len() >= PET_MIN_OCCASIONS)
+    let home_occasions: BTreeSet<_> = index
+        .evidence
+        .values()
+        .filter(|row| {
+            matches!(
+                &row.feature,
+                EvidenceFeature::Context {
+                    feature: ContextFeature::DomesticScene,
+                    polarity: Polarity::Positive,
+                    ..
+                }
+            ) && row.root_sources.iter().any(|s| sources.contains(s))
+        })
+        .flat_map(|row| &row.episode_units)
+        .collect();
+    home_occasions.len() >= PET_MIN_HOME_OCCASIONS
+        || (spread && occasions.len() >= PET_MIN_OCCASIONS)
 }
 
 /// Reapply domain wording after validated comparison ordinals. A comparison can

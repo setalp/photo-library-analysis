@@ -52,8 +52,10 @@ struct Request: Decodable {
     /// Optional region of the oriented image to show the model instead of the
     /// whole photo: normalized [x, y, width, height] from the top-left corner.
     let crop: [Double]?
+    /// Optional outlined, labelled regions drawn on the image before any crop.
+    let marks: [ImageMark]?
     enum CodingKeys: String, CodingKey {
-        case id, prompt, image, schema, reasoning, crop
+        case id, prompt, image, schema, reasoning, crop, marks
         case maxTokens = "max_tokens"
         case traceTokens = "trace_tokens"
     }
@@ -166,6 +168,8 @@ func emit(_ object: [String: Any]) throws {
                     }
                 }
             }
+            jsonWhitespaceTokens =
+                WhitespaceTokenBias.compute(tokenizer: context.tokenizer).tokenIDs
             let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: context.tokenizer)
             let grammarTokenizer = try GrammarTokenizer(
                 vocab: vocabulary.vocab, vocabType: vocabulary.vocabType,
@@ -190,6 +194,7 @@ func emit(_ object: [String: Any]) throws {
                         ] : [],
                     "reasoning_template_sha256": templateDigest,
                     "image_crop": true,
+                    "image_marks": true,
                 ])
                 while let line = readLine() {
                     var requestID = "unknown"

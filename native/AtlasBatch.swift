@@ -1,9 +1,28 @@
 import CoreImage
+import CoreText
 import Foundation
 import MLX
 import MLXGuidedGeneration
 import MLXLMCommon
 import MLXVLM
+
+/// Token IDs that decode to JSON whitespace only, set once at startup. The
+/// grammar allows unlimited whitespace between JSON tokens, and a model can
+/// fall into emitting it until the output budget runs out.
+nonisolated(unsafe) var jsonWhitespaceTokens = Set<Int>()
+/// Consecutive whitespace tokens after which whitespace stays blocked for the
+/// rest of that answer, as in MLXGuidedGeneration's WhitespaceRunTracker.
+let whitespaceRunLimit = 3
+
+/// Tracks one answer's whitespace run; latches once the limit is reached.
+struct WhitespaceGuard {
+    private var run = 0
+    private(set) var latched = false
+    mutating func record(_ token: Int) {
+        run = jsonWhitespaceTokens.contains(token) ? run + 1 : 0
+        if run >= whitespaceRunLimit { latched = true }
+    }
+}
 
 private struct DecodeRow {
     let request: Request
@@ -14,6 +33,87 @@ private struct DecodeRow {
     var tokens: [Int] = []
     var next: Int?
     var error: String?
+    var whitespace = WhitespaceGuard()
+}
+
+/// One outlined, labelled region drawn on the image before the model sees it,
+/// so the model can tell which supplied face is which.
+struct ImageMark: Decodable {
+    let label: String
+    /// Normalized [x, y, width, height] of the oriented image, top-left origin.
+    let box: [Double]
+}
+
+private let markContext = CIContext(options: [.useSoftwareRenderer: false])
+
+/// Draws each mark as a yellow outline with its label on a yellow tag just
+/// above the box (inside it when the box touches the top of the view). `view`
+/// is the crop the model will see, normalized like the marks: line and label
+/// sizes and tag placement follow it, not the whole photo.
+func drawMarks(_ image: CIImage, _ marks: [ImageMark], view: [Double]? = nil) throws -> CIImage {
+    func invalid(_ message: String) -> NSError {
+        NSError(domain: "AtlasBatch", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    guard marks.count <= 8 else { throw invalid("Too many image marks") }
+    let extent = image.extent.integral
+    let width = Int(extent.width)
+    let height = Int(extent.height)
+    guard width >= 16, height >= 16,
+        let source = markContext.createCGImage(image, from: extent),
+        let space = CGColorSpace(name: CGColorSpace.sRGB),
+        let canvas = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw invalid("Cannot draw image marks") }
+    let full = CGRect(x: 0, y: 0, width: width, height: height)
+    canvas.draw(source, in: full)
+    let visible =
+        (view?.count == 4 ? view : nil).map {
+            CGRect(
+                x: $0[0] * Double(width), y: (1 - $0[1] - $0[3]) * Double(height),
+                width: $0[2] * Double(width), height: $0[3] * Double(height)
+            ).intersection(full)
+        } ?? full
+    let side = min(visible.width, visible.height)
+    let stroke = max(2, side * 0.005)
+    let font = CTFontCreateWithName("Helvetica-Bold" as CFString, max(14, side * 0.035), nil)
+    let yellow = CGColor(srgbRed: 1, green: 0.85, blue: 0, alpha: 1)
+    let ink = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+    for mark in marks {
+        guard mark.box.count == 4, mark.box.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }),
+            mark.box[2] > 0, mark.box[3] > 0, (1...4).contains(mark.label.count)
+        else { throw invalid("Invalid image mark") }
+        // Core Graphics' origin is bottom-left; the request's is top-left.
+        let box = CGRect(
+            x: mark.box[0] * Double(width), y: (1 - mark.box[1] - mark.box[3]) * Double(height),
+            width: mark.box[2] * Double(width), height: mark.box[3] * Double(height)
+        ).intersection(full)
+        canvas.setStrokeColor(yellow)
+        canvas.setLineWidth(stroke)
+        canvas.stroke(box.insetBy(dx: stroke / 2, dy: stroke / 2))
+        let text = NSAttributedString(
+            string: mark.label,
+            attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): ink,
+            ])
+        let line = CTLineCreateWithAttributedString(text)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        let textWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+        let pad = stroke * 1.5
+        var tag = CGRect(
+            x: box.minX, y: box.maxY, width: textWidth + 2 * pad,
+            height: ascent + descent + 2 * pad)
+        if tag.maxY > visible.maxY { tag.origin.y = box.maxY - tag.height }
+        tag.origin.x = min(max(visible.minX, tag.origin.x), visible.maxX - tag.width)
+        canvas.setFillColor(yellow)
+        canvas.fill(tag)
+        canvas.textPosition = CGPoint(x: tag.minX + pad, y: tag.minY + pad + descent)
+        CTLineDraw(line, canvas)
+    }
+    guard let drawn = canvas.makeImage() else { throw invalid("Cannot draw image marks") }
+    return CIImage(cgImage: drawn)
 }
 
 func prepareAtlasInput(_ request: Request, context: ModelContext) async throws -> LMInput {
@@ -40,12 +140,16 @@ func prepareAtlasInput(_ request: Request, context: ModelContext) async throws -
     var images: [UserInput.Image] = []
     if let path = request.image {
         guard
-            let image = CIImage(
+            var image = CIImage(
                 contentsOf: URL(fileURLWithPath: path), options: [.applyOrientationProperty: true])
         else {
             throw NSError(
                 domain: "AtlasBatch", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "Cannot decode selected image"])
+        }
+        if let marks = request.marks, !marks.isEmpty {
+            // Marks use whole-image coordinates, so draw them before any crop.
+            image = try drawMarks(image, marks, view: request.crop)
         }
         if let crop = request.crop {
             guard crop.count == 4, crop.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }),
@@ -255,14 +359,17 @@ func observeReasoned(_ request: Request, context: ModelContext, tokenizer: Gramm
         let grammar = try GrammarConstraint(
             tokenizer: tokenizer, jsonSchema: request.schema,
             fastForward: false, hostTokenizer: context.tokenizer)
+        var whitespace = WhitespaceGuard()
         while answer.count < request.maxTokens {
             let finished = try autoreleasepool {
                 guard
                     let token = try constrainedToken(
                         logits[0..., -1, 0...], grammar: grammar,
-                        vocabularySize: tokenizer.vocabSize), !stops.contains(token)
+                        vocabularySize: tokenizer.vocabSize,
+                        blockWhitespace: whitespace.latched), !stops.contains(token)
                 else { return true }
                 answer.append(token)
+                whitespace.record(token)
                 logits = context.model(MLXArray([Int32(token)]).reshaped([1, 1]), cache: cache)
                 eval([logits] + cache.flatMap { $0.state })
                 return false
@@ -304,9 +411,10 @@ func observeReasoned(_ request: Request, context: ModelContext, tokenizer: Gramm
     return response
 }
 
-private func constrainedToken(_ logits: MLXArray, grammar: GrammarConstraint, vocabularySize: Int)
-    throws -> Int?
-{
+private func constrainedToken(
+    _ logits: MLXArray, grammar: GrammarConstraint, vocabularySize: Int,
+    blockWhitespace: Bool = false
+) throws -> Int? {
     let mask = try grammar.computeMask()
     if mask.isTerminated { return nil }
     let width = logits.dim(-1)
@@ -318,6 +426,9 @@ private func constrainedToken(_ logits: MLXArray, grammar: GrammarConstraint, vo
         if UInt32(bitPattern: mask.mask[i / 32]) & (UInt32(1) << UInt32(i % 32)) != 0 {
             bias[i] = 0
         }
+    }
+    if blockWhitespace {
+        for id in jsonWhitespaceTokens where id < width { bias[id] = -.infinity }
     }
     let token = (logits.reshaped([width]) + MLXArray(bias)).argMax()
     eval(token)
@@ -332,6 +443,7 @@ private func accept(_ token: Int?, row: inout DecodeRow, stops: Set<Int>) {
         return
     }
     row.tokens.append(token)
+    row.whitespace.record(token)
     if row.tokens.count >= row.request.maxTokens {
         row.next = nil
         row.error = "Output token budget exhausted"
@@ -643,7 +755,8 @@ func observeBatch(_ requests: [Request], context: ModelContext, tokenizer: Gramm
                         MLXArray([Int32(token)]).reshaped([1, 1]), cache: rows[index].cache)
                     let next = try constrainedToken(
                         logits[0..., -1, 0...], grammar: rows[index].grammar,
-                        vocabularySize: tokenizer.vocabSize)
+                        vocabularySize: tokenizer.vocabSize,
+                        blockWhitespace: rows[index].whitespace.latched)
                     alignedTokens += 1
                     rows[index].position += 1
                     accept(next, row: &rows[index], stops: stops)
@@ -667,7 +780,8 @@ func observeBatch(_ requests: [Request], context: ModelContext, tokenizer: Gramm
                         do {
                             let next = try constrainedToken(
                                 logits[local..<(local + 1), -1, 0...], grammar: rows[index].grammar,
-                                vocabularySize: tokenizer.vocabSize)
+                                vocabularySize: tokenizer.vocabSize,
+                                blockWhitespace: rows[index].whitespace.latched)
                             accept(next, row: &rows[index], stops: stops)
                         } catch {
                             rows[index].next = nil

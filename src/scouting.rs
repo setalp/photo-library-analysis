@@ -549,27 +549,24 @@ pub fn refinement_plan(
 /// Names the library owner already gave in Google Photos, per face group.
 ///
 /// A photo with one detected face and one people tag is a near-certain label
-/// for that face; such photos vote first. Without them, a tag present on at
-/// least half of a group's photos (and at least two) is suggested. A suggestion
-/// is shown at review; it never names a group by itself.
+/// for that face; such photos vote first, but one of them alone must agree
+/// with the group's most common tag. Otherwise a tag present on at least half
+/// of a group's photos (and at least two) is suggested. Photos excluded at
+/// review do not vote. A suggestion is shown at review; it never names a
+/// group by itself.
 pub fn tag_suggestions(store: &Store, groups: &[Person]) -> Result<BTreeMap<String, String>> {
-    if groups.is_empty() || store.get("inventory")?.is_none() {
+    if groups.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let inventory = store.inventory()?;
-    let mut tags = BTreeMap::<&str, Vec<&str>>::new();
-    for asset in &inventory.assets {
-        let names: BTreeSet<&str> = asset
-            .metadata
-            .values
-            .iter()
-            .filter(|value| value.field == "people_tag")
-            .filter_map(|value| value.value.as_str())
-            .collect();
-        if !names.is_empty() {
-            tags.insert(&asset.id, names.into_iter().collect());
-        }
-    }
+    let Some(tags) = store.snapshot()?.people_tags()? else {
+        return Ok(BTreeMap::new());
+    };
+    let excluded = crate::evidence::excluded(store)?;
+    let tags: BTreeMap<&str, Vec<&str>> = tags
+        .iter()
+        .filter(|(asset, _)| !excluded.contains(*asset))
+        .map(|(asset, names)| (asset.as_str(), names.iter().map(String::as_str).collect()))
+        .collect();
     if tags.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -601,11 +598,12 @@ pub fn tag_suggestions(store: &Store, groups: &[Person]) -> Result<BTreeMap<Stri
                 *weak.entry(*name).or_insert(0) += 1;
             }
         }
-        let choice = if strong.is_empty() {
-            leader(weak).filter(|(_, count)| *count >= 2 && count * 2 >= assets.len())
-        } else {
-            leader(strong)
-        };
+        let common = leader(weak.clone());
+        let choice = leader(strong)
+            .filter(|(name, count)| {
+                *count >= 2 || common.as_ref().is_some_and(|(top, _)| top == name)
+            })
+            .or_else(|| common.filter(|(_, count)| *count >= 2 && count * 2 >= assets.len()));
         if let Some((name, _)) = choice {
             suggestions.insert(group.id.clone(), name);
         }

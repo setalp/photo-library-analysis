@@ -195,8 +195,11 @@ pub fn build(inv: &Inventory) -> EvidenceUnits {
         // away when another region was the base around it, i.e. had the most
         // photographed days in the surrounding window outside this period.
         // Gaps in ordinary home photography therefore stay home.
+        // No clear base (no photos around it, or a tie) keeps the stay home.
         let away = !recurring.contains(region)
-            || (short && base_region(&region_days, date(first), date(last)) != Some(region));
+            || (short
+                && base_region(&region_days, date(first), date(last))
+                    .is_some_and(|base| base != region));
         let mut source_ids: Vec<String> = serde_json::from_value(row["assets"].clone()).unwrap();
         source_ids.sort();
         result.episodes.push(Episode {
@@ -295,5 +298,33 @@ mod tests {
         let visit_flags = away("visit-");
         assert_eq!(visit_flags.len(), 5);
         assert!(visit_flags.iter().all(|flag| *flag));
+    }
+
+    #[test]
+    fn home_photographed_every_four_months_stays_home() {
+        let home = [18.52, 73.85];
+        let start = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        // No other region, and nothing within 90 days of any one sighting.
+        let assets = (0..12)
+            .map(|n| {
+                asset(
+                    format!("home-{n}"),
+                    start + chrono::Duration::days(120 * n),
+                    home,
+                )
+            })
+            .collect();
+        let inventory = Inventory {
+            format: crate::model::FORMAT.into(),
+            run_id: "test".into(),
+            snapshot: "test".into(),
+            complete: true,
+            coverage: Coverage::default(),
+            assets,
+            issues: vec![],
+        };
+        let units = build(&inventory);
+        assert!(units.episodes.len() >= 10);
+        assert!(units.episodes.iter().all(|e| !e.away_candidate));
     }
 }

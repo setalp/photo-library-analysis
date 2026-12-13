@@ -231,11 +231,17 @@ fn snapshot(
 
 /// A home scene on the first sighting: the household evidence that lets "pet"
 /// lead over "recurring companion" for two nearby sightings.
+/// Home scenes on both sighting days.
 fn at_home(index: &mut EvidenceIndex) {
+    home_scene(index, "source1");
+    home_scene(index, "source2");
+}
+
+fn home_scene(index: &mut EvidenceIndex, source: &str) {
     let mut home = index
         .evidence
         .values()
-        .find(|r| r.root_sources.contains("source1"))
+        .find(|r| r.root_sources.contains(source))
         .unwrap()
         .clone();
     home.feature = EvidenceFeature::Context {
@@ -1012,9 +1018,10 @@ fn provisional_memberships_cannot_override_same_frame_constraints() {
 
 #[test]
 fn two_visits_with_a_dog_make_a_recurring_companion_not_a_pet() {
-    // The fixture's two sightings are a month apart, with no home scene:
-    // as likely a friend's or neighbour's dog as the person's own.
+    // The fixture's two sightings are a month apart, one of them in a living
+    // room: as likely a friend's or neighbour's dog as the person's own.
     let (mut index, detections, appearances, contexts) = fixture();
+    home_scene(&mut index, "source1");
     let membership = identity::group(&appearances, &policy(true), None).unwrap();
     let output = animal_domain::project(
         &detections,

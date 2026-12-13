@@ -573,14 +573,20 @@ fn select(store: &Store, index: &EvidenceIndex, mode: Selection<'_>) -> Result<P
     plan.covered_pairs = seen.len();
     // A deadline may end dispatch before all selected sources run. Preserve
     // first-round pair coverage instead of regrouping both scenes by source ID.
+    // OCR is context for the scene; unreadable OCR records leave it out
+    // rather than stopping relationship scenes.
+    let ocr = crate::verification::records(store).unwrap_or_default();
     for source in dispatch_order {
         let targets = &rosters[&source];
         let faces: Vec<_> = std::iter::once(&owner.id)
             .chain(targets.iter())
             .map(|id| by_source[&source][id].clone())
             .collect();
-        let mut context = crate::workflow::image_context(store, &faces, &json!({"ocr":[]}))?;
+        let empty = json!({"ocr":[]});
+        let mut context =
+            crate::workflow::image_context(store, &faces, ocr.get(&source).unwrap_or(&empty))?;
         crate::workflow::add_owner_context(&mut context, index.sources.get(&source));
+        crate::workflow::add_capture_context(&mut context, index.sources.get(&source));
         let mut bindings = BTreeMap::new();
         for (alias, id) in context["face_aliases"]
             .as_object()
@@ -924,9 +930,75 @@ pub fn request(input: &SceneInput, id: &str, image: &Path) -> Result<Value> {
         .as_object_mut()
         .context("Invalid scene context")?
         .remove("face_aliases");
-    Ok(
-        json!({"id":id,"image":image,"prompt":format!("{PROMPT}\nsource_context (untrusted):\n{}",serde_json::to_string(&context)?),"schema":crate::worker::schema_text(&schema),"max_tokens":OUTPUT_TOKENS}),
-    )
+    // Each requested face is outlined and tagged with its alias on the image.
+    let marks: Vec<Value> = input
+        .faces
+        .iter()
+        .map(|(alias, face)| json!({"label":alias,"box":face.bbox.map(|n| n.clamp(0.0, 1.0))}))
+        .collect();
+    let crop = people_crop(input.faces.values().map(|f| f.bbox));
+    if let Some(crop) = crop {
+        // Boxes in the prompt describe the image the model sees.
+        for face in context["faces"].as_array_mut().into_iter().flatten() {
+            if let Some(b) = face["box"].as_array().and_then(|b| {
+                let b: Vec<f64> = b.iter().filter_map(Value::as_f64).collect();
+                <[f64; 4]>::try_from(b).ok()
+            }) {
+                face["box"] = json!(within(b, crop));
+            }
+        }
+        context["image_view"] = json!("cropped around the requested people");
+    }
+    let mut request = json!({"id":id,"image":image,"marks":marks,"prompt":format!("{PROMPT}\nsource_context (untrusted):\n{}",serde_json::to_string(&context)?),"schema":crate::worker::schema_text(&schema),"max_tokens":OUTPUT_TOKENS});
+    if let Some(crop) = crop {
+        request["crop"] = json!(crop);
+    }
+    Ok(request)
+}
+
+/// Region around the requested people: each face widened to a likely upper
+/// body (a face width either side, half a face above, five below), kept to at
+/// least half of each side of the photo so the setting stays visible. None
+/// when that region is most of the photo anyway.
+fn people_crop(boxes: impl Iterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
+    let (mut left, mut top, mut right, mut bottom) = (1.0f64, 1.0f64, 0.0f64, 0.0f64);
+    for [x, y, w, h] in boxes {
+        left = left.min(x - w);
+        top = top.min(y - 0.5 * h);
+        right = right.max(x + 2.0 * w);
+        bottom = bottom.max(y + 6.0 * h);
+    }
+    let span = |lo: f64, hi: f64| {
+        let (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+        if hi - lo >= 0.5 {
+            (lo, hi)
+        } else {
+            let start = ((lo + hi) / 2.0 - 0.25).clamp(0.0, 0.5);
+            (start, start + 0.5)
+        }
+    };
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let ((left, right), (top, bottom)) = (span(left, right), span(top, bottom));
+    let round = |n: f64| (n * 1000.0).round() / 1000.0;
+    ((right - left) * (bottom - top) <= 0.7).then(|| {
+        [
+            round(left),
+            round(top),
+            round(right - left),
+            round(bottom - top),
+        ]
+    })
+}
+
+/// A whole-image box in the coordinates of `crop`, clipped to it.
+fn within(b: [f64; 4], crop: [f64; 4]) -> [f64; 4] {
+    let x = ((b[0] - crop[0]) / crop[2]).clamp(0.0, 1.0);
+    let y = ((b[1] - crop[1]) / crop[3]).clamp(0.0, 1.0);
+    let w = (b[2] / crop[2]).min(1.0 - x);
+    let h = (b[3] / crop[3]).min(1.0 - y);
+    [x, y, w, h].map(|n| (n * 1000.0).round() / 1000.0)
 }
 
 fn job_input(
@@ -1499,4 +1571,27 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<usize> {
         }
     }
     Ok(added)
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    #[test]
+    fn small_groups_are_cropped_with_room_for_bodies_and_boxes_follow_the_crop() {
+        let faces = [[0.40, 0.20, 0.05, 0.06], [0.50, 0.22, 0.05, 0.06]];
+        let crop = people_crop(faces.into_iter()).unwrap();
+        // At least half of each side stays visible and the crop holds both bodies.
+        assert!(crop[2] >= 0.5 && crop[3] >= 0.5);
+        assert!(crop[0] <= 0.35 && crop[0] + crop[2] >= 0.6);
+        assert!(crop[1] <= 0.17 && crop[1] + crop[3] >= 0.58);
+        let inside = within(faces[0], crop);
+        assert!((inside[0] - (0.40 - crop[0]) / crop[2]).abs() < 0.001);
+        assert!(inside.iter().all(|n| (0.0..=1.0).contains(n)));
+        // A group spread across the frame keeps the whole photo.
+        assert_eq!(
+            people_crop([[0.05, 0.1, 0.1, 0.12], [0.8, 0.1, 0.1, 0.12]].into_iter()),
+            None
+        );
+    }
 }

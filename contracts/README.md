@@ -17,8 +17,20 @@ The dossier prefers a plausible best guess over an empty answer. Where this
 conflicts with stricter wording further down this file, this section wins.
 
 - Observation, setting, scene and comparison prompts ask for the most likely
-  reading. Album names, captions and Google people tags from Takeout reach image
-  prompts as `owner_context`.
+  reading. Album names, captions and Google people tags from Takeout reach the
+  observation, preview, follow-up and relationship-scene prompts as
+  `owner_context`; the capture date with its weekday and the nearest town reach
+  the same prompts as `capture_context` (left out when dates or GPS readings
+  conflict). The relationship scene also receives the photo's OCR text. The
+  pair-scene prompt gets neither.
+- The relationship and pair scenes see each requested face outlined in yellow
+  and tagged with its alias (F1, F2, ... or L and R). The worker draws the marks
+  (`image_marks`) before any crop, with line and label sizes set by the crop.
+  Face boxes that are empty or start outside the photo are not asked about.
+  The relationship scene is cropped around the
+  requested people, with room for their upper bodies and at least half of each
+  side of the photo, unless that is most of the photo anyway; face boxes in its
+  context are given relative to the crop.
 - Two people pictured together once is enough to nominate partner, parent (both
   directions), sibling, relative, friend and colleague and to ask the model for
   one preferred role. A `nondiscriminating` fit no longer blocks that choice.
@@ -39,6 +51,11 @@ conflicts with stricter wording further down this file, this section wins.
   `analysis_review`, `assessments`, `preferred_candidate`, then the summary;
   enrichment `span` and `quote` before roles and offsets; observation
   `uncertainties` last.
+- The grammar allows unlimited whitespace between JSON tokens. After three
+  whitespace-only tokens in a row the worker blocks whitespace for the rest of
+  that answer (as MLXGuidedGeneration's `WhitespaceRunTracker` does), so a
+  model stalled at an empty array cannot spend its whole output budget on
+  blank lines.
 - A document field keeps a subject named anywhere on the same source, and keeps
   a model-supplied label for an unlabelled value (`model_inferred_label`).
 - Faces under 40 px or with aligned-crop Laplacian variance under 20 may join
@@ -53,9 +70,11 @@ conflicts with stricter wording further down this file, this section wins.
   two independent office scenes and no family scenes link the pair; otherwise
   partner / relative / friend from how often, how long and how exclusively the
   pair appear together. Partner is never guessed for someone the pair photos
-  put a generation from the owner (median life-stage gap of two steps); a
-  shared family name in the reviewed names suggests relative. Photos together
-  on a single day give no guess.
+  put a generation from the owner (median life-stage gap of two steps over at
+  least two readings); a
+  shared family name in the reviewed names suggests relative. Fewer than two
+  separate days together (each undated photo counting as one) give no guess,
+  unless the owner typed a kinship word.
 - Typed pair scenes support only the roles they can bear (office scenes
   colleague; home routine, paired travel and celebrations partner, relative
   and friend), so each role carries its own evidence into the comparison.
@@ -63,11 +82,14 @@ conflicts with stricter wording further down this file, this section wins.
   a role ahead of every other by votes; one answer or a tie leaves the library
   prior to guess. Someone older pictured mostly with the owner's partner or
   child is guessed a relative, not the owner's parent.
-- Google Photos people tags suggest a name for a face group at review (a
-  single-face photo with one tag votes first; otherwise a tag on at least half
-  of the group's photos) and put groups with the same tag first among merge
-  suggestions. A tag matching a group's name also counts as membership when
-  ranking follow-up photos. Tags never name or merge a group by themselves.
+- Google Photos people tags suggest a name for a face group at review and put
+  groups with the same tag first among merge suggestions. Single-face photos
+  with one tag vote first, but one such photo alone must agree with the
+  group's most common tag; otherwise a tag on at least two and at least half
+  of the group's photos is suggested. Photos excluded at review do not vote.
+  Tags are saved per inventory at import. A tag matching a group's typed or
+  suggested name also counts as membership when ranking follow-up photos.
+  Tags never name or merge a group by themselves.
 - The documentary holder with the most documents (at least two and a clear
   lead, or any match with the owner's typed name) is proposed as the owner
   (`owner_guess_most_frequent_holder`); that holder's name and fields are then
@@ -83,12 +105,28 @@ conflicts with stricter wording further down this file, this section wins.
 - A short stay in a recurring region is a trip only when another region was
   the base around it (most photographed days within 90 days, outside the
   stay); gaps in ordinary home photography stay home.
-- An animal association leads as a pet only with household evidence: a
-  sighting in a domestic scene, or sightings spanning at least 90 days on at
-  least three separate occasions. Otherwise it reads "Recurring animal
+- An animal association leads as a pet only with household evidence: home
+  scenes with it on at least two separate occasions, or sightings spanning at
+  least 90 days on at least three separate occasions. Otherwise it reads "Recurring animal
   companion".
-- Evaluation scores the published guess passes and counts only supporting
-  evidence as a finding's citations.
+- Capture dates: the camera's EXIF record outranks Google's sidecar instant.
+  A disagreement a timezone can explain (up to 14.5 hours) keeps the camera's
+  date; only a larger one, or sidecars contradicting each other with no camera
+  record, leaves the photo undated. A photo dated only by its sidecar takes the
+  UTC offset most of the library's cameras report (at least three photos and a
+  unique leader) when that is within 150 minutes of solar time at its GPS
+  longitude (wide zones and summer time; wrapping across the dateline), else the longitude's
+  half-hour zone, else UTC (`date_resolution`, `atlas-date-resolution-2`).
+- Numbered Takeout duplicates (`IMG_1.jpg(1).json`, truncated
+  `.supplemental-met(1).json`) attach to the numbered copy `IMG_1(1).jpg`, never
+  to the original their title names.
+- Numeric printed dates (05/08/1990, 25-12-2001, 1.2.2020) read day first, as
+  Indian documents print them, unless only month first is a valid date. A
+  labelled literal such as "जन्म तिथि/DOB: 05/08/1990" uses its one date. A
+  literal with two dates (a period, issue and expiry) and years outside
+  1900-2060 (Bikram Sambat, Hijri) stay unread.
+- Evaluation applies the published guess passes and pet wording before
+  scoring, and counts only supporting evidence as a finding's citations.
 - A final text-only call (`profile-narrative-v1`) writes two to four paragraphs
   from the finding lines. It is uncited prose stored in the snapshot's optional
   `narrative` field, reused while the lines are unchanged, and never blocks

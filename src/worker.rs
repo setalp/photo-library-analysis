@@ -380,6 +380,15 @@ impl Worker {
                     "Worker cannot crop request images"
                 );
             }
+            if request
+                .get("marks")
+                .is_some_and(|marks| marks.as_array().is_some_and(|m| !m.is_empty()))
+            {
+                ensure!(
+                    self.ready["image_marks"] == true,
+                    "Worker cannot mark request images; update the inference worker"
+                );
+            }
             if let Some(reasoning) = request.get("reasoning") {
                 ensure!(
                     self.ready["reasoning_profiles"]

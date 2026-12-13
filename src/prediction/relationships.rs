@@ -534,7 +534,15 @@ pub fn guess_from_library(
                     .is_none_or(|s| s.capture_day.is_none())
             })
             .count();
-        if days.len() + undated < 2 {
+        let named = scope
+            .named_subject_ids
+            .contains(&other.id)
+            .then(|| index.entities.get(&other.id))
+            .flatten()
+            .and_then(|entity| kinship_from_name(&entity.display_label));
+        // A kinship word the owner typed decides on its own; counts from one
+        // day together decide nothing.
+        if named.is_none() && days.len() + undated < 2 {
             continue;
         }
         let years: BTreeSet<_> = days.iter().filter_map(|day| day.get(..4)).collect();
@@ -544,12 +552,6 @@ pub fn guess_from_library(
             .iter()
             .filter(|(id, photos)| **id != owner.id && shared(photos) > mine)
             .count();
-        let named = scope
-            .named_subject_ids
-            .contains(&other.id)
-            .then(|| index.entities.get(&other.id))
-            .flatten()
-            .and_then(|entity| kinship_from_name(&entity.display_label));
         let apart = generation_apart.contains(&other.id);
         let family_name = index
             .entities

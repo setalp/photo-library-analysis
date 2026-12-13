@@ -90,10 +90,52 @@ pub fn canonical_field(kind: &str, label: &str) -> String {
     .into()
 }
 
-/// Deterministic Gregorian parser. Ambiguous numeric order, missing digits and
-/// unconverted calendars retain the complete literal rather than guessing.
+/// Numeric day, month and four-digit year separated by `/`, `-` or `.`.
+/// Day-first unless only month-first is a valid date: the documents read here
+/// (Aadhaar, PAN, Indian passports, payslips, marksheets) print day first.
+/// Years outside 1900-2060 are left alone: Bikram Sambat (now 208x) and Hijri
+/// (now 14xx) dates are not Gregorian.
+fn numeric_day(text: &str) -> Option<NaiveDate> {
+    let parts: Vec<&str> = text.split(['/', '-', '.']).map(str::trim).collect();
+    let [a, b, year] = parts.as_slice() else {
+        return None;
+    };
+    if year.len() != 4
+        || a.is_empty()
+        || b.is_empty()
+        || a.len() > 2
+        || b.len() > 2
+        || ![a, b, year]
+            .iter()
+            .all(|p| p.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (a, b, year): (u32, u32, i32) = (a.parse().ok()?, b.parse().ok()?, year.parse().ok()?);
+    if !(1900..=2060).contains(&year) {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(year, b, a).or_else(|| NaiveDate::from_ymd_opt(year, a, b))
+}
+
+/// The date in a bilingual or labelled literal such as
+/// "जन्म तिथि/DOB: 05/08/1990". A literal holding two dates (a period, or
+/// issue and expiry) is not one date and is left alone.
+fn labelled_numeric_day(text: &str) -> Option<NaiveDate> {
+    let mut dates = text
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .filter_map(numeric_day);
+    let date = dates.next()?;
+    dates.next().is_none().then_some(date)
+}
+
+/// Deterministic Gregorian parser. Missing digits and unconverted calendars
+/// retain the complete literal rather than guessing.
 pub fn parse_date_literal(literal: &str) -> DateValue {
     let text = literal.trim();
+    if let Some(date) = numeric_day(text).or_else(|| labelled_numeric_day(text)) {
+        return day(date);
+    }
     for format in [
         "%Y-%m-%d",
         "%Y/%m/%d",

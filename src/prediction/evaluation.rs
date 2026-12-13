@@ -602,6 +602,7 @@ fn evaluate(
     }
     // Score what the reader is shown: the published guess passes run here too.
     publication::apply_guesses(store, &fixed.index, &mut predictions)?;
+    animal_domain::refresh_wording(&fixed.index, &mut predictions)?;
     // Fixed evidence keeps the selected set identical for every ablation. With
     // no saved changed model/discovery results those variants remain no-ops.
     let mut result = project(

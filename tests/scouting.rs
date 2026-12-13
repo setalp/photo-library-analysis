@@ -486,3 +486,25 @@ fn google_photos_tags_suggest_names_and_rank_same_name_groups_first() {
     );
     assert_eq!(suggestions["suggestions"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn one_stray_single_face_tag_does_not_outvote_the_groups_common_tag() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    for asset in ["P1", "P2", "P3", "P4"] {
+        face(&store, asset, &[1.0, 0.0, 0.0]);
+    }
+    tagged_inventory(
+        &store,
+        &[
+            ("P1", &["Asha", "Mum"]),
+            ("P2", &["Asha", "Dev"]),
+            ("P3", &["Asha", "Sam"]),
+            ("P4", &["Ravi"]),
+        ],
+    );
+    let groups = scouting::people(&store).unwrap();
+    assert_eq!(groups.len(), 1);
+    let names = scouting::tag_suggestions(&store, &groups).unwrap();
+    assert_eq!(names.get(&groups[0].id).map(String::as_str), Some("Asha"));
+}

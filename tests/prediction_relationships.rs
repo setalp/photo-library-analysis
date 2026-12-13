@@ -590,6 +590,11 @@ fn one_day_together_gives_no_guess_and_a_shared_family_name_suggests_family() {
     named(&mut index, "a", "Asha Rao");
     relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
     assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::RelativeOf]));
+    // A kinship word typed in review still decides after one day together.
+    let (mut index, mut p) = guess_fixture(Some("Mom"), &["s1", "s2"]);
+    dated(&mut index, &[("s1", "2020-05-01"), ("s2", "2020-05-01")]);
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::ParentOf]));
 }
 
 #[test]

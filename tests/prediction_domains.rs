@@ -363,9 +363,15 @@ fn recurring_windows_preserve_year_wrap_leap_day_and_subject_attribution() {
 
 #[test]
 fn ambiguous_dates_and_multilingual_names_retain_literals() {
+    // Numeric dates are read day-first, as Indian documents print them.
     assert!(matches!(
         parse_date_literal("04/05/1990"),
-        DateValue::Unknown { .. }
+        DateValue::Day {
+            year: 1990,
+            month: 5,
+            day: 4,
+            ..
+        }
     ));
     assert!(matches!(
         parse_date_literal("199_-05-12"),
@@ -996,4 +1002,26 @@ fn a_home_split_by_gps_jitter_outranks_a_busier_office_and_exif_local_time_is_us
     };
     assert!(place(Predicate::LivesAt).starts_with("Location 10.00"));
     assert!(place(Predicate::WorksAtSite).starts_with("Location 10.03"));
+}
+
+#[test]
+fn numeric_document_dates_read_day_first_unless_only_month_first_is_valid() {
+    let ymd = |literal: &str| match parse_date_literal(literal) {
+        DateValue::Day {
+            year, month, day, ..
+        } => Some((year, month, day)),
+        _ => None,
+    };
+    assert_eq!(ymd("05/08/1990"), Some((1990, 8, 5)));
+    assert_eq!(ymd("25-12-2001"), Some((2001, 12, 25)));
+    assert_eq!(ymd("12/25/2001"), Some((2001, 12, 25)));
+    assert_eq!(ymd("1.2.2020"), Some((2020, 2, 1)));
+    assert_eq!(ymd("जन्म तिथि/DOB: 05/08/1990"), Some((1990, 8, 5)));
+    assert_eq!(ymd("2020-01-31"), Some((2020, 1, 31)));
+    assert_eq!(ymd("31/31/2020"), None);
+    assert_eq!(ymd("01/04/2019 - 31/03/2020"), None);
+    assert_eq!(ymd("Issued 12/03/2015 valid till 11/03/2025"), None);
+    assert_eq!(ymd("12/05/2079 BS"), None);
+    assert_eq!(ymd("15/09/1445"), None);
+    assert_eq!(ymd("05/08/90"), None);
 }
