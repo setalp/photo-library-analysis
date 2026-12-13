@@ -8,7 +8,9 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const VERSION: &str = "atlas-evidence-units-2";
+pub const VERSION: &str = "atlas-evidence-units-3";
+/// Days either side of a short stay used to find where the owner was based.
+pub const BASE_WINDOW_DAYS: i64 = 90;
 pub const PLACE_RADIUS_KM: f64 = crate::metadata::FINE_GPS_RADIUS_KM;
 pub const CONTINUITY_GAP_DAYS: i64 = 183;
 
@@ -65,6 +67,35 @@ fn date(s: &str) -> NaiveDate {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("validated geographic date")
 }
 
+/// The region with the most distinct photographed days within
+/// `BASE_WINDOW_DAYS` of a period, excluding the period itself. Ties and empty
+/// windows have no base.
+fn base_region(
+    region_days: &BTreeMap<String, BTreeSet<NaiveDate>>,
+    first: NaiveDate,
+    last: NaiveDate,
+) -> Option<&str> {
+    let window = chrono::Duration::days(BASE_WINDOW_DAYS);
+    let (start, end) = (first - window, last + window);
+    let mut counts: Vec<(usize, &str)> = region_days
+        .iter()
+        .map(|(id, days)| {
+            let count = days
+                .range(start..=end)
+                .filter(|day| **day < first || **day > last)
+                .count();
+            (count, id.as_str())
+        })
+        .filter(|(count, _)| *count > 0)
+        .collect();
+    counts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    match counts.as_slice() {
+        [(_, id)] => Some(id),
+        [(best, id), (next, _), ..] if best > next => Some(id),
+        _ => None,
+    }
+}
+
 pub fn build(inv: &Inventory) -> EvidenceUnits {
     let geo = geography::analyze(inv);
     let assets: BTreeMap<_, _> = inv.assets.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -83,12 +114,14 @@ pub fn build(inv: &Inventory) -> EvidenceUnits {
         });
     }
     let mut recurring = BTreeSet::new();
+    let mut region_days = BTreeMap::<String, BTreeSet<NaiveDate>>::new();
     for r in &result.regions {
         let days: BTreeSet<_> = r
             .source_ids
             .iter()
             .filter_map(|s| assets[s.as_str()].capture_day.as_deref())
             .collect();
+        region_days.insert(r.id.clone(), days.iter().map(|d| date(d)).collect());
         if days.len() >= 12
             && (date(days.last().unwrap()) - date(days.first().unwrap())).num_days() >= 60
         {
@@ -158,10 +191,12 @@ pub fn build(inv: &Inventory) -> EvidenceUnits {
         let first = row["first_observed"].as_str().unwrap();
         let last = row["last_observed"].as_str().unwrap();
         let short = (date(last) - date(first)).num_days() <= 30;
-        // Recurrent regions can still contain return visits. Their short periods
-        // receive coverage priority when another recurrent region exists.
-        let away =
-            !recurring.contains(region) || (short && recurring.iter().any(|other| other != region));
+        // Recurrent regions can still contain return visits: a short period is
+        // away when another region was the base around it, i.e. had the most
+        // photographed days in the surrounding window outside this period.
+        // Gaps in ordinary home photography therefore stay home.
+        let away = !recurring.contains(region)
+            || (short && base_region(&region_days, date(first), date(last)) != Some(region));
         let mut source_ids: Vec<String> = serde_json::from_value(row["assets"].clone()).unwrap();
         source_ids.sort();
         result.episodes.push(Episode {
@@ -191,4 +226,74 @@ pub fn build(inv: &Inventory) -> EvidenceUnits {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Asset, Coverage, Inventory, Metadata};
+
+    fn asset(id: String, day: NaiveDate, gps: [f64; 2]) -> Asset {
+        Asset {
+            id,
+            kind: "still".into(),
+            copies: vec![],
+            metadata: Metadata::default(),
+            capture_day: Some(day.format("%Y-%m-%d").to_string()),
+            capture_utc: None,
+            date_conflict: false,
+            gps: Some(gps),
+            gps_conflict: false,
+            origin: "camera".into(),
+        }
+    }
+
+    #[test]
+    fn sporadic_home_periods_stay_home_while_visits_to_a_second_recurring_city_are_away() {
+        let (home, parents) = ([18.52, 73.85], [28.61, 77.21]);
+        let start = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let mut assets = vec![];
+        // Home photographed every 20 days: each sighting is its own short period.
+        for n in 0..36 {
+            assets.push(asset(
+                format!("home-{n}"),
+                start + chrono::Duration::days(20 * n),
+                home,
+            ));
+        }
+        // Three-day visits to the parents' city every 100 days: also recurring.
+        for visit in 0..5 {
+            for day in 0..3 {
+                let date = start + chrono::Duration::days(50 + 100 * visit + day);
+                assets.push(asset(format!("visit-{visit}-{day}"), date, parents));
+            }
+        }
+        let inventory = Inventory {
+            format: crate::model::FORMAT.into(),
+            run_id: "test".into(),
+            snapshot: "test".into(),
+            complete: true,
+            coverage: Coverage::default(),
+            assets,
+            issues: vec![],
+        };
+        let units = build(&inventory);
+        let away = |prefix: &str| {
+            units
+                .episodes
+                .iter()
+                .filter(|e| e.source_ids.iter().any(|s| s.starts_with(prefix)))
+                .map(|e| e.away_candidate)
+                .collect::<Vec<_>>()
+        };
+        let home_flags = away("home-");
+        assert!(home_flags.len() > 10);
+        assert!(
+            home_flags.iter().all(|flag| !flag),
+            "home marked away: {home_flags:?}"
+        );
+        let visit_flags = away("visit-");
+        assert_eq!(visit_flags.len(), 5);
+        assert!(visit_flags.iter().all(|flag| *flag));
+    }
 }

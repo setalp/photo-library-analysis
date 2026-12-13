@@ -731,7 +731,7 @@ fn run() -> Result<()> {
                 json!({"groups_before":people.len(),"groups_after":people.len().saturating_sub(merges.iter().map(|m|m.members.len().saturating_sub(1)).sum::<usize>()),"merges":merges,"version":library_atlas::face_clustering::VERSION})
             );
         }
-        Action::People => println!("{}", serde_json::to_string(&scouting::people(&store)?)?),
+        Action::People => println!("{}", scouting::people_for_review(&store)?),
         Action::SuggestPeople { person } => {
             println!("{}", scouting::merge_suggestions(&store, &person)?)
         }

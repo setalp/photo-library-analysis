@@ -229,6 +229,24 @@ fn snapshot(
     snapshot
 }
 
+/// A home scene on the first sighting: the household evidence that lets "pet"
+/// lead over "recurring companion" for two nearby sightings.
+fn at_home(index: &mut EvidenceIndex) {
+    let mut home = index
+        .evidence
+        .values()
+        .find(|r| r.root_sources.contains("source1"))
+        .unwrap()
+        .clone();
+    home.feature = EvidenceFeature::Context {
+        feature: ContextFeature::DomesticScene,
+        subjects: vec![subject("person", SubjectKind::Person)],
+        polarity: Polarity::Positive,
+    };
+    home.id = String::new();
+    index.insert(home).unwrap();
+}
+
 #[test]
 fn detector_only_animals_are_typed_cards_with_unknown_scene_and_no_owner() {
     let (mut index, detections, _, _) = fixture();
@@ -257,6 +275,7 @@ fn detector_only_animals_are_typed_cards_with_unknown_scene_and_no_owner() {
 #[test]
 fn provisional_groups_support_weak_household_suggestions_without_quality_claims() {
     let (mut index, detections, appearances, contexts) = fixture();
+    at_home(&mut index);
     let membership = identity::group(&appearances, &policy(false), None).unwrap();
     let output = animal_domain::project(
         &detections,
@@ -302,6 +321,7 @@ fn provisional_groups_support_weak_household_suggestions_without_quality_claims(
 #[test]
 fn accepted_physical_associations_retain_shared_roots_and_competing_ownership_alternatives() {
     let (mut index, detections, appearances, contexts) = fixture();
+    at_home(&mut index);
     let membership = identity::group(&appearances, &policy(true), None).unwrap();
     let output = animal_domain::project(
         &detections,
@@ -469,6 +489,7 @@ fn observed_wrapper_cannot_launder_a_predicted_scene_dependency() {
 #[test]
 fn provisional_pet_suggestion_respects_explicit_negative_evidence_and_user_edits() {
     let (mut index, detections, appearances, contexts) = fixture();
+    at_home(&mut index);
     let membership = identity::group(&appearances, &policy(false), None).unwrap();
     let group = &membership.groups[0];
     let animal = SubjectRef {
@@ -987,4 +1008,30 @@ fn provisional_memberships_cannot_override_same_frame_constraints() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn two_visits_with_a_dog_make_a_recurring_companion_not_a_pet() {
+    // The fixture's two sightings are a month apart, with no home scene:
+    // as likely a friend's or neighbour's dog as the person's own.
+    let (mut index, detections, appearances, contexts) = fixture();
+    let membership = identity::group(&appearances, &policy(true), None).unwrap();
+    let output = animal_domain::project(
+        &detections,
+        Some(&membership),
+        &appearances,
+        &contexts,
+        &BTreeMap::new(),
+        &mut index,
+    )
+    .unwrap();
+    let prediction = &output.predictions[0];
+    assert_eq!(prediction.wording, "Recurring animal companion");
+    assert!(
+        prediction
+            .candidates
+            .iter()
+            .all(|c| !(c.predicate == Predicate::HouseholdAnimal && c.leading))
+    );
+    prediction.validate(&index.evidence).unwrap();
 }

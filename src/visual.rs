@@ -486,7 +486,7 @@ pub fn enrich(
             schema["properties"]["documentary"]["maxItems"] = json!(6);
         }
         Ok(
-            json!({"id":job.id,"image":path,"prompt":prompt,"schema":schema.to_string(),"max_tokens":max_tokens}),
+            json!({"id":job.id,"image":path,"prompt":prompt,"schema":crate::worker::schema_text(&schema),"max_tokens":max_tokens}),
         )
     };
     // Measure actual processor input lengths before grouping. Filename length,

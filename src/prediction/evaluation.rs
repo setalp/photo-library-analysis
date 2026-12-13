@@ -335,10 +335,11 @@ pub fn project(
                 .chain(c.object.iter())
                 .map(|s| &s.id)
                 .collect();
+            // Citations are the evidence offered for the claim; opposing rows
+            // are not citations and must not count as wrong sources.
             let sources: BTreeSet<_> = c
                 .support
                 .iter()
-                .chain(&c.opposition)
                 .filter_map(|id| fixed.index.evidence.get(id))
                 .flat_map(|r| &r.root_sources)
                 .map(|s| {
@@ -599,6 +600,8 @@ fn evaluate(
         comparison::apply_saved(store, &fixed.index, &mut predictions)?;
         domains::refresh_wording(&fixed.index, &mut predictions);
     }
+    // Score what the reader is shown: the published guess passes run here too.
+    publication::apply_guesses(store, &fixed.index, &mut predictions)?;
     // Fixed evidence keeps the selected set identical for every ablation. With
     // no saved changed model/discovery results those variants remain no-ops.
     let mut result = project(

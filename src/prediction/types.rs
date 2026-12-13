@@ -776,7 +776,11 @@ impl Prediction {
     }
 }
 
-fn supports_candidate(row: &EvidenceRecord, candidate: &Candidate, polarity: Polarity) -> bool {
+pub(crate) fn supports_candidate(
+    row: &EvidenceRecord,
+    candidate: &Candidate,
+    polarity: Polarity,
+) -> bool {
     use ContextFeature as F;
     use Predicate as P;
     match &row.feature {

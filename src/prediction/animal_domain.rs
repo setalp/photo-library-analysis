@@ -1210,6 +1210,47 @@ fn negative_in_observed_period(
         })
 }
 
+/// Days a pet association must span, across `PET_MIN_OCCASIONS` separate
+/// occasions, before "pet" leads over "recurring companion" without a home scene.
+pub const PET_MIN_SPAN_DAYS: i64 = 90;
+pub const PET_MIN_OCCASIONS: usize = 3;
+
+/// Household evidence beyond two visits: sightings spread over months on
+/// several separate occasions, or a sighting in a domestic scene. A friend's
+/// dog seen on two visits stays a recurring companion, not "your pet".
+fn household_signal(index: &EvidenceIndex, candidate: &Candidate) -> bool {
+    let rows: Vec<_> = candidate
+        .support
+        .iter()
+        .filter_map(|id| index.evidence.get(id))
+        .collect();
+    let sources: BTreeSet<_> = rows.iter().flat_map(|row| &row.root_sources).collect();
+    let days: BTreeSet<_> = sources
+        .iter()
+        .filter_map(|id| index.sources.get(*id))
+        .filter(|asset| !asset.date_conflict)
+        .filter_map(|asset| {
+            chrono::NaiveDate::parse_from_str(asset.capture_day.as_deref()?, "%Y-%m-%d").ok()
+        })
+        .collect();
+    let occasions: BTreeSet<_> = rows.iter().flat_map(|row| &row.episode_units).collect();
+    let spread = match (days.first(), days.last()) {
+        (Some(first), Some(last)) => (*last - *first).num_days() >= PET_MIN_SPAN_DAYS,
+        _ => false,
+    };
+    let domestic = index.evidence.values().any(|row| {
+        matches!(
+            &row.feature,
+            EvidenceFeature::Context {
+                feature: ContextFeature::DomesticScene,
+                polarity: Polarity::Positive,
+                ..
+            }
+        ) && row.root_sources.iter().any(|s| sources.contains(s))
+    });
+    domestic || (spread && occasions.len() >= PET_MIN_OCCASIONS)
+}
+
 /// Reapply domain wording after validated comparison ordinals. A comparison can
 /// lower a suggestion, but cannot turn provisional identity into a factual pet.
 pub fn refresh_wording(index: &EvidenceIndex, predictions: &mut [Prediction]) -> Result<()> {
@@ -1235,12 +1276,13 @@ pub fn refresh_wording(index: &EvidenceIndex, predictions: &mut [Prediction]) ->
                         }
                     )
                 });
+            let household = household_signal(index, candidate);
             candidate.leading = candidate.net_independent_support > 0
                 && !matches!(
                     candidate.assessment,
                     Assessment::Unsupported | Assessment::Contradicted
                 )
-                && matches!(&candidate.value,CandidateValue::Association{status} if status=="recurring_association" || status=="household_pet" && !direct_negative);
+                && matches!(&candidate.value,CandidateValue::Association{status} if status=="recurring_association" || status=="household_pet" && !direct_negative && household);
         }
         let pet = prediction
             .candidates

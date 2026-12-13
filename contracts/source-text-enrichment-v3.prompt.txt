@@ -40,13 +40,13 @@ of the order the names appear. Set speaker:null for ordinary third-person text.
 Do not assign a speaker to repair a missing participant or a short quote.
 
 POSITIVE EXAMPLE: source S1 = "Avery Chen's mother is Dana Chen."
-{"mentions":[{"id":"M1","kind":"person","field":null,"subject":null,"document_role":"named_person","span":"S1","start":0,"end":10,"quote":"Avery Chen"},{"id":"M2","kind":"person","field":null,"subject":null,"document_role":"named_person","span":"S1","start":23,"end":32,"quote":"Dana Chen"}],"statements":[{"predicate":"parent_of","subject":"M2","object":"M1","speaker":null,"polarity":"positive","span":"S1","start":0,"end":33,"quote":"Avery Chen's mother is Dana Chen."}],"dates":[],"normalizations":[]}
+{"mentions":[{"id":"M1","span":"S1","quote":"Avery Chen","kind":"person","field":null,"subject":null,"document_role":"named_person","start":0,"end":10},{"id":"M2","span":"S1","quote":"Dana Chen","kind":"person","field":null,"subject":null,"document_role":"named_person","start":23,"end":32}],"statements":[{"span":"S1","quote":"Avery Chen's mother is Dana Chen.","subject":"M2","predicate":"parent_of","object":"M1","polarity":"positive","speaker":null,"start":0,"end":33}],"dates":[],"normalizations":[]}
 A source saying "A is not B's parent" instead supports parent_of A to B with
 polarity:negative. A source saying "A is B's son" supports parent_of B to A.
 Preserve the complete source clause in either case; never infer a new statement.
 
 EXAMPLE: source span S1 = "Cedar Annex"
-{"mentions":[{"id":"M1","kind":"place","field":null,"subject":null,"document_role":"unknown","span":"S1","start":0,"end":11,"quote":"Cedar Annex"}],"statements":[],"dates":[],"normalizations":[{"mention":"M1","kind":"place"}]}
+{"mentions":[{"id":"M1","span":"S1","quote":"Cedar Annex","kind":"place","field":null,"subject":null,"document_role":"unknown","start":0,"end":11}],"statements":[],"dates":[],"normalizations":[{"mention":"M1","kind":"place"}]}
 EXAMPLE: spans contain only "Forwarded reservation", "Court reserved for Friday"
 and "Venue: North Sports Hall". No person is named. Return statements: [] and
 dates: []. A place mention quoting only "North Sports Hall" is optional; the

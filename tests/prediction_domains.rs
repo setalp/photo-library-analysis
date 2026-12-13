@@ -935,3 +935,65 @@ fn a_shared_surname_alone_or_a_settled_holder_gives_no_owner_guess() {
     // ...unless the user assigned or rejected any one of them.
     assert!(build(&spouse, &["d1"]).is_empty());
 }
+
+#[test]
+fn a_home_split_by_gps_jitter_outranks_a_busier_office_and_exif_local_time_is_used() {
+    let mut index = empty();
+    let me = person("me");
+    add_entity(&mut index, &me, EntityOrigin::FaceCluster);
+    let days = |month: u32| (1..=28).map(move |d| format!("2025-{month:02}-{d:02}"));
+    // Home, split across two sites about 300 m apart by GPS jitter: evenings,
+    // given only as the camera's EXIF local time (no UTC offset).
+    for (n, day) in days(6).step_by(7).chain(days(7).step_by(7)).enumerate() {
+        let id = format!("home{n}");
+        let gps = if n % 2 == 0 {
+            [10.0, 0.0]
+        } else {
+            [10.0027, 0.0]
+        };
+        source(&mut index, &id, &day, Some(gps));
+        index.sources.get_mut(&id).unwrap().metadata.add(
+            "exif",
+            "capture_local",
+            format!("{day}T21:00:00"),
+        );
+    }
+    // Office, 3 km away: more days than either half of home, all weekday noon.
+    let weekdays = [
+        "2025-06-02",
+        "2025-06-03",
+        "2025-06-04",
+        "2025-06-05",
+        "2025-06-06",
+        "2025-06-09",
+    ];
+    for (n, day) in weekdays.into_iter().enumerate() {
+        let id = format!("work{n}");
+        source(&mut index, &id, day, Some([10.03, 0.0]));
+        index.sources.get_mut(&id).unwrap().capture_utc = Some(format!("{day}T12:00:00Z"));
+    }
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(me.clone()),
+        named_subject_ids: BTreeSet::new(),
+        status: "ready".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    let predictions = run(&mut index, &[]);
+    let place = |predicate: Predicate| {
+        let p = predictions
+            .iter()
+            .filter(|p| p.domain == "places")
+            .find(|p| {
+                p.candidates
+                    .iter()
+                    .any(|c| c.predicate == predicate && c.leading)
+            })
+            .unwrap_or_else(|| panic!("missing {predicate:?}"));
+        index.entities[&p.subjects[1].id].display_label.clone()
+    };
+    assert!(place(Predicate::LivesAt).starts_with("Location 10.00"));
+    assert!(place(Predicate::WorksAtSite).starts_with("Location 10.03"));
+}

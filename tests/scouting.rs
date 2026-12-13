@@ -399,3 +399,90 @@ fn hiding_follows_faces_when_earlier_grouping_is_undone_or_new_faces_arrive() {
     assert_eq!(scouting::people(&store).unwrap().len(), 3);
     assert_eq!(scouting::faces(&store).unwrap().len(), 4);
 }
+
+fn tagged_inventory(store: &Store, tags: &[(&str, &[&str])]) {
+    use library_atlas::model::{Asset, Coverage, Inventory, Metadata};
+    let assets = tags
+        .iter()
+        .map(|(id, names)| {
+            let mut metadata = Metadata::default();
+            for name in *names {
+                metadata.add("sidecar", "people_tag", *name);
+            }
+            Asset {
+                id: (*id).into(),
+                kind: "still".into(),
+                copies: vec![],
+                metadata,
+                capture_day: None,
+                capture_utc: None,
+                date_conflict: false,
+                gps: None,
+                gps_conflict: false,
+                origin: "unknown".into(),
+            }
+        })
+        .collect();
+    let inventory = Inventory {
+        format: library_atlas::model::FORMAT.into(),
+        run_id: store.run_id.clone(),
+        snapshot: "tagged".into(),
+        complete: true,
+        coverage: Coverage::default(),
+        assets,
+        issues: vec![],
+    };
+    store
+        .seed(
+            "INSERT INTO snapshots VALUES('tagged',?)",
+            [serde_json::to_string(&inventory).unwrap()],
+        )
+        .unwrap();
+    store.set("inventory", "tagged").unwrap();
+}
+
+#[test]
+fn google_photos_tags_suggest_names_and_rank_same_name_groups_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    // Two dissimilar groups both tagged Asha on single-face photos, and one
+    // group whose only tag is on a photo that also names someone else.
+    face(&store, "A", &[1.0, 0.0, 0.0]);
+    face(&store, "B", &[0.0, 1.0, 0.0]);
+    face(&store, "C", &[0.0, 0.0, 1.0]);
+    tagged_inventory(
+        &store,
+        &[("A", &["Asha"]), ("B", &["Asha"]), ("C", &["Ravi", "Asha"])],
+    );
+    let groups = scouting::people(&store).unwrap();
+    let id = |asset: &str| {
+        groups
+            .iter()
+            .find(|p| p.faces[0].asset == asset)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let names = scouting::tag_suggestions(&store, &groups).unwrap();
+    assert_eq!(names.get(&id("A")).map(String::as_str), Some("Asha"));
+    assert_eq!(names.get(&id("B")).map(String::as_str), Some("Asha"));
+    // One photo with two tags is not enough to name a group.
+    assert!(!names.contains_key(&id("C")));
+    let review = scouting::people_for_review(&store).unwrap();
+    let row = review
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id("A"))
+        .unwrap();
+    assert_eq!(row["suggested_name"], "Asha");
+    // Orthogonal embeddings never pass the similarity floor, but the shared
+    // Google Photos name still proposes the merge, first.
+    let suggestions = scouting::merge_suggestions(&store, &id("A")).unwrap();
+    assert_eq!(suggestions["suggestions"][0]["person_id"], id("B"));
+    assert_eq!(
+        suggestions["suggestions"][0]["same_google_photos_name"],
+        true
+    );
+    assert_eq!(suggestions["suggestions"].as_array().unwrap().len(), 1);
+}

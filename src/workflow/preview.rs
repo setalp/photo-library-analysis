@@ -126,7 +126,7 @@ pub(crate) fn run(
             worker = Some(loaded);
         }
         let worker = worker.as_mut().unwrap();
-        let request = json!({"id":job,"image":original.path(),"prompt":super::observation_prompt(&context)?,"schema":super::observation_schema(&context)?.to_string(),"max_tokens":1200});
+        let request = json!({"id":job,"image":original.path(),"prompt":super::observation_prompt(&context)?,"schema":crate::worker::schema_text(&super::observation_schema(&context)?),"max_tokens":1200});
         store.write(|tx| Ok(tx.execute(
             "INSERT INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES(?,?,?,?,'running',1,?)",
             params![job,source,PHASE,version,context_body],

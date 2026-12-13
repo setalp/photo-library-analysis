@@ -133,6 +133,20 @@ pub fn observation_schema(context: &Value) -> Result<Value> {
         add(branch, ordinary);
     }
     crate::animals::scene::extend_schema(context, &mut schema)?;
+    // Sections added above were appended after `uncertainties`; the model writes
+    // fields in `required` order, so keep uncertainties after what they qualify.
+    let last = |schema: &mut Value| {
+        if let Some(required) = schema["required"].as_array_mut()
+            && let Some(index) = required.iter().position(|name| name == "uncertainties")
+        {
+            let name = required.remove(index);
+            required.push(name);
+        }
+    };
+    last(&mut schema);
+    for branch in schema["anyOf"].as_array_mut().into_iter().flatten() {
+        last(branch);
+    }
     Ok(schema)
 }
 

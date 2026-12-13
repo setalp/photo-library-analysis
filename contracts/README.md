@@ -29,8 +29,16 @@ conflicts with stricter wording further down this file, this section wins.
   person's rank among people pictured with the owner. These are context, not
   citable evidence rows.
 - First comparison attempts use the worker's thinking profile
-  (`gemma4-thought-json-v2`, 300 thought tokens; a larger budget pushed comparisons past their deadline at about 9 tokens per second) and repeat without it if the
-  thought fails or overruns.
+  (`gemma4-thought-json-v4`, 300 thought tokens; a larger budget pushed comparisons past their deadline at about 9 tokens per second).
+  A thought that reaches the budget is closed and the constrained answer
+  follows from it (receipt `reasoning_forced_close`). Workers without V4 use
+  V2, which fails an overrun thought; the request then repeats without it.
+- The worker's grammar makes the model write JSON fields in schema order. The
+  engine sends each object's `properties` in the order of its `required` list
+  (`worker::schema_text`), so answers are written reasoning first: comparison
+  `analysis_review`, `assessments`, `preferred_candidate`, then the summary;
+  enrichment `span` and `quote` before roles and offsets; observation
+  `uncertainties` last.
 - A document field keeps a subject named anywhere on the same source, and keeps
   a model-supplied label for an unlabelled value (`model_inferred_label`).
 - Faces under 40 px or with aligned-crop Laplacian variance under 20 may join
@@ -41,16 +49,46 @@ conflicts with stricter wording further down this file, this section wins.
   percentage (`document-always`).
 - OCR lines are usable from confidence 0.5; time-of-day withholding is removed.
 - A relationship the model did not settle gets a rule guess (`library-prior-v1`):
-  a kinship word in the name the owner typed, otherwise partner / relative /
-  friend from how often, how long and how exclusively the pair appear together.
+  a kinship word in the name the owner typed; otherwise colleague when at least
+  two independent office scenes and no family scenes link the pair; otherwise
+  partner / relative / friend from how often, how long and how exclusively the
+  pair appear together. Partner is never guessed for someone the pair photos
+  put a generation from the owner (median life-stage gap of two steps); a
+  shared family name in the reviewed names suggests relative. Photos together
+  on a single day give no guess.
+- Typed pair scenes support only the roles they can bear (office scenes
+  colleague; home routine, paired travel and celebrations partner, relative
+  and friend), so each role carries its own evidence into the comparison.
+- The pair-photo guess (`pair-scene-v1`) needs at least two usable answers and
+  a role ahead of every other by votes; one answer or a tie leaves the library
+  prior to guess. Someone older pictured mostly with the owner's partner or
+  child is guessed a relative, not the owner's parent.
+- Google Photos people tags suggest a name for a face group at review (a
+  single-face photo with one tag votes first; otherwise a tag on at least half
+  of the group's photos) and put groups with the same tag first among merge
+  suggestions. A tag matching a group's name also counts as membership when
+  ranking follow-up photos. Tags never name or merge a group by themselves.
 - The documentary holder with the most documents (at least two and a clear
   lead, or any match with the owner's typed name) is proposed as the owner
   (`owner_guess_most_frequent_holder`); that holder's name and fields are then
   proposed for the owner.
-- GPS routine proposes the owner's home (place photographed on most days, at
-  least three) and work (another place in the same region, at least four days,
-  three quarters of them weekday 09:00-18:00 by longitude-approximated local
-  time) when no scene evidence already names one.
+- GPS routine proposes the owner's home and work. Local time is the camera's
+  EXIF local time, else UTC shifted by longitude. Trip photos are set aside
+  when the library has a settled base. Sites within 0.5 km are one place.
+  Home is the place with the most days, evening/night/weekend days counting
+  twice (at least three days, and not mostly weekday office hours). Work is
+  another place in the same region with at least four days, three quarters of
+  them weekday 09:00-18:00. A scene-based nomination of the same place
+  replaces the GPS guess; a different place competes with it.
+- A short stay in a recurring region is a trip only when another region was
+  the base around it (most photographed days within 90 days, outside the
+  stay); gaps in ordinary home photography stay home.
+- An animal association leads as a pet only with household evidence: a
+  sighting in a domestic scene, or sightings spanning at least 90 days on at
+  least three separate occasions. Otherwise it reads "Recurring animal
+  companion".
+- Evaluation scores the published guess passes and counts only supporting
+  evidence as a finding's citations.
 - A final text-only call (`profile-narrative-v1`) writes two to four paragraphs
   from the finding lines. It is uncited prose stored in the snapshot's optional
   `narrative` field, reused while the lines are unchanged, and never blocks

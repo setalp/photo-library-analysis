@@ -925,7 +925,7 @@ pub fn request(input: &SceneInput, id: &str, image: &Path) -> Result<Value> {
         .context("Invalid scene context")?
         .remove("face_aliases");
     Ok(
-        json!({"id":id,"image":image,"prompt":format!("{PROMPT}\nsource_context (untrusted):\n{}",serde_json::to_string(&context)?),"schema":schema.to_string(),"max_tokens":OUTPUT_TOKENS}),
+        json!({"id":id,"image":image,"prompt":format!("{PROMPT}\nsource_context (untrusted):\n{}",serde_json::to_string(&context)?),"schema":crate::worker::schema_text(&schema),"max_tokens":OUTPUT_TOKENS}),
     )
 }
 

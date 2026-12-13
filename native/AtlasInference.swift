@@ -27,11 +27,16 @@ struct Request: Decodable {
     // Evaluation profile: model-author sampling in the thought channel only.
     // A fixed per-request seed makes trials reproducible and order independent.
     static let sampledReasoningProfile = "gemma4-thought-json-v3"
+    // Production profile: V2's greedy sampler and limits, but a thought that
+    // reaches its budget is closed by the worker ("budget forcing") and the
+    // constrained answer follows, instead of failing the request.
+    static let forcedCloseReasoningProfile = "gemma4-thought-json-v4"
     static func reasoningLimit(_ profile: String) -> Int {
         switch profile {
         case reasoningProfile: return 768
         case extendedReasoningProfile: return 3840
         case sampledReasoningProfile: return 3840
+        case forcedCloseReasoningProfile: return 3840
         default: return 0
         }
     }
@@ -53,25 +58,44 @@ struct Request: Decodable {
         case traceTokens = "trace_tokens"
     }
     var fullPrompt: String {
-        func describe(_ value: [String: Any]) -> Any {
-            if let values = value["enum"] { return ["allowed_values": values] }
+        // Fields are listed in `required` order: the grammar makes the model
+        // write them in that order, so the description must agree with it.
+        func text(_ value: Any) throws -> String {
+            let data = try JSONSerialization.data(
+                withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
+            return String(decoding: data, as: UTF8.self)
+        }
+        func object(_ pairs: [(String, String)]) throws -> String {
+            "{" + (try pairs.map { try text($0.0) + ":" + $0.1 }).joined(separator: ",") + "}"
+        }
+        func describe(_ value: [String: Any]) throws -> String {
+            if let values = value["enum"] { return try object([("allowed_values", text(values))]) }
             if let properties = value["properties"] as? [String: [String: Any]] {
-                return properties.mapValues(describe)
+                let order = value["required"] as? [String] ?? []
+                let names = properties.keys.sorted { left, right in
+                    let a = order.firstIndex(of: left) ?? Int.max
+                    let b = order.firstIndex(of: right) ?? Int.max
+                    return a == b ? left < right : a < b
+                }
+                return try object(names.map { ($0, try describe(properties[$0]!)) })
             }
             if let choices = value["anyOf"] as? [[String: Any]] {
-                return ["one_of": choices.map(describe)]
+                return try object([
+                    ("one_of", "[" + (try choices.map(describe)).joined(separator: ",") + "]")
+                ])
             }
             if let items = value["items"] as? [String: Any] {
-                return ["array_of": describe(items), "maximum_items": value["maxItems"] ?? 100]
+                return try object([
+                    ("array_of", describe(items)),
+                    ("maximum_items", text(value["maxItems"] ?? 100)),
+                ])
             }
-            return value["type"] ?? "value"
+            return try text(value["type"] ?? "value")
         }
         guard
             let value = try? JSONSerialization.jsonObject(with: Data(schema.utf8))
                 as? [String: Any],
-            let data = try? JSONSerialization.data(
-                withJSONObject: describe(value), options: [.sortedKeys]),
-            let concise = String(data: data, encoding: .utf8)
+            let concise = try? describe(value)
         else { return prompt + "\nOutput schema:\n" + schema }
         return prompt + "\n\nOutput fields and allowed values (all required):\n" + concise
     }
@@ -162,7 +186,7 @@ func emit(_ object: [String: Any]) throws {
                     "reasoning_profiles": reasoningAvailable
                         ? [
                             Request.reasoningProfile, Request.extendedReasoningProfile,
-                            Request.sampledReasoningProfile,
+                            Request.sampledReasoningProfile, Request.forcedCloseReasoningProfile,
                         ] : [],
                     "reasoning_template_sha256": templateDigest,
                     "image_crop": true,

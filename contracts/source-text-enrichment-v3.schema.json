@@ -16,14 +16,14 @@
         "additionalProperties": false,
         "required": [
           "id",
+          "span",
+          "quote",
           "kind",
           "field",
           "subject",
           "document_role",
-          "span",
           "start",
-          "end",
-          "quote"
+          "end"
         ],
         "properties": {
           "id": {
@@ -37,6 +37,30 @@
               "M7",
               "M8"
             ]
+          },
+          "span": {
+            "enum": [
+              "S1",
+              "S2",
+              "S3",
+              "S4",
+              "S5",
+              "S6",
+              "S7",
+              "S8",
+              "S9",
+              "S10",
+              "S11",
+              "S12",
+              "S13",
+              "S14",
+              "S15",
+              "S16"
+            ]
+          },
+          "quote": {
+            "type": "string",
+            "maxLength": 256
           },
           "kind": {
             "enum": [
@@ -116,6 +140,35 @@
               "unknown"
             ]
           },
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "statements": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "span",
+          "quote",
+          "subject",
+          "predicate",
+          "object",
+          "polarity",
+          "speaker",
+          "start",
+          "end"
+        ],
+        "properties": {
           "span": {
             "enum": [
               "S1",
@@ -136,39 +189,22 @@
               "S16"
             ]
           },
-          "start": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "end": {
-            "type": "integer",
-            "minimum": 1
-          },
           "quote": {
             "type": "string",
             "maxLength": 256
-          }
-        }
-      }
-    },
-    "statements": {
-      "type": "array",
-      "maxItems": 8,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "predicate",
-          "subject",
-          "object",
-          "speaker",
-          "polarity",
-          "span",
-          "start",
-          "end",
-          "quote"
-        ],
-        "properties": {
+          },
+          "subject": {
+            "enum": [
+              "M1",
+              "M2",
+              "M3",
+              "M4",
+              "M5",
+              "M6",
+              "M7",
+              "M8"
+            ]
+          },
           "predicate": {
             "enum": [
               "parent_of",
@@ -187,7 +223,7 @@
               "planned_travel"
             ]
           },
-          "subject": {
+          "object": {
             "enum": [
               "M1",
               "M2",
@@ -199,16 +235,10 @@
               "M8"
             ]
           },
-          "object": {
+          "polarity": {
             "enum": [
-              "M1",
-              "M2",
-              "M3",
-              "M4",
-              "M5",
-              "M6",
-              "M7",
-              "M8"
+              "positive",
+              "negative"
             ]
           },
           "speaker": {
@@ -230,32 +260,6 @@
               }
             ]
           },
-          "polarity": {
-            "enum": [
-              "positive",
-              "negative"
-            ]
-          },
-          "span": {
-            "enum": [
-              "S1",
-              "S2",
-              "S3",
-              "S4",
-              "S5",
-              "S6",
-              "S7",
-              "S8",
-              "S9",
-              "S10",
-              "S11",
-              "S12",
-              "S13",
-              "S14",
-              "S15",
-              "S16"
-            ]
-          },
           "start": {
             "type": "integer",
             "minimum": 0
@@ -263,10 +267,6 @@
           "end": {
             "type": "integer",
             "minimum": 1
-          },
-          "quote": {
-            "type": "string",
-            "maxLength": 256
           }
         }
       }

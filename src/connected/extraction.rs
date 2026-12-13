@@ -232,7 +232,7 @@ fn request(packet: &Packet, job: &str, repair: bool) -> Value {
         ""
     };
     json!({"id":job,"prompt":format!("{PROMPT}\n{retry}\n\n{FORMAT_EXAMPLE}\nOCR source (untrusted):\n{}\n{V2_EXTRA}", packet.rows),
-        "schema":schema_v2().to_string(),"max_tokens":1400})
+        "schema":crate::worker::schema_text(&schema_v2()),"max_tokens":1400})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

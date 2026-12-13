@@ -1077,6 +1077,27 @@ fn spatial(
 /// Home is the place photographed on the most days; work is another place in
 /// the same region photographed mostly on weekdays in working hours. Local time
 /// is approximated from longitude. Skipped when scene evidence already named one.
+/// Sites this close are one place split by GPS jitter for routine guesses.
+const ROUTINE_MERGE_KM: f64 = 0.5;
+
+/// Wall-clock capture time: the camera's own EXIF local time when present,
+/// otherwise UTC shifted by longitude (about an hour off where time zones or
+/// daylight saving differ from solar time).
+fn local_time(asset: &crate::model::Asset) -> Option<chrono::NaiveDateTime> {
+    let exif = asset
+        .metadata
+        .values
+        .iter()
+        .filter(|v| v.field == "capture_local")
+        .find_map(|v| v.value.as_str())
+        .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok());
+    exif.or_else(|| {
+        let utc = chrono::DateTime::parse_from_rfc3339(asset.capture_utc.as_deref()?).ok()?;
+        let gps = asset.gps?;
+        Some(utc.naive_utc() + chrono::Duration::minutes((gps[1] * 4.0).round() as i64))
+    })
+}
+
 fn gps_routine_guess(
     index: &mut EvidenceIndex,
     units: &crate::evidence_units::EvidenceUnits,
@@ -1086,16 +1107,32 @@ fn gps_routine_guess(
     let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.clone()) else {
         return Ok(());
     };
-    let named = |nominations: &BTreeMap<String, Nomination>, predicate: Predicate| {
+    // A scene-based nomination for the same place makes the GPS guess
+    // redundant; a different place competes with it instead of hiding it.
+    let named = |nominations: &BTreeMap<String, Nomination>,
+                 predicate: Predicate,
+                 place: &SubjectRef| {
         nominations.values().any(|n| {
-            n.candidates
-                .iter()
-                .any(|c| c.predicate == predicate && c.subject == owner)
+            n.candidates.iter().any(|c| {
+                c.predicate == predicate && c.subject == owner && c.object.as_ref() == Some(place)
+            })
         })
     };
+    // Photos from away episodes (trips) never count towards home or work, once
+    // the library has a settled base at all; in a short library every period
+    // is "away" and none can be set aside.
+    let settled = units.episodes.iter().any(|e| !e.away_candidate);
+    let away: BTreeSet<&String> = units
+        .episodes
+        .iter()
+        .filter(|e| settled && e.away_candidate)
+        .flat_map(|e| &e.source_ids)
+        .collect();
     struct Routine<'a> {
         site: &'a crate::evidence_units::Place,
         days: BTreeSet<String>,
+        /// Days with a photo in the evening, at night or at a weekend.
+        home_days: BTreeSet<String>,
         work_days: BTreeSet<String>,
         sources: Vec<String>,
     }
@@ -1104,10 +1141,11 @@ fn gps_routine_guess(
         let mut routine = Routine {
             site,
             days: BTreeSet::new(),
+            home_days: BTreeSet::new(),
             work_days: BTreeSet::new(),
             sources: vec![],
         };
-        for id in &site.source_ids {
+        for id in site.source_ids.iter().filter(|id| !away.contains(id)) {
             let Some(asset) = index.sources.get(id) else {
                 continue;
             };
@@ -1121,34 +1159,57 @@ fn gps_routine_guess(
             if routine.days.insert(day.clone()) {
                 routine.sources.push(id.clone());
             }
-            if let (Some(utc), Some(gps)) = (
-                asset
-                    .capture_utc
-                    .as_deref()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
-                asset.gps,
-            ) {
-                let local =
-                    utc.naive_utc() + chrono::Duration::minutes((gps[1] * 4.0).round() as i64);
-                if local.weekday().number_from_monday() <= 5 && (9..18).contains(&local.hour()) {
+            if let Some(local) = local_time(asset) {
+                let weekday = local.weekday().number_from_monday() <= 5;
+                if weekday && (9..18).contains(&local.hour()) {
                     routine.work_days.insert(day);
+                } else if !weekday || local.hour() >= 19 || local.hour() < 7 {
+                    routine.home_days.insert(day);
                 }
             }
         }
         routines.push(routine);
     }
-    routines.sort_by(|a, b| {
-        b.days
+    // GPS jitter splits one building across neighbouring sites: a site's
+    // score includes the days of sites within `ROUTINE_MERGE_KM` of it.
+    let near = |a: &Routine, b: &Routine| {
+        a.site.region_id == b.site.region_id
+            && crate::geography::distance_km(a.site.anchor, b.site.anchor) <= ROUTINE_MERGE_KM
+    };
+    let merged = |routine: &Routine, home_only: bool| {
+        routines
+            .iter()
+            .filter(|other| near(routine, other))
+            .flat_map(|other| {
+                if home_only {
+                    &other.home_days
+                } else {
+                    &other.days
+                }
+            })
+            .collect::<BTreeSet<_>>()
             .len()
-            .cmp(&a.days.len())
+    };
+    // Evening, night and weekend days count twice: that is when people are home.
+    let home_score = |r: &Routine| {
+        let days = merged(r, false);
+        (days + merged(r, true), days)
+    };
+    let mut ranked: Vec<_> = routines.iter().collect();
+    ranked.sort_by(|a, b| {
+        home_score(b)
+            .cmp(&home_score(a))
             .then(a.site.id.cmp(&b.site.id))
     });
-    let home = routines.first().filter(|r| r.days.len() >= 3);
+    let home = ranked
+        .first()
+        .copied()
+        .filter(|r| home_score(r).1 >= 3 && r.home_days.len() * 2 >= r.work_days.len());
     let work = home.and_then(|home| {
         routines
             .iter()
             .filter(|r| {
-                r.site.id != home.site.id
+                !near(r, home)
                     && r.site.region_id == home.site.region_id
                     && r.work_days.len() >= 4
                     && r.work_days.len() * 4 >= r.days.len() * 3
@@ -1166,11 +1227,16 @@ fn gps_routine_guess(
     ];
     let mut planned = vec![];
     for (routine, predicate, slot) in guesses {
-        if let Some(routine) = routine.filter(|_| !named(nominations, predicate)) {
+        if let Some(routine) = routine {
+            let sources: BTreeSet<String> = routines
+                .iter()
+                .filter(|other| near(routine, other))
+                .flat_map(|other| other.sources.iter().cloned())
+                .collect();
             planned.push((
                 routine.site.id.clone(),
                 routine.site.anchor,
-                routine.sources.clone(),
+                sources.into_iter().collect::<Vec<_>>(),
                 predicate,
                 slot,
             ));
@@ -1188,6 +1254,7 @@ fn gps_routine_guess(
             .into_iter()
             .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
         {
+            Some((place, _)) if named(nominations, predicate, &place) => continue,
             Some((place, _)) => place,
             None => entity(
                 index,

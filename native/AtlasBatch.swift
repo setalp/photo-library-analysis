@@ -236,6 +236,14 @@ func observeReasoned(_ request: Request, context: ModelContext, tokenizer: Gramm
                 }
             }
         }
+        if !closed && reasoning.profile == Request.forcedCloseReasoningProfile {
+            // Budget forcing: end the thought where it stands and answer from it.
+            // The close token is the model's own channel delimiter; no text is added.
+            logits = context.model(MLXArray([Int32(close)]).reshaped([1, 1]), cache: cache)
+            eval([logits] + cache.flatMap { $0.state })
+            closed = true
+            response["reasoning_forced_close"] = true
+        }
         guard closed else {
             throw NSError(
                 domain: "AtlasReasoning", code: 6,
