@@ -186,7 +186,17 @@ fn fields_preserve_partial_literals_and_date_normalization_stays_engine_owned() 
             .iter()
             .any(|c| matches!(&c.value,CandidateValue::Literal { value,.. } if value=="AB12…"))
     }));
-    assert!(p.iter().any(|p| p.candidates.iter().any(|c| matches!(&c.value,CandidateValue::Date { value: DateValue::Unknown { literal:Some(v),.. } } if v=="04/05/1990"))));
+    assert!(p.iter().any(|p| p.candidates.iter().any(|c| matches!(
+        &c.value,
+        CandidateValue::Date {
+            value: DateValue::Day {
+                year: 1990,
+                month: 5,
+                day: 4,
+                ..
+            }
+        }
+    ))));
     let mut wrong = value;
     wrong["dates"][0]["role"] = json!("wedding_date");
     assert!(validate(&packet, &wrong).is_err());

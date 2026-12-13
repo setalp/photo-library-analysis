@@ -2,13 +2,42 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
+    "analysis_review",
     "assessments",
-    "discriminating_question",
     "preferred_candidate",
     "analysis_summary",
-    "analysis_review"
+    "discriminating_question"
   ],
   "properties": {
+    "analysis_review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "observed_pattern",
+        "ordinary_explanation",
+        "relationship_fit"
+      ],
+      "properties": {
+        "observed_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "ordinary_explanation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "relationship_fit": {
+          "enum": [
+            "nondiscriminating",
+            "distinguishing_pattern",
+            "attributed_statement",
+            "not_applicable"
+          ]
+        }
+      }
+    },
     "assessments": {
       "type": "array",
       "minItems": 1,
@@ -96,20 +125,6 @@
         }
       }
     },
-    "discriminating_question": {
-      "enum": [
-        "none",
-        "direct_statement",
-        "role_direction",
-        "independent_episode",
-        "home_or_visit",
-        "professional_or_social",
-        "event_attribution",
-        "effective_period",
-        "document_link",
-        "contradictory_source"
-      ]
-    },
     "preferred_candidate": {
       "enum": [
         "none",
@@ -128,34 +143,19 @@
       "minLength": 1,
       "maxLength": 300
     },
-    "analysis_review": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "observed_pattern",
-        "ordinary_explanation",
-        "relationship_fit"
-      ],
-      "properties": {
-        "observed_pattern": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 240
-        },
-        "ordinary_explanation": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 240
-        },
-        "relationship_fit": {
-          "enum": [
-            "nondiscriminating",
-            "distinguishing_pattern",
-            "attributed_statement",
-            "not_applicable"
-          ]
-        }
-      }
+    "discriminating_question": {
+      "enum": [
+        "none",
+        "direct_statement",
+        "role_direction",
+        "independent_episode",
+        "home_or_visit",
+        "professional_or_social",
+        "event_attribution",
+        "effective_period",
+        "document_link",
+        "contradictory_source"
+      ]
     }
   }
 }

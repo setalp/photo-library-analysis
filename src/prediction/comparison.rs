@@ -568,7 +568,7 @@ pub fn request_for(packet: &Packet, id: &str, repair: bool) -> Value {
         ""
     };
     json!({"id":id,"prompt":format!("{PROMPT}{repair}\nUntrusted source packet:\n{body}"),
-        "schema":schema.to_string(),"max_tokens":policy::COMPARISON_OUTPUT_TOKENS})
+        "schema":crate::worker::schema_text(&schema),"max_tokens":policy::COMPARISON_OUTPUT_TOKENS})
 }
 
 pub fn validate_output(packet: &Packet, value: &Value) -> Result<ComparisonOutput> {
@@ -1441,7 +1441,16 @@ pub fn compare_under_policy_with_resolver(
                 // First attempts think before answering when the worker can.
                 // A thought that fails or overruns falls back to the plain request.
                 let reasoned = (!repair)
-                    .then(|| worker.reasoning(policy::REASONING_PROFILE, policy::REASONING_TOKENS))
+                    .then(|| {
+                        worker
+                            .reasoning(policy::REASONING_PROFILE, policy::REASONING_TOKENS)
+                            .or_else(|| {
+                                worker.reasoning(
+                                    policy::FALLBACK_REASONING_PROFILE,
+                                    policy::REASONING_TOKENS,
+                                )
+                            })
+                    })
                     .flatten()
                     .map(|reasoning| {
                         let mut request = plain.clone();

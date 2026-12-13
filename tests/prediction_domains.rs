@@ -363,9 +363,15 @@ fn recurring_windows_preserve_year_wrap_leap_day_and_subject_attribution() {
 
 #[test]
 fn ambiguous_dates_and_multilingual_names_retain_literals() {
+    // Numeric dates are read day-first, as Indian documents print them.
     assert!(matches!(
         parse_date_literal("04/05/1990"),
-        DateValue::Unknown { .. }
+        DateValue::Day {
+            year: 1990,
+            month: 5,
+            day: 4,
+            ..
+        }
     ));
     assert!(matches!(
         parse_date_literal("199_-05-12"),
@@ -934,4 +940,88 @@ fn a_shared_surname_alone_or_a_settled_holder_gives_no_owner_guess() {
     );
     // ...unless the user assigned or rejected any one of them.
     assert!(build(&spouse, &["d1"]).is_empty());
+}
+
+#[test]
+fn a_home_split_by_gps_jitter_outranks_a_busier_office_and_exif_local_time_is_used() {
+    let mut index = empty();
+    let me = person("me");
+    add_entity(&mut index, &me, EntityOrigin::FaceCluster);
+    let days = |month: u32| (1..=28).map(move |d| format!("2025-{month:02}-{d:02}"));
+    // Home, split across two sites about 300 m apart by GPS jitter: evenings,
+    // given only as the camera's EXIF local time (no UTC offset).
+    for (n, day) in days(6).step_by(7).chain(days(7).step_by(7)).enumerate() {
+        let id = format!("home{n}");
+        let gps = if n % 2 == 0 {
+            [10.0, 0.0]
+        } else {
+            [10.0027, 0.0]
+        };
+        source(&mut index, &id, &day, Some(gps));
+        index.sources.get_mut(&id).unwrap().metadata.add(
+            "exif",
+            "capture_local",
+            format!("{day}T21:00:00"),
+        );
+    }
+    // Office, 3 km away: more days than either half of home, all weekday noon.
+    let weekdays = [
+        "2025-06-02",
+        "2025-06-03",
+        "2025-06-04",
+        "2025-06-05",
+        "2025-06-06",
+        "2025-06-09",
+    ];
+    for (n, day) in weekdays.into_iter().enumerate() {
+        let id = format!("work{n}");
+        source(&mut index, &id, day, Some([10.03, 0.0]));
+        index.sources.get_mut(&id).unwrap().capture_utc = Some(format!("{day}T12:00:00Z"));
+    }
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(me.clone()),
+        named_subject_ids: BTreeSet::new(),
+        status: "ready".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    let predictions = run(&mut index, &[]);
+    let place = |predicate: Predicate| {
+        let p = predictions
+            .iter()
+            .filter(|p| p.domain == "places")
+            .find(|p| {
+                p.candidates
+                    .iter()
+                    .any(|c| c.predicate == predicate && c.leading)
+            })
+            .unwrap_or_else(|| panic!("missing {predicate:?}"));
+        index.entities[&p.subjects[1].id].display_label.clone()
+    };
+    assert!(place(Predicate::LivesAt).starts_with("Location 10.00"));
+    assert!(place(Predicate::WorksAtSite).starts_with("Location 10.03"));
+}
+
+#[test]
+fn numeric_document_dates_read_day_first_unless_only_month_first_is_valid() {
+    let ymd = |literal: &str| match parse_date_literal(literal) {
+        DateValue::Day {
+            year, month, day, ..
+        } => Some((year, month, day)),
+        _ => None,
+    };
+    assert_eq!(ymd("05/08/1990"), Some((1990, 8, 5)));
+    assert_eq!(ymd("25-12-2001"), Some((2001, 12, 25)));
+    assert_eq!(ymd("12/25/2001"), Some((2001, 12, 25)));
+    assert_eq!(ymd("1.2.2020"), Some((2020, 2, 1)));
+    assert_eq!(ymd("जन्म तिथि/DOB: 05/08/1990"), Some((1990, 8, 5)));
+    assert_eq!(ymd("2020-01-31"), Some((2020, 1, 31)));
+    assert_eq!(ymd("31/31/2020"), None);
+    assert_eq!(ymd("01/04/2019 - 31/03/2020"), None);
+    assert_eq!(ymd("Issued 12/03/2015 valid till 11/03/2025"), None);
+    assert_eq!(ymd("12/05/2079 BS"), None);
+    assert_eq!(ymd("15/09/1445"), None);
+    assert_eq!(ymd("05/08/90"), None);
 }

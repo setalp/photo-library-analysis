@@ -204,14 +204,14 @@ fn conflicts_do_not_invent_dates_or_places() {
     meta.add("one", "gps", json!([12.0, 77.0]));
     meta.add("two", "gps", json!([42.0, -70.0]));
     let mut a = asset(meta);
-    metadata::resolve(&mut a);
+    metadata::resolve_with(&mut a, None);
     assert!(a.date_conflict && a.gps_conflict);
     assert!(a.capture_day.is_none() && a.gps.is_none());
     assert_eq!(
         a.metadata
             .values
             .iter()
-            .filter(|v| v.field != "gps_resolution")
+            .filter(|v| v.field != "gps_resolution" && v.field != "date_resolution")
             .count(),
         4
     );
@@ -230,7 +230,7 @@ fn local_midnight_does_not_invent_a_timezone_or_conflict() {
     meta.add("exif", "capture_local", "2025-01-02T00:30:00");
     meta.add("takeout", "capture_utc", "2025-01-01T19:00:00Z");
     let mut a = asset(meta);
-    metadata::resolve(&mut a);
+    metadata::resolve_with(&mut a, None);
     assert!(!a.date_conflict);
     assert_eq!(a.capture_day.as_deref(), Some("2025-01-02"));
     assert!(!a.metadata.values.iter().any(|v| v.field == "offset_raw"));
@@ -243,7 +243,7 @@ fn zero_placeholders_remain_raw_and_printed_dates_are_not_capture_dates() {
         "fixture",
     );
     let mut a = asset(m);
-    metadata::resolve(&mut a);
+    metadata::resolve_with(&mut a, None);
     assert!(a.capture_day.is_none() && a.gps.is_none());
     assert!(a.metadata.values.iter().any(|v| v.field == "geoData"));
     assert!(a.metadata.values.iter().any(|v| v.field == "upload_utc"));
@@ -254,4 +254,112 @@ fn geography_uses_physical_distance_across_date_line() {
     let distance = metadata::distance_km([0.0, 179.99], [0.0, -179.99]);
     assert!((2.0..2.5).contains(&distance));
     assert!(metadata::distance_km([89.0, 0.0], [89.0, 1.0]) < 2.0);
+}
+
+#[test]
+fn the_camera_record_outranks_a_sidecar_a_timezone_can_explain() {
+    let mut meta = Metadata::default();
+    meta.add("exif", "capture_local", "2025-03-01T23:30:00");
+    meta.add("exif", "capture_utc", "2025-03-01T18:00:00Z");
+    // Google stored the camera's wall clock as UTC: 5.5 hours off.
+    meta.add("takeout", "capture_utc", "2025-03-01T23:30:00Z");
+    let mut a = asset(meta);
+    metadata::resolve_with(&mut a, None);
+    assert!(!a.date_conflict);
+    assert_eq!(a.capture_day.as_deref(), Some("2025-03-01"));
+    assert_eq!(a.capture_utc.as_deref(), Some("2025-03-01T18:00:00Z"));
+
+    let mut meta = Metadata::default();
+    meta.add("exif", "capture_local", "2025-03-01T10:00:00");
+    meta.add("takeout", "capture_utc", "2025-03-04T10:00:00Z");
+    let mut a = asset(meta);
+    metadata::resolve_with(&mut a, None);
+    assert!(a.date_conflict, "three days apart is not a timezone");
+    assert!(a.capture_day.is_none());
+}
+
+#[test]
+fn sidecar_only_photos_take_the_library_offset_for_their_local_day() {
+    let camera = |local: &str, utc: &str| {
+        let mut meta = Metadata::default();
+        meta.add("exif", "capture_local", local);
+        meta.add("takeout", "capture_utc", utc);
+        asset(meta)
+    };
+    let library = [
+        camera("2025-01-01T10:00:00", "2025-01-01T04:30:00Z"),
+        camera("2025-01-02T20:15:00", "2025-01-02T14:45:00Z"),
+        camera("2025-01-03T08:00:00", "2025-01-03T02:30:00Z"),
+        camera("2025-01-04T08:00:00", "2025-01-04T08:00:00Z"),
+    ];
+    assert_eq!(metadata::library_offset_minutes(&library), Some(330));
+    assert_eq!(metadata::library_offset_minutes(&library[..2]), None);
+
+    let evening = || {
+        let mut meta = Metadata::default();
+        meta.add("takeout", "capture_utc", "2025-03-01T20:00:00Z");
+        meta
+    };
+    let mut a = asset(evening());
+    metadata::resolve_with(&mut a, Some(330));
+    assert_eq!(a.capture_day.as_deref(), Some("2025-03-02"));
+    let mut a = asset(evening());
+    metadata::resolve_with(&mut a, None);
+    assert_eq!(a.capture_day.as_deref(), Some("2025-03-01"));
+    // Summer time in a zone west of its solar time still fits (Paris, CEST).
+    let mut meta = Metadata::default();
+    meta.add("takeout", "capture_utc", "2025-07-01T23:30:00Z");
+    meta.add("takeout", "gps", json!([48.86, 2.35]));
+    let mut a = asset(meta);
+    metadata::resolve_with(&mut a, Some(120));
+    assert_eq!(a.capture_day.as_deref(), Some("2025-07-02"));
+    // Across the dateline: UTC+13 fits Tonga at 175°W.
+    let mut meta = Metadata::default();
+    meta.add("takeout", "capture_utc", "2025-07-01T12:00:00Z");
+    meta.add("takeout", "gps", json!([-21.14, -175.2]));
+    let mut a = asset(meta);
+    metadata::resolve_with(&mut a, Some(780));
+    assert_eq!(a.capture_day.as_deref(), Some("2025-07-02"));
+    // GPS far from the library's usual zone uses the photo's own longitude.
+    let mut meta = evening();
+    meta.add("takeout", "gps", json!([40.7, -74.0]));
+    let mut a = asset(meta);
+    metadata::resolve_with(&mut a, Some(330));
+    assert_eq!(a.capture_day.as_deref(), Some("2025-03-01"));
+}
+
+#[test]
+fn numbered_duplicate_sidecars_attach_to_the_numbered_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let a = d.path().join("a.zip");
+    let side =
+        |ts: &str| json!({"title":"IMG_1.jpg","photoTakenTime":{"timestamp":ts}}).to_string();
+    let (first, second, third) = (side("1735732800"), side("1738411200"), side("1740830400"));
+    zip(
+        &a,
+        &[
+            ("Photos/IMG_1.jpg", b"first"),
+            ("Photos/IMG_1(1).jpg", b"second"),
+            ("Photos/IMG_1(2).jpg", b"third"),
+            ("Photos/IMG_1.jpg.json", first.as_bytes()),
+            ("Photos/IMG_1.jpg(1).json", second.as_bytes()),
+            (
+                "Photos/IMG_1.jpg.supplemental-metad(2).json",
+                third.as_bytes(),
+            ),
+        ],
+    );
+    let mut store = Store::open(&d.path().join("run")).unwrap();
+    let inv = inventory::import(&mut store, &[a], None, None, |_| {}).unwrap();
+    assert_eq!(inv.coverage.matched_sidecars, 3);
+    assert_eq!(inv.coverage.conflicting_dates, 0);
+    let day = |member: &str| {
+        inv.assets
+            .iter()
+            .find(|a| a.copies[0].member == member)
+            .and_then(|a| a.capture_day.clone())
+    };
+    assert_eq!(day("Photos/IMG_1.jpg").as_deref(), Some("2025-01-01"));
+    assert_eq!(day("Photos/IMG_1(1).jpg").as_deref(), Some("2025-02-01"));
+    assert_eq!(day("Photos/IMG_1(2).jpg").as_deref(), Some("2025-03-01"));
 }

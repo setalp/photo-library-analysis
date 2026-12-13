@@ -21,6 +21,73 @@ pub(crate) fn vision_reader_failed(response: &Value) -> bool {
     })
 }
 
+/// Serializes a JSON schema for the inference worker, keeping each object's
+/// `properties` in the order of its `required` list.
+///
+/// The worker's grammar emits properties in schema-text order, so this order is
+/// the order in which the model writes its answer. `serde_json::Value` sorts
+/// keys alphabetically; sending `schema.to_string()` would make the model write,
+/// for example, a summary before the assessments it summarizes. Properties not
+/// named in `required` follow in alphabetical order.
+pub fn schema_text(schema: &Value) -> String {
+    fn write(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                let order: Vec<&str> = map
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                out.push('{');
+                for (index, (key, item)) in map.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push(':');
+                    match (key.as_str(), item) {
+                        ("properties", Value::Object(properties)) => {
+                            let mut keys: Vec<&String> = properties.keys().collect();
+                            keys.sort_by_key(|key| {
+                                order
+                                    .iter()
+                                    .position(|name| name == key)
+                                    .unwrap_or(usize::MAX)
+                            });
+                            out.push('{');
+                            for (index, key) in keys.into_iter().enumerate() {
+                                if index > 0 {
+                                    out.push(',');
+                                }
+                                out.push_str(&Value::String(key.clone()).to_string());
+                                out.push(':');
+                                write(&properties[key], out);
+                            }
+                            out.push('}');
+                        }
+                        _ => write(item, out),
+                    }
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write(schema, &mut out);
+    out
+}
+
 #[derive(Debug)]
 pub struct TransportFailure(pub String);
 impl std::fmt::Display for TransportFailure {
@@ -313,6 +380,15 @@ impl Worker {
                     "Worker cannot crop request images"
                 );
             }
+            if request
+                .get("marks")
+                .is_some_and(|marks| marks.as_array().is_some_and(|m| !m.is_empty()))
+            {
+                ensure!(
+                    self.ready["image_marks"] == true,
+                    "Worker cannot mark request images; update the inference worker"
+                );
+            }
             if let Some(reasoning) = request.get("reasoning") {
                 ensure!(
                     self.ready["reasoning_profiles"]
@@ -361,5 +437,27 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.retire();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::schema_text;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn schema_text_keeps_required_property_order_at_every_level() {
+        let schema = json!({"type":"object","required":["zeta","alpha"],"properties":{
+            "alpha":{"type":"array","items":{"type":"object","required":["quote","end"],
+                "properties":{"end":{"type":"integer"},"quote":{"type":"string"}}}},
+            "zeta":{"type":"string"},
+            "extra":{"type":"string"}}});
+        let text = schema_text(&schema);
+        let position = |needle: &str| text.find(needle).unwrap();
+        assert!(position("\"zeta\"") < position("\"alpha\""));
+        assert!(position("\"alpha\"") < position("\"extra\""));
+        assert!(position("\"quote\"") < position("\"end\""));
+        // The text is the same schema, only reordered.
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), schema);
     }
 }

@@ -18,8 +18,11 @@ pub const INPUT_TOKENS: usize = 6144;
 pub const COMPARISON_OUTPUT_TOKENS: usize = 900;
 pub const ENRICHMENT_OUTPUT_TOKENS: usize = 1400;
 /// Thinking before the constrained answer. Input, thought and answer must fit
-/// the worker's 8,192-token context: 6144 + 300 + 900.
-pub const REASONING_PROFILE: &str = "gemma4-thought-json-v2";
+/// the worker's 8,192-token context: 6144 + 300 + 900. The V4 profile closes a
+/// thought that reaches the budget and still answers from it; V2 (older workers)
+/// fails such a thought and the plain request runs without reasoning.
+pub const REASONING_PROFILE: &str = "gemma4-thought-json-v4";
+pub const FALLBACK_REASONING_PROFILE: &str = "gemma4-thought-json-v2";
 pub const REASONING_TOKENS: usize = 300;
 /// OCR at or above this recognizer score is used as an ordinary reading.
 /// Guess-first default; lower scores stay marked uncertain.

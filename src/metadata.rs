@@ -278,45 +278,174 @@ pub fn fine_gps_usable(asset: &Asset) -> bool {
         && !asset.gps_conflict
         && diameter(&gps_points(&asset.metadata)) <= FINE_GPS_RADIUS_KM
 }
-pub fn resolve(asset: &mut Asset) {
-    asset.capture_day = None;
-    asset.capture_utc = None;
-    let utc: Vec<_> = asset
+pub const DATE_POLICY: &str = "atlas-date-resolution-2";
+/// Widest gap a timezone can explain between a camera's local clock and a UTC
+/// instant: UTC-12 to UTC+14 plus a little slack.
+const TIMEZONE_GAP_SECONDS: i64 = 14 * 3600 + 1800;
+const SAME_INSTANT_SECONDS: i64 = 300;
+const MIN_OFFSET_OBSERVATIONS: usize = 3;
+/// How far a zone's clock may sit from solar time at a longitude: wide zones
+/// (western China, Spain) plus an hour of daylight saving.
+const ZONE_SOLAR_TOLERANCE_MINUTES: f64 = 150.0;
+
+fn utc_values<'a>(
+    asset: &'a Asset,
+    exif: bool,
+) -> impl Iterator<Item = DateTime<chrono::FixedOffset>> + 'a {
+    asset
         .metadata
         .values
         .iter()
-        .filter(|v| v.field == "capture_utc")
+        .filter(move |v| v.field == "capture_utc" && (v.source == "exif") == exif)
         .filter_map(|v| v.value.as_str())
         .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
-        .collect();
-    let locals: Vec<_> = asset
+}
+
+fn local_values(asset: &Asset) -> Vec<NaiveDateTime> {
+    asset
         .metadata
         .values
         .iter()
         .filter(|v| v.field == "capture_local")
         .filter_map(|v| v.value.as_str())
         .filter_map(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
-        .collect();
-    asset.date_conflict = utc.iter().any(|a| {
-        utc.iter()
-            .any(|b| (a.timestamp() - b.timestamp()).abs() > 300)
-    }) || locals
+        .collect()
+}
+
+/// The camera's UTC offset for one photo, in minutes, when its own metadata
+/// shows it: an EXIF offset tag, or an EXIF local time beside a sidecar instant.
+fn observed_offset_minutes(asset: &Asset) -> Option<i32> {
+    let local = *local_values(asset).first()?;
+    let instant = utc_values(asset, true)
+        .next()
+        .or_else(|| utc_values(asset, false).next())?;
+    let seconds = (local - instant.naive_utc()).num_seconds();
+    (seconds.abs() <= TIMEZONE_GAP_SECONDS)
+        .then(|| ((seconds as f64 / 900.0).round() * 15.0) as i32)
+}
+
+/// The UTC offset most of the library's cameras report, used to place photos
+/// whose only date is a sidecar instant. None when too few photos show one or
+/// two offsets tie.
+pub fn library_offset_minutes<'a>(assets: impl IntoIterator<Item = &'a Asset>) -> Option<i32> {
+    let mut counts = std::collections::BTreeMap::<i32, usize>::new();
+    for offset in assets.into_iter().filter_map(observed_offset_minutes) {
+        *counts.entry(offset).or_default() += 1;
+    }
+    let best = counts.values().copied().max()?;
+    let leaders: Vec<_> = counts.iter().filter(|(_, n)| **n == best).collect();
+    (best >= MIN_OFFSET_OBSERVATIONS && leaders.len() == 1).then(|| *leaders[0].0)
+}
+
+/// Offset for a photo with no local clock: the library's usual offset when it
+/// fits the photo's longitude (or there is no GPS), otherwise the longitude's
+/// own half-hour zone. Fitting wraps around the dateline (UTC+13 fits 175°W).
+fn assumed_offset(gps: Option<[f64; 2]>, library: Option<i32>) -> Option<(i32, &'static str)> {
+    match (gps, library) {
+        (Some(point), library) => {
+            let solar = point[1] * 4.0;
+            match library {
+                Some(offset)
+                    if ((f64::from(offset) - solar + 720.0).rem_euclid(1440.0) - 720.0).abs()
+                        <= ZONE_SOLAR_TOLERANCE_MINUTES =>
+                {
+                    Some((
+                        offset,
+                        "library camera offset, consistent with GPS longitude",
+                    ))
+                }
+                _ => Some((
+                    ((solar / 30.0).round() * 30.0) as i32,
+                    "half-hour zone from GPS longitude",
+                )),
+            }
+        }
+        (None, Some(offset)) => Some((offset, "library camera offset")),
+        (None, None) => None,
+    }
+}
+
+/// Camera EXIF outranks Google's sidecar instant. Disagreement a timezone can
+/// explain keeps the camera's date and is recorded; only disagreement no
+/// timezone explains, or sidecars contradicting each other with no camera
+/// record, leaves the photo undated.
+pub fn resolve_with(asset: &mut Asset, library_offset: Option<i32>) {
+    asset.capture_day = None;
+    asset.capture_utc = None;
+    let locals = local_values(asset);
+    let camera: Vec<_> = utc_values(asset, true).collect();
+    let sidecar: Vec<_> = utc_values(asset, false).collect();
+    let disagree = |values: &[DateTime<chrono::FixedOffset>], limit: i64| {
+        values.iter().any(|a| {
+            values
+                .iter()
+                .any(|b| (a.timestamp() - b.timestamp()).abs() > limit)
+        })
+    };
+    let mut notes = Vec::<String>::new();
+    asset.date_conflict = locals
         .iter()
-        .any(|a| locals.iter().any(|b| a.date() != b.date()));
-    // Unknown offset cannot be recovered from agreement; allow adjacent UTC/local days.
-    if let (Some(local), Some(time)) = (locals.first(), utc.first())
-        && (local.date() - time.date_naive()).num_days().abs() > 1
-    {
+        .any(|a| locals.iter().any(|b| a.date() != b.date()))
+        || disagree(&camera, SAME_INSTANT_SECONDS);
+    if let Some(local) = locals.first() {
+        for instant in &sidecar {
+            let gap = match camera.first() {
+                Some(own) => (own.timestamp() - instant.timestamp()).abs(),
+                None => (local.and_utc().timestamp() - instant.timestamp()).abs(),
+            };
+            let limit = if camera.is_empty() {
+                TIMEZONE_GAP_SECONDS
+            } else {
+                SAME_INSTANT_SECONDS
+            };
+            if gap > TIMEZONE_GAP_SECONDS {
+                asset.date_conflict = true;
+            } else if gap > limit {
+                notes.push(format!(
+                    "sidecar instant differs from the camera record by {} min; camera kept",
+                    gap / 60
+                ));
+            }
+        }
+    } else if disagree(&sidecar, SAME_INSTANT_SECONDS) {
         asset.date_conflict = true;
     }
+    let points = gps_points(&asset.metadata);
+    let rough = (diameter(&points) <= REGION_GPS_AGREEMENT_KM)
+        .then(|| points.first().copied())
+        .flatten();
+    let mut basis = "none";
     if !asset.date_conflict {
-        asset.capture_utc = utc
-            .first()
-            .map(|t| t.to_utc().to_rfc3339_opts(SecondsFormat::Secs, true));
-        asset.capture_day = locals
-            .first()
-            .map(|t| t.date().to_string())
-            .or_else(|| utc.first().map(|t| t.date_naive().to_string()));
+        let instant = camera.first().or(sidecar.first());
+        asset.capture_utc = instant.map(|t| t.to_utc().to_rfc3339_opts(SecondsFormat::Secs, true));
+        if let Some(local) = locals.first() {
+            asset.capture_day = Some(local.date().to_string());
+            basis = "camera local time";
+        } else if let Some(t) = instant {
+            match assumed_offset(rough, library_offset) {
+                Some((minutes, why)) => {
+                    let shifted = t.naive_utc() + chrono::Duration::minutes(i64::from(minutes));
+                    asset.capture_day = Some(shifted.date().to_string());
+                    basis = why;
+                    notes.push(format!("local day assumes UTC{:+} min", minutes));
+                }
+                None => {
+                    asset.capture_day = Some(t.date_naive().to_string());
+                    basis = "UTC day (no offset known)";
+                }
+            }
+        }
+    }
+    asset
+        .metadata
+        .values
+        .retain(|v| v.field != "date_resolution");
+    if !locals.is_empty() || !camera.is_empty() || !sidecar.is_empty() {
+        asset.metadata.add(
+            DATE_POLICY,
+            "date_resolution",
+            json!({"day_basis": basis, "conflict": asset.date_conflict, "notes": notes}),
+        );
     }
     let points = gps_points(&asset.metadata);
     let spread = diameter(&points);

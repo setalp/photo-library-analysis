@@ -319,7 +319,40 @@ pub fn select(
     let mut observed = visual::records(store)?;
     observed.extend(records(store)?);
     let mut people = BTreeMap::<String, BTreeSet<String>>::new();
-    for person in scouting::people(store)? {
+    let groups = scouting::people(store)?;
+    // A Google Photos people tag matching a group's review name (or the name its
+    // own tags suggest) also counts as membership, for retrieval only: tags
+    // cover photos that face scouting never scanned.
+    let suggested = scouting::tag_suggestions(store, &groups)?;
+    let mut by_name = BTreeMap::<String, BTreeSet<String>>::new();
+    for person in &groups {
+        for name in person.label.iter().chain(suggested.get(&person.id)) {
+            let key = name.trim().to_lowercase();
+            if !key.is_empty() {
+                by_name.entry(key).or_default().insert(person.id.clone());
+            }
+        }
+    }
+    for asset in &inventory.assets {
+        for value in asset
+            .metadata
+            .values
+            .iter()
+            .filter(|v| v.field == "people_tag")
+        {
+            if let Some(ids) = value
+                .value
+                .as_str()
+                .and_then(|name| by_name.get(&name.trim().to_lowercase()))
+            {
+                people
+                    .entry(asset.id.clone())
+                    .or_default()
+                    .extend(ids.iter().cloned());
+            }
+        }
+    }
+    for person in groups {
         for face in person.faces {
             people
                 .entry(face.asset)
@@ -583,6 +616,7 @@ fn observe(
     let mut context = crate::workflow::image_context(store, &faces, &ocr)?;
     crate::animals::scene::context(store, source, &mut context)?;
     crate::workflow::add_owner_context(&mut context, Some(&asset));
+    crate::workflow::add_capture_context(&mut context, Some(&asset));
     let prompt = crate::workflow::observation_prompt(&context)?;
     let schema = crate::workflow::observation_schema(&context)?;
     let input = job_input(
@@ -655,7 +689,7 @@ fn observe(
                         .min(Duration::from_millis(policy::STARTUP_DEADLINE_MS)),
                 )?);
             }
-            let request = json!({"id":id,"image":original.path(),"prompt":prompt,"schema":schema.to_string(),"max_tokens":config.max_tokens});
+            let request = json!({"id":id,"image":original.path(),"prompt":prompt,"schema":crate::worker::schema_text(&schema),"max_tokens":config.max_tokens});
             if job.prepared.is_none() {
                 let measurement = worker.as_mut().unwrap().request_bounded(
                     &json!({"measure":[request.clone()]}),

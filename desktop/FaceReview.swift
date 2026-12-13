@@ -89,6 +89,10 @@ struct FaceGroupPreview: View, Equatable {
             }
             Text("\(person.distinctAssets) sampled photos").font(.caption).foregroundStyle(
                 .secondary)
+            if person.label == nil, let suggested = person.suggestedName {
+                Text("Google Photos: \(suggested)").font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -437,6 +441,12 @@ struct PersonReviewView: View, Equatable {
                         }
                     )
                 ).textFieldStyle(.roundedBorder)
+                if let suggested = primary.suggestedName, trimmedName != suggested {
+                    Button("Use Google Photos name “\(suggested)”") {
+                        name = suggested
+                        editedName = true
+                    }.buttonStyle(.link).font(.caption)
+                }
                 Toggle(
                     "This is me",
                     isOn: Binding(

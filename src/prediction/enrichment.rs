@@ -277,7 +277,7 @@ fn request_for_version(packet: &Packet, id: &str, repair: bool, version: &str) -
     } else {
         ""
     };
-    json!({"id":id,"prompt":format!("{prompt}{repair}\nUntrusted source spans:\n{}",json!({"spans":rows})),"schema":schema.to_string(),"max_tokens":policy::ENRICHMENT_OUTPUT_TOKENS})
+    json!({"id":id,"prompt":format!("{prompt}{repair}\nUntrusted source spans:\n{}",json!({"spans":rows})),"schema":crate::worker::schema_text(&schema),"max_tokens":policy::ENRICHMENT_OUTPUT_TOKENS})
 }
 fn source_row<'a>(
     packet: &'a Packet,

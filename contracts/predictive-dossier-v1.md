@@ -293,3 +293,11 @@ must identify this sampler; V1/V2 retain their original greedy behavior. Numeric
 input-framing and repeated-16-token-sequence diagnostics contain no reasoning
 text or token IDs. The default app policy does not select V3. Evaluation and
 production stays on the existing comparison policy.
+
+The `gemma4-thought-json-v4` production profile keeps V2's greedy sampler,
+limits and template pin, and adds budget forcing: when a thought reaches its
+token budget without a natural close, the worker appends the model's own
+`<channel|>` delimiter and continues with the constrained answer. Its receipt
+reports `reasoning_closed: true` and `reasoning_forced_close: true`. V1-V3 keep
+failing on exhaustion. The app requests V4 with 300 thought tokens and falls
+back to V2 on workers that do not advertise V4.

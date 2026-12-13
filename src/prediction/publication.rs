@@ -301,6 +301,23 @@ pub fn derive(store: &Store) -> Result<(EvidenceIndex, DossierSnapshot)> {
     )
 }
 
+/// Guess passes that run on every publication: pair-photo and library-prior
+/// relationship guesses, then refreshed wording. Evaluation applies the same
+/// passes so its scores describe the findings the reader sees.
+pub(crate) fn apply_guesses(
+    store: &Store,
+    index: &EvidenceIndex,
+    predictions: &mut [Prediction],
+) -> Result<()> {
+    // A guess never blocks publication.
+    let (verdicts, generation_apart) = pair_scene::readings(store, index).unwrap_or_default();
+    relationships::guess_from_pair_scenes(index, predictions, &verdicts)?;
+    relationships::guess_from_library(index, predictions, &generation_apart)?;
+    domains::refresh_wording(index, predictions);
+    relationships::refresh_wording(index, predictions);
+    Ok(())
+}
+
 fn project(
     store: &Store,
     mut index: EvidenceIndex,
@@ -318,15 +335,7 @@ fn project(
     if let Some(state) = store.get_json::<ProviderState>("dossier_followup_provider")? {
         index.providers.insert("question_discovery".into(), state);
     }
-    relationships::guess_from_pair_scenes(
-        &index,
-        &mut predictions,
-        // A guess never blocks publication.
-        &pair_scene::verdicts(store, &index).unwrap_or_default(),
-    )?;
-    relationships::guess_from_library(&index, &mut predictions)?;
-    domains::refresh_wording(&index, &mut predictions);
-    relationships::refresh_wording(&index, &mut predictions);
+    apply_guesses(store, &index, &mut predictions)?;
     animal_domain::refresh_wording(&index, &mut predictions)?;
     let geography = geographic::augment(store, &mut index.clone())?;
     let (maps, maps_limited) = project_maps(store, &index, &predictions, &geography)?;

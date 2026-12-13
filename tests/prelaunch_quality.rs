@@ -87,7 +87,7 @@ fn asset(points: &[[f64; 2]]) -> Asset {
     for p in points {
         a.metadata.add("fixture", "gps", json!(p));
     }
-    metadata::resolve(&mut a);
+    metadata::resolve_with(&mut a, None);
     a
 }
 #[test]

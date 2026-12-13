@@ -546,11 +546,97 @@ pub fn refinement_plan(
     Ok(crate::face_clustering::plan(&eligible))
 }
 
+/// Names the library owner already gave in Google Photos, per face group.
+///
+/// A photo with one detected face and one people tag is a near-certain label
+/// for that face; such photos vote first, but one of them alone must agree
+/// with the group's most common tag. Otherwise a tag present on at least half
+/// of a group's photos (and at least two) is suggested. Photos excluded at
+/// review do not vote. A suggestion is shown at review; it never names a
+/// group by itself.
+pub fn tag_suggestions(store: &Store, groups: &[Person]) -> Result<BTreeMap<String, String>> {
+    if groups.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(tags) = store.snapshot()?.people_tags()? else {
+        return Ok(BTreeMap::new());
+    };
+    let excluded = crate::evidence::excluded(store)?;
+    let tags: BTreeMap<&str, Vec<&str>> = tags
+        .iter()
+        .filter(|(asset, _)| !excluded.contains(*asset))
+        .map(|(asset, names)| (asset.as_str(), names.iter().map(String::as_str).collect()))
+        .collect();
+    if tags.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut faces_per_asset = BTreeMap::<&str, usize>::new();
+    for face in groups.iter().flat_map(|group| &group.faces) {
+        *faces_per_asset.entry(&face.asset).or_default() += 1;
+    }
+    let leader = |counts: BTreeMap<&str, usize>| {
+        let mut ranked: Vec<_> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        match ranked.as_slice() {
+            [] => None,
+            [(name, count)] => Some((name.to_string(), *count)),
+            [(name, count), (_, next), ..] => (count > next).then(|| (name.to_string(), *count)),
+        }
+    };
+    let mut suggestions = BTreeMap::new();
+    for group in groups {
+        let assets: BTreeSet<&str> = group.faces.iter().map(|f| f.asset.as_str()).collect();
+        let (mut strong, mut weak) = (BTreeMap::new(), BTreeMap::new());
+        for asset in &assets {
+            let Some(names) = tags.get(asset) else {
+                continue;
+            };
+            if names.len() == 1 && faces_per_asset.get(asset) == Some(&1) {
+                *strong.entry(names[0]).or_insert(0) += 1;
+            }
+            for name in names {
+                *weak.entry(*name).or_insert(0) += 1;
+            }
+        }
+        let common = leader(weak.clone());
+        let choice = leader(strong)
+            .filter(|(name, count)| {
+                *count >= 2 || common.as_ref().is_some_and(|(top, _)| top == name)
+            })
+            .or_else(|| common.filter(|(_, count)| *count >= 2 && count * 2 >= assets.len()));
+        if let Some((name, _)) = choice {
+            suggestions.insert(group.id.clone(), name);
+        }
+    }
+    Ok(suggestions)
+}
+
+/// Face groups for the review screen, each with any Google Photos name.
+pub fn people_for_review(store: &Store) -> Result<Value> {
+    let _snapshot = store.snapshot()?;
+    let groups = people(store)?;
+    let names = tag_suggestions(store, &groups)?;
+    let mut rows = serde_json::to_value(&groups)?;
+    for row in rows.as_array_mut().into_iter().flatten() {
+        if let Some(name) = row["id"].as_str().and_then(|id| names.get(id)) {
+            row["suggested_name"] = json!(name);
+        }
+    }
+    Ok(rows)
+}
+
 /// Similarity ranks human review candidates; it never merges or labels a face.
+/// Groups carrying the same Google Photos name as the reference come first.
 pub fn merge_suggestions(store: &Store, person: &str) -> Result<Value> {
     let _snapshot = store.snapshot()?;
     let excluded = crate::evidence::excluded(store)?;
     let groups = people(store)?;
+    let names = tag_suggestions(store, &groups)?;
+    let same_name = |id: &str| {
+        names
+            .get(person)
+            .is_some_and(|name| names.get(id) == Some(name))
+    };
     let reference = groups
         .iter()
         .find(|p| p.id == person)
@@ -579,13 +665,22 @@ pub fn merge_suggestions(store: &Store, person: &str) -> Result<Value> {
             }
         }
         if let Some((score, left, right)) = best {
-            candidates.push((score, &group.id, json!({"person_id":group.id,"reference_face":left,"candidate_face":right,"similarity":score})));
+            let mut row = json!({"person_id":group.id,"reference_face":left,"candidate_face":right,"similarity":score});
+            if same_name(&group.id) {
+                row["same_google_photos_name"] = json!(true);
+            }
+            candidates.push((score, &group.id, row));
         }
     }
-    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+    candidates.sort_by(|a, b| {
+        same_name(b.1)
+            .cmp(&same_name(a.1))
+            .then(b.0.total_cmp(&a.0))
+            .then(a.1.cmp(b.1))
+    });
     let suggestions: Vec<_> = candidates
         .iter()
-        .take_while(|(score, _, _)| *score >= 0.35)
+        .take_while(|(score, id, _)| same_name(id) || *score >= 0.35)
         .take(12)
         .map(|(_, _, row)| row)
         .collect();

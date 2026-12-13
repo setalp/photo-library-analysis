@@ -378,7 +378,9 @@ pub fn enrich(
         )?;
         crate::animals::scene::context(store, id, &mut context)?;
         crate::workflow::add_document_clues(&mut context, document_clues.get(id));
-        crate::workflow::add_owner_context(&mut context, inv.assets.iter().find(|a| a.id == *id));
+        let asset = inv.assets.iter().find(|a| a.id == *id);
+        crate::workflow::add_owner_context(&mut context, asset);
+        crate::workflow::add_capture_context(&mut context, asset);
         let request_id =
             digest(format!("{id}/{version}/{}", serde_json::to_string(&context)?).as_bytes());
         // Reuse a matching completed preview observation instead of repeating it.
@@ -486,7 +488,7 @@ pub fn enrich(
             schema["properties"]["documentary"]["maxItems"] = json!(6);
         }
         Ok(
-            json!({"id":job.id,"image":path,"prompt":prompt,"schema":schema.to_string(),"max_tokens":max_tokens}),
+            json!({"id":job.id,"image":path,"prompt":prompt,"schema":crate::worker::schema_text(&schema),"max_tokens":max_tokens}),
         )
     };
     // Measure actual processor input lengths before grouping. Filename length,

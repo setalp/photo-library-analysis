@@ -417,7 +417,7 @@ fn without_a_model_choice_a_kinship_name_gives_the_guess_and_its_direction() {
         leading(&p[0]),
         BTreeSet::from([Predicate::UnresolvedConnection])
     );
-    relationships::guess_from_library(&index, &mut p).unwrap();
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
     let lead: Vec<_> = p[0].candidates.iter().filter(|c| c.leading).collect();
     assert_eq!(lead.len(), 1);
     assert_eq!(lead[0].predicate, Predicate::ParentOf);
@@ -432,7 +432,7 @@ fn without_a_model_choice_a_kinship_name_gives_the_guess_and_its_direction() {
 #[test]
 fn without_a_name_cue_library_counts_give_a_default_guess_and_a_model_choice_wins() {
     let (index, mut p) = guess_fixture(None, &["s1", "s2"]);
-    relationships::guess_from_library(&index, &mut p).unwrap();
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
     assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::FriendOf]));
     assert_eq!(p[0].wording, "Possible friend");
     // A role the current comparison preferred is never replaced by the rule.
@@ -443,7 +443,7 @@ fn without_a_name_cue_library_counts_give_a_default_guess_and_a_model_choice_win
         c.model_preference = Some(c.predicate == Predicate::SiblingOf);
     }
     relationships::rank(&mut p[0], &index.evidence).unwrap();
-    relationships::guess_from_library(&index, &mut p).unwrap();
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
     assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::SiblingOf]));
 }
 
@@ -495,7 +495,7 @@ fn a_pair_photo_guess_leads_with_its_direction_and_ordinary_names_carry_no_role(
     assert_eq!(lead[0].assessment_method, relationships::PAIR_SCENE);
     p[0].validate(&index.evidence).unwrap();
     // The later library rule keeps the photo guess.
-    relationships::guess_from_library(&index, &mut p).unwrap();
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
     assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::ParentOf]));
     // A role word in the reviewed name still outranks the photos.
     let (index, mut p) = guess_fixture(Some("Mom"), &["s1", "s2"]);
@@ -516,4 +516,133 @@ fn a_pair_photo_guess_leads_with_its_direction_and_ordinary_names_carry_no_role(
     let before = leading(&p[0]);
     relationships::guess_from_pair_scenes(&index, &mut p, &BTreeMap::new()).unwrap();
     assert_eq!(leading(&p[0]), before);
+}
+
+fn dated(index: &mut EvidenceIndex, days: &[(&str, &str)]) {
+    use library_atlas::model::{Asset, Metadata};
+    for (id, day) in days {
+        index.sources.insert(
+            (*id).into(),
+            Asset {
+                id: (*id).into(),
+                kind: "still".into(),
+                copies: vec![],
+                metadata: Metadata::default(),
+                capture_day: Some((*day).into()),
+                capture_utc: None,
+                date_conflict: false,
+                gps: None,
+                gps_conflict: false,
+                origin: "camera".into(),
+            },
+        );
+    }
+}
+
+fn named(index: &mut EvidenceIndex, id: &str, label: &str) {
+    index.entities.insert(
+        id.into(),
+        DossierEntity {
+            subject: person(id),
+            entity_revision: "fixture".into(),
+            display_label: label.into(),
+            aliases: vec![],
+            origin: EntityOrigin::FaceCluster,
+            owner: id == "a",
+            source_subject_links: BTreeSet::new(),
+            thumbnail_source: None,
+            distinct_days: 0,
+            coverage: BTreeMap::new(),
+        },
+    );
+}
+
+#[test]
+fn the_library_prior_never_calls_someone_a_generation_apart_a_partner() {
+    let photos = ["s1", "s2", "s3", "s4", "s5"];
+    let days = [
+        ("s1", "2019-03-01"),
+        ("s2", "2019-09-01"),
+        ("s3", "2020-03-01"),
+        ("s4", "2021-03-01"),
+        ("s5", "2021-09-01"),
+    ];
+    let (mut index, mut p) = guess_fixture(None, &photos);
+    dated(&mut index, &days);
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::PartnerOf]));
+    // The same counts for a young child: family, not partner.
+    let (mut index, mut p) = guess_fixture(None, &photos);
+    dated(&mut index, &days);
+    let apart = BTreeSet::from(["b".to_string()]);
+    relationships::guess_from_library(&index, &mut p, &apart).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::RelativeOf]));
+}
+
+#[test]
+fn one_day_together_gives_no_guess_and_a_shared_family_name_suggests_family() {
+    let (mut index, mut p) = guess_fixture(None, &["s1", "s2"]);
+    dated(&mut index, &[("s1", "2020-05-01"), ("s2", "2020-05-01")]);
+    let before = leading(&p[0]);
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
+    assert_eq!(leading(&p[0]), before);
+    let (mut index, mut p) = guess_fixture(Some("Ravi Rao"), &["s1", "s2"]);
+    named(&mut index, "a", "Asha Rao");
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::RelativeOf]));
+    // A kinship word typed in review still decides after one day together.
+    let (mut index, mut p) = guess_fixture(Some("Mom"), &["s1", "s2"]);
+    dated(&mut index, &[("s1", "2020-05-01"), ("s2", "2020-05-01")]);
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::ParentOf]));
+}
+
+#[test]
+fn office_scenes_support_only_the_colleague_role_and_lead_the_rule_guess() {
+    let (mut index, prediction) = fixture(vec![
+        context("s1", ContextFeature::Copresence),
+        context("s2", ContextFeature::Copresence),
+        context("s1", ContextFeature::ProfessionalInteraction),
+        context("s2", ContextFeature::ProfessionalInteraction),
+    ]);
+    let office: BTreeSet<_> = index
+        .evidence
+        .values()
+        .filter(|r| {
+            matches!(&r.feature, EvidenceFeature::Context { feature, .. }
+                if *feature == ContextFeature::ProfessionalInteraction)
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    let support = |predicate| {
+        prediction
+            .candidates
+            .iter()
+            .find(|c| c.predicate == predicate)
+            .unwrap()
+            .support
+            .clone()
+    };
+    assert!(office.is_subset(&support(Predicate::ColleagueOf)));
+    assert!(office.is_disjoint(&support(Predicate::PartnerOf)));
+    assert!(office.is_disjoint(&support(Predicate::FriendOf)));
+    prediction.validate(&index.evidence).unwrap();
+    // With no name cue, the rule guess follows the office scenes.
+    index.scope = Some(scope::DossierScope {
+        version: "fixture".into(),
+        owner: Some(person("a")),
+        named_subject_ids: BTreeSet::from(["b".to_string()]),
+        status: "fixture".into(),
+        owner_source_ids: BTreeSet::new(),
+        owner_document_source_ids: BTreeSet::new(),
+        relevant_source_ids: BTreeSet::new(),
+    });
+    let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    index.appearances = BTreeMap::from([
+        ("a".to_string(), set(&["s1", "s2"])),
+        ("b".to_string(), set(&["s1", "s2"])),
+    ]);
+    let mut p = vec![prediction];
+    relationships::guess_from_library(&index, &mut p, &BTreeSet::new()).unwrap();
+    assert_eq!(leading(&p[0]), BTreeSet::from([Predicate::ColleagueOf]));
 }

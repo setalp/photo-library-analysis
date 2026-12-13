@@ -133,6 +133,20 @@ pub fn observation_schema(context: &Value) -> Result<Value> {
         add(branch, ordinary);
     }
     crate::animals::scene::extend_schema(context, &mut schema)?;
+    // Sections added above were appended after `uncertainties`; the model writes
+    // fields in `required` order, so keep uncertainties after what they qualify.
+    let last = |schema: &mut Value| {
+        if let Some(required) = schema["required"].as_array_mut()
+            && let Some(index) = required.iter().position(|name| name == "uncertainties")
+        {
+            let name = required.remove(index);
+            required.push(name);
+        }
+    };
+    last(&mut schema);
+    for branch in schema["anyOf"].as_array_mut().into_iter().flatten() {
+        last(branch);
+    }
     Ok(schema)
 }
 
@@ -211,6 +225,34 @@ pub fn add_owner_context(context: &mut Value, asset: Option<&crate::model::Asset
         && owner.as_object().is_some_and(|o| !o.is_empty())
     {
         context["owner_context"] = owner;
+    }
+}
+
+/// When and roughly where the photo was taken, from its own metadata: the
+/// local capture day with its weekday and the nearest town. Conflicting dates
+/// or GPS readings are left out rather than guessed.
+pub fn add_capture_context(context: &mut Value, asset: Option<&crate::model::Asset>) {
+    let Some(asset) = asset else { return };
+    let mut capture = serde_json::Map::new();
+    if !asset.date_conflict
+        && let Some(day) = asset
+            .capture_day
+            .as_deref()
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    {
+        capture.insert(
+            "date".into(),
+            json!(day.format("%Y-%m-%d (%A)").to_string()),
+        );
+    }
+    if !asset.gps_conflict
+        && let Some([lat, lon]) = asset.gps
+        && let Some(place) = crate::localities::resolve(lat, lon)
+    {
+        capture.insert("place".into(), json!(place.label));
+    }
+    if !capture.is_empty() {
+        context["capture_context"] = Value::Object(capture);
     }
 }
 

@@ -454,6 +454,45 @@ pub fn import(
 
 use rusqlite::OptionalExtension;
 
+/// The media path a Takeout sidecar describes and its duplicate counter.
+/// Handles `.json`, `.supplemental-metadata.json` and Google's truncations of
+/// that suffix (`.supplemental-met.json`, `.suppl.json`), with the counter
+/// either before `.json` or after the media extension.
+pub(crate) fn sidecar_target(path: &str) -> (String, Option<String>) {
+    let mut stem = path.strip_suffix(".json").unwrap_or(path);
+    let mut counter = None;
+    if let Some(open) = stem.rfind('(')
+        && let Some(digits) = stem[open + 1..].strip_suffix(')')
+        && !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+    {
+        counter = Some(digits.to_string());
+        stem = &stem[..open];
+    }
+    if let Some((head, tail)) = stem.rsplit_once('.')
+        && !tail.is_empty()
+        && !tail.contains('/')
+        && "supplemental-metadata".starts_with(tail)
+    {
+        stem = head;
+    }
+    (stem.to_string(), counter)
+}
+
+/// `IMG_1.jpg` with counter 1 is `IMG_1(1).jpg`.
+fn numbered(path: &str, counter: &str) -> String {
+    let (folder, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
+    let named = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}({counter}).{ext}"),
+        _ => format!("{name}({counter})"),
+    };
+    if folder.is_empty() {
+        named
+    } else {
+        format!("{folder}/{named}")
+    }
+}
+
 fn assemble(store: &Store) -> Result<Inventory> {
     let mut coverage = Coverage {
         archive_count: store
@@ -548,21 +587,29 @@ fn assemble(store: &Store) -> Result<Inventory> {
     }
     for (archive, path, value) in sidecars {
         // Exact sibling names take priority; never join globally by a basename.
-        let base = path
-            .strip_suffix(".supplemental-metadata.json")
-            .or_else(|| path.strip_suffix(".json"))
-            .unwrap_or(&path);
+        // A duplicate counter (`IMG_1.jpg(1).json`) names the numbered copy
+        // `IMG_1(1).jpg`, never the original its title still names.
+        let (base, counter) = sidecar_target(&path);
         let folder = path
             .rsplit_once('/')
             .map(|(d, _)| format!("{d}/"))
             .unwrap_or_default();
         let title = value["title"].as_str();
-        let exact = by_path.get(base);
+        let exact = match &counter {
+            Some(n) => by_path
+                .get(&numbered(&base, n))
+                .or_else(|| by_path.get(path.strip_suffix(".json").unwrap_or(&path))),
+            None => by_path.get(&base),
+        };
         let titled = title.and_then(|t| {
             if t.contains('/') || t.contains('\\') {
                 None
             } else {
-                by_path.get(&format!("{folder}{t}"))
+                let name = match &counter {
+                    Some(n) => numbered(t, n),
+                    None => t.to_string(),
+                };
+                by_path.get(&format!("{folder}{name}"))
             }
         });
         let matches = match (exact, titled) {
@@ -602,7 +649,10 @@ fn assemble(store: &Store) -> Result<Inventory> {
                 });
             }
         }
-        metadata::resolve(asset);
+    }
+    let library_offset = metadata::library_offset_minutes(assets.values());
+    for asset in assets.values_mut() {
+        metadata::resolve_with(asset, library_offset);
         if asset.kind == "still" {
             coverage.unique_stills += 1;
         } else {
