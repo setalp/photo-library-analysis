@@ -5,8 +5,8 @@ The Rust producer is `src/prediction/`; the Swift decoder is
 `predictive-dossier-v1.fixture.json`. This contract is independent of legacy
 `Claim`, `Fact`, `cross_episode_question` and their evidence-selection sanitizer.
 New runs use `atlas-automatic-dossier-2`, which adds explicitly attributed animal
-scene observations. Automatic v1 runs retain their original observation contract;
-legacy runs retain `atlas-fresh-pipeline-3` and saved worker/model pins.
+scene observations. Workspaces from older run policies (automatic v1,
+`atlas-fresh-pipeline-3`) cannot be resumed; the app asks for a new run.
 
 ## Identity, evidence and revisions
 
@@ -62,11 +62,14 @@ All following kinds use schema version1 in existing `derived_plans`:
 | `dossier-followup-v1` | retrieval provider | Saved finite tranche/checkpoint |
 | `dossier-publication-v1` | publication adapter | Immutable manifest and snapshot |
 
-Optional edits use a separate `dossier-review-history-v1` history. User assertions
-and confirmations remain typed `user_correction` dependencies, not source quotes.
-Confirmations retain the exact selected candidate/value/direction/period. Display
-names never become evidence. Rejected findings survive evidence revisions; split
-identities retain an unresolved edit instead of transferring it silently.
+People and pet names, merges and the “This is me” choice are made only at the
+review, before Continue. Animal naming there is a typed `user_correction`
+dependency, not a source quote. Display names never become evidence. A saved
+report cannot be edited. Continue needs exactly one person marked “This is me”
+(none only when a completed face scan found no face at all, hidden groups
+included; that report has no owner) and sets the run to pending in the same
+save, so a run stopped right after it resumes; afterwards `feedback`, `undo`
+and `animal-feedback` are refused with `review_closed`.
 
 Every dispatched attempt first reserves runtime in a writer transaction. Startup,
 measurement, execution and repairs share that reservation. Missing completion
@@ -98,34 +101,42 @@ Commands retain the `library-atlas --work WORKSPACE` convention:
 | --- | --- |
 | `published-dossier [--publication-id ID]` | Immutable manifest, typed dossier and Markdown; no inference |
 | `export-dossier` | New coherent publication from available evidence/current validated results |
-| `publication-evidence PUBLICATION PREDICTION` | Saved prediction, evidence text/regions, source refs and distinct live exclusion overlay |
+| `publication-evidence PUBLICATION PREDICTION` | Saved prediction, evidence text/regions, source refs and a separate `current_overlay` of excluded sources (empty unless the run holds exclusions) |
 | `extract-publication-source PUBLICATION SOURCE --output PATH` | Exact hash-verified bytes using saved archive membership; no policy decode |
-| `publication-source-evidence PUBLICATION SOURCE...` | Saved animal/place source evidence and current exclusion overlay |
+| `publication-source-evidence PUBLICATION SOURCE...` | Saved animal/place source evidence and the same `current_overlay` |
 | `locate-publication-source PUBLICATION SOURCE ARCHIVE` | Verify an alternate archive locator against immutable source membership/content |
-| `publication-status` | Lightweight newest saved publication pointer, independent of run completion |
-| `dossier-edit-context PUBLICATION [PREDICTION]` | Current basis/edit revision for optional editing |
-| `review-dossier --json REQUEST` | Atomic conflict-checked edit followed by coherent publication |
-| `reconcile-dossier --native-worker PATH --inference-worker PATH --model PATH` | Refresh dependent work under remaining frozen allowances |
+| `publication-status` | Latest saved publication ID and whether this build can open it (`current_version`), independent of run completion |
 | `prepare-animal-model MANIFEST [--policy POLICY] [--experimental]` | Verify and register explicit local identity assets |
 | `run-animal-model --native-worker PATH` | Resume bounded animal embeddings/grouping and publish |
 | `animal-model-status` | Read model availability and empirical policy state |
 | `evaluate-dossier REQUEST` | Annotation-blind engine evaluation projection |
 | `map-work-status PUBLICATION` | Separate finite map queue status |
-| `prepare-publication-maps PUBLICATION [--new-allowance]` | Map-only recovery; never resets inference |
+| `prepare-publication-maps PUBLICATION [--new-allowance] [--inference-worker PATH --model PATH]` | Map-only recovery; never resets inference. With a worker and model, a place renamed by map work rewrites the written profile |
 
-Historical responses carry `schema_version` and `publication_id`; evidence adds
-`prediction_id` and `basis_hash`. Errors distinguish unsupported_schema,
-missing_saved_artifact, unavailable_source and hash_mismatch; current-state
+Only the latest publication is kept. The transaction that saves a report (or
+confirms an unchanged one) deletes every older publication, the evidence rows
+and findings only those held, and older evidence indexes; their JSON/Markdown
+files are deleted right after commit. A request naming a deleted publication
+fails with missing_saved_artifact; the app compares the shown ID with
+`publication-status` and loads the latest report. A saved report whose schema,
+rule or reader versions differ from the running build is refused whole with
+`other_version`, never read in part, rebuilt or deleted; `publication-status`
+reports `current_version: false` and the app asks for a new run.
+
+Responses carry `schema_version` and `publication_id`; evidence adds
+`prediction_id` and `basis_hash`. Errors distinguish other_version,
+unsupported_schema, missing_saved_artifact, unavailable_source and hash_mismatch; current-state
 `inspect` remains a different endpoint. Source output never overwrites different
 bytes. Cached source readers hold shared file locks through extraction lifetime.
-Exclusion changes current analysis; it does not purge historical source evidence.
+Exclusions, when a run holds any, change current analysis; they do not purge
+the latest report's saved source evidence. No current command adds them.
 
 Artifacts are prepared outside the writer. Commit recomputes the semantic basis
 under the writer lock, saves the manifest and changes the latest pointer together.
 There are at most two immediate refresh retries; subsequent changes persist a
-refresh-needed outcome and preserve the previous publication. Convenience files
+refresh-needed outcome and preserve the previous (latest) publication. Convenience files
 are updated after commit. Every JSON/Markdown/map artifact has a relative path,
-size and content hash. Historical reads verify core JSON/Markdown immediately;
+size and content hash. Reads of the saved report verify core JSON/Markdown immediately;
 map PNG validation happens lazily at display/repair so a damaged map does not
 block text or source access. Readers never substitute current derived data. Snapshot paths cannot escape the workspace through traversal or
 symlinks.
@@ -142,8 +153,9 @@ is separate from individual matching; unavailable identity is not a pet match.
 
 The 9 December generality revision uses `dossier-person-appearance-v2`,
 `candidate-policy-v4`, `hypothesis-comparison-v5`, `hypothesis-ranker-v6` and
-`role-compatibility-v2`. The engine keeps the historical version identifiers
-and can read saved publications. V2 appearances keep actor-bound descriptions
+`role-compatibility-v2`. Current runs use `hypothesis-comparison-v8` and
+`hypothesis-ranker-v7`; a workspace from an older run policy cannot be resumed
+and a saved report from another build is refused (`other_version`). V2 appearances keep actor-bound descriptions
 and producer counts; unlinked freeform scene narrative is not copied into every
 actor's evidence. V5 comparison
 gives each role/polarity a chance within the packet, records omitted evidence counts,
@@ -165,11 +177,12 @@ their original contract version.
 canonical copy/episode groups. Its default-empty optional policy field preserves
 legacy plan serialization and hashes. The observation input/worker contract stays
 `relationship-scene-v1`, allowing unchanged successful observations to be reused.
-Uncovered named pairs are counted as a gap. Fresh runtime repeats bounded selection
-after discovery and at the finite final pass, using the same cumulative allowances.
-Source-only Unicode name matches select retrieval candidates; they do not establish
-identity, presence or relationships. The preceding v3 behavior is described below
-for compatibility and development history.
+Uncovered named pairs are counted as a gap. Source-only Unicode name matches select
+retrieval candidates; they do not establish identity, presence or relationships.
+The current selection is v3, described below. The relationship-scene pass itself
+is off in this build (`RELATIONSHIP_SCENES` in `runtime.rs`): measured on a run, it
+added person descriptions but changed no role. Pair scenes and library statistics
+decide roles, and saved scene observations are still read.
 
 The subsequent provider-independent evidence revision uses
 `hypothesis-comparison-v6`, `hypothesis-ranker-v7`,
@@ -192,8 +205,7 @@ Scene selection v3 keeps initial two-per-pair nomination rounds and allows up to
 eight nominations for uncertain pairs after discovery or during the finite final
 pass. Shared images use a stable owner/named face roster and may incidentally
 cover additional pairs. The 24-source, 600,000 ms cumulative scene allowance and
-two-attempt ceiling remain unchanged. Explicit refinement freezes a deterministic
-expanded candidate pool from original analytical inputs, not model assessments.
+two-attempt ceiling remain unchanged. There is no separate relationship pass.
 Empty/v2 scene plans remain accepted; SceneInput and observation jobs remain v1.
 Question selection v2 prioritizes both members of a pair over counterpart-only
 sources, without letting owner-only photos match every relationship question.
@@ -223,15 +235,9 @@ relevance only. The absent optional `model_preference` field serializes exactly 
 before, preserving historical candidate fingerprints. Compact request aliases
 retain the full durable ID/source mapping in the saved packet.
 
-Fresh analysis uses its existing follow-up allowance for at most 24 selected
-already-analyzed photo checks. The explicit `refine-relationships --inference-worker
-PATH --model PATH` command creates a separately registered pass with parent
-publication/input lineage: at most 24 scene observations, 24 comparisons and one
-shared 20-minute runtime allowance, including a 10-minute scene sublimit, ten
-content repairs and at most two attempts per logical job. Reservations count
-against both applicable limits before dispatch. Unchanged inputs reuse that pass
-and cached success; reports and results cannot refill it. It never changes the original
-allowance or dispatches maps, native rescanning or source-text enrichment.
+While the relationship-scene pass is off, fresh analysis spends no follow-up
+allowance on it. When on, it checks at most 24 selected already-analyzed photos
+within the existing follow-up allowance.
 
 Engineering checks use fictional data and do not establish prediction accuracy.
 The implementation ledger records integration status, tokenizer measurements,
@@ -245,16 +251,21 @@ each workspace. New work uses `source-text-enrichment-v3`. Existing enrichment
 jobs retain their exact `prompt_version`; a workspace without an explicit marker
 infers its pin from those jobs. Mixed or unsupported pins are rejected. A new
 prompt does not reset successful receipts, exhausted attempts, repair counts or
-time charges. Historical immutable publications retain their original contracts.
+time charges. A saved report made under another contract is refused
+(`other_version`), not read or rebuilt; the app asks for a new run.
 
 All three contract files remain bundled. V1 retains its original request and
 repair templates. V2 adds explicit empty/entity-only outputs and excludes neutral
 statements and null statement objects, which attribution validation already
 rejected. V3 preserves that schema and adds a complete named relationship example,
 both-participant quote requirements, possessive/inverse direction and explicit
-speaker rules. Its repair template is separately pinned. The validator remains
-`source-span-validation-v3`: exact source quotations, subject/type binding,
-direction, polarity and context validation are unchanged.
+speaker rules. Its repair template is separately pinned. The validator is
+`source-span-validation-v4`: exact source quotations, subject/type binding,
+direction, polarity and context validation as in v3, plus relationship
+sentences in further languages. Outside English and Hindi, a symmetric
+relationship needs both people, a word for it and no denial, question or hearsay
+word; a parent edge needs labelled name and parent fields, and a free-text
+parent or child word supports only `relative_of`.
 
 Every normal and repair request is measured with its pinned schema and prompt;
 6144 input tokens, 1400 output tokens, one repair/two combined attempts, and the
@@ -282,9 +293,9 @@ reasoning tokens under the same template pin, measured-input ceiling and 8,192
 combined-token ceiling. V1 retains its 768-token ceiling. The evaluation runner
 allows 600 seconds per V2 response and at most 5,400 seconds per explicitly
 requested experiment. This capability does not change the saved app RunPolicy,
-its V1 request configuration, default model selection or production allowance.
+default model selection or production allowance; the app's profile is V4 (below).
 The larger-budget comparison is retained separately in the ranked-inference
-report; older app/worker pins and publications remain unchanged.
+report.
 
 The separate native-only `gemma4-thought-json-v3` diagnostic profile retains V2's
 limits and uses thought-channel sampling (temperature 1, top-p 0.95, top-k 64,
@@ -299,5 +310,5 @@ limits and template pin, and adds budget forcing: when a thought reaches its
 token budget without a natural close, the worker appends the model's own
 `<channel|>` delimiter and continues with the constrained answer. Its receipt
 reports `reasoning_closed: true` and `reasoning_forced_close: true`. V1-V3 keep
-failing on exhaustion. The app requests V4 with 300 thought tokens and falls
+failing on exhaustion. The app requests V4 with 128 thought tokens and falls
 back to V2 on workers that do not advertise V4.

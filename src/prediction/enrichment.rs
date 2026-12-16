@@ -151,6 +151,9 @@ pub struct EnrichmentStatus {
     pub reused: usize,
     pub failed: usize,
     pub deferred: usize,
+    /// Sources the pre-check found no name-like text or label in; never sent.
+    #[serde(default)]
+    pub skipped: usize,
     pub reason: Option<String>,
 }
 
@@ -201,6 +204,36 @@ fn aliases(packet: &mut Packet) {
         .map(|(i, r)| (format!("S{}", i + 1), r.id.clone()))
         .collect();
 }
+/// Cheap, script-neutral pre-check run before any model call. Every adopted
+/// extraction quotes a printed name or a labelled field, so a source is worth
+/// asking about only when one of its spans has a name-like word or a label:
+/// - a word of two or more letters that starts with a capital (cased scripts:
+///   Latin, Cyrillic, Greek, ...) or is written in a script without case
+///   (CJK, Arabic, Hebrew, Devanagari, Thai, ...), where case says nothing;
+/// - a "label: value" separator (ASCII or full-width colon).
+///
+/// Text that is all lower-case words, digits or symbols ("fun day out",
+/// "12/05 7pm", "#2") cannot carry a printed name and is not sent.
+pub fn worth_asking(packet: &Packet) -> bool {
+    packet.spans.iter().any(|row| match &row.feature {
+        EvidenceFeature::SourceText { literal, .. } => text_worth_asking(literal),
+        _ => false,
+    })
+}
+fn text_worth_asking(text: &str) -> bool {
+    if text.contains([':', '\u{FF1A}']) {
+        return true;
+    }
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}' | '-' | '.')))
+        .any(|word| {
+            let mut letters = word.chars().filter(|c| c.is_alphabetic());
+            let Some(first) = letters.next() else {
+                return false;
+            };
+            let uncased = |c: char| !c.is_uppercase() && !c.is_lowercase();
+            letters.next().is_some() && (first.is_uppercase() || uncased(first))
+        })
+}
 pub fn packets(index: &EvidenceIndex) -> Vec<Packet> {
     let mut sources = BTreeMap::<String, Vec<EvidenceRecord>>::new();
     for row in index.evidence.values() {
@@ -236,7 +269,7 @@ pub fn packets(index: &EvidenceIndex) -> Vec<Packet> {
             let omitted_spans = spans.iter().skip(16).map(|s| s.id.clone()).collect();
             spans.truncate(16);
             let mut packet = Packet {
-                validator_version: "source-span-validation-v3".into(),
+                validator_version: "source-span-validation-v4".into(),
                 source_id,
                 spans,
                 aliases: BTreeMap::new(),
@@ -537,90 +570,715 @@ fn explicit_statement(statement: &Statement, subject: &Mention, object: &Mention
             || q.contains(&format!("{a} and {b} are {neg}{plural}"))
             || q.contains(&format!("{b} and {a} are {neg}{plural}"))
     };
-    match statement.predicate {
-        Predicate::ParentOf => {
-            directed(&a, &b, &["father", "mother", "parent"])
-                || directed(&b, &a, &["son", "daughter", "child"])
-                || hindi_directed(&a, &b, &[("के", "पिता"), ("की", "माता"), ("की", "माँ")])
-                || hindi_directed(
-                    &b,
-                    &a,
-                    &[("का", "बेटा"), ("की", "बेटी"), ("का", "पुत्र"), ("की", "पुत्री")],
-                )
-                || statement.polarity == Polarity::Positive && {
-                    let labels: BTreeMap<_, _> = statement
-                        .quote
-                        .lines()
-                        .filter_map(|line| line.split_once([':', '：']))
-                        .map(|(k, v)| (clean(k), clean(v)))
-                        .collect();
-                    ["name", "नाम"].iter().any(|k| labels.get(*k) == Some(&b))
-                        && [
-                            "father",
-                            "mother",
-                            "father's name",
-                            "mother's name",
-                            "पिता",
-                            "माता",
-                        ]
-                        .iter()
-                        .any(|key| labels.get(*key) == Some(&a))
-                }
+    let world = statement.polarity == Polarity::Positive
+        && world_statement(&q, &a, &b, statement.predicate, &statement.quote);
+    world
+        || match statement.predicate {
+            Predicate::ParentOf => {
+                directed(&a, &b, &["father", "mother", "parent"])
+                    || directed(&b, &a, &["son", "daughter", "child"])
+                    || hindi_directed(&a, &b, &[("के", "पिता"), ("की", "माता"), ("की", "माँ")])
+                    || hindi_directed(
+                        &b,
+                        &a,
+                        &[("का", "बेटा"), ("की", "बेटी"), ("का", "पुत्र"), ("की", "पुत्री")],
+                    )
+                    || statement.polarity == Polarity::Positive && {
+                        let labels: BTreeMap<_, _> = statement
+                            .quote
+                            .lines()
+                            .filter_map(|line| line.split_once([':', '：']))
+                            .map(|(k, v)| (clean(k), clean(v)))
+                            .collect();
+                        ["name", "नाम"].iter().any(|k| labels.get(*k) == Some(&b))
+                            && [
+                                "father",
+                                "mother",
+                                "father's name",
+                                "mother's name",
+                                "पिता",
+                                "माता",
+                            ]
+                            .iter()
+                            .any(|key| labels.get(*key) == Some(&a))
+                    }
+            }
+            Predicate::SpouseOf => {
+                symmetric(&["spouse", "husband", "wife"], "spouses")
+                    || hindi_symmetric(&[("के", "पति"), ("की", "पत्नी")], &["पति पत्नी", "विवाहित"])
+            }
+            Predicate::PartnerOf => {
+                symmetric(&["partner"], "partners")
+                    || hindi_symmetric(&[("के", "जीवनसाथी")], &["जीवनसाथी"])
+            }
+            Predicate::SiblingOf => {
+                symmetric(&["sibling", "brother", "sister"], "siblings")
+                    || hindi_symmetric(&[("का", "भाई"), ("की", "बहन")], &["भाई बहन", "भाई", "बहनें"])
+            }
+            Predicate::RelativeOf => symmetric(
+                &[
+                    "relative",
+                    "cousin",
+                    "aunt",
+                    "uncle",
+                    "grandmother",
+                    "grandfather",
+                ],
+                "relatives",
+            ),
+            Predicate::FriendOf => {
+                symmetric(&["friend"], "friends")
+                    || hindi_symmetric(&[("का", "दोस्त"), ("के", "मित्र")], &["दोस्त", "मित्र"])
+            }
+            Predicate::ColleagueOf => {
+                symmetric(&["colleague"], "colleagues")
+                    || hindi_symmetric(&[("के", "सहकर्मी")], &["सहकर्मी"])
+            }
+            Predicate::CaregiverOf => directed(&a, &b, &["caregiver"]),
+            Predicate::EmployedBy => {
+                q.contains(&format!("{a} is {neg}employed by {b}"))
+                    || statement.polarity == Polarity::Positive
+                        && q.contains(&format!("{a} works for {b}"))
+            }
+            Predicate::EnrolledAt => q.contains(&format!("{a} is {neg}enrolled at {b}")),
+            Predicate::LivesAt
+            | Predicate::WorksAtSite
+            | Predicate::StudiesAtSite
+            | Predicate::PlannedTravel
+                if statement.polarity == Polarity::Positive =>
+            {
+                let verb = match statement.predicate {
+                    Predicate::LivesAt => "lives at",
+                    Predicate::WorksAtSite => "works at",
+                    Predicate::StudiesAtSite => "studies at",
+                    _ => "plans to visit",
+                };
+                q.contains(&format!("{a} {verb} {b}"))
+            }
+            _ => false,
         }
-        Predicate::SpouseOf => {
-            symmetric(&["spouse", "husband", "wife"], "spouses")
-                || hindi_symmetric(&[("के", "पति"), ("की", "पत्नी")], &["पति पत्नी", "विवाहित"])
-        }
-        Predicate::PartnerOf => {
-            symmetric(&["partner"], "partners")
-                || hindi_symmetric(&[("के", "जीवनसाथी")], &["जीवनसाथी"])
-        }
-        Predicate::SiblingOf => {
-            symmetric(&["sibling", "brother", "sister"], "siblings")
-                || hindi_symmetric(&[("का", "भाई"), ("की", "बहन")], &["भाई बहन", "भाई", "बहनें"])
-        }
-        Predicate::RelativeOf => symmetric(
-            &[
-                "relative",
-                "cousin",
-                "aunt",
-                "uncle",
-                "grandmother",
-                "grandfather",
-            ],
-            "relatives",
-        ),
-        Predicate::FriendOf => {
-            symmetric(&["friend"], "friends")
-                || hindi_symmetric(&[("का", "दोस्त"), ("के", "मित्र")], &["दोस्त", "मित्र"])
-        }
-        Predicate::ColleagueOf => {
-            symmetric(&["colleague"], "colleagues")
-                || hindi_symmetric(&[("के", "सहकर्मी")], &["सहकर्मी"])
-        }
-        Predicate::CaregiverOf => directed(&a, &b, &["caregiver"]),
-        Predicate::EmployedBy => {
-            q.contains(&format!("{a} is {neg}employed by {b}"))
-                || statement.polarity == Polarity::Positive
-                    && q.contains(&format!("{a} works for {b}"))
-        }
-        Predicate::EnrolledAt => q.contains(&format!("{a} is {neg}enrolled at {b}")),
-        Predicate::LivesAt
-        | Predicate::WorksAtSite
-        | Predicate::StudiesAtSite
-        | Predicate::PlannedTravel
-            if statement.polarity == Polarity::Positive =>
-        {
-            let verb = match statement.predicate {
-                Predicate::LivesAt => "lives at",
-                Predicate::WorksAtSite => "works at",
-                Predicate::StudiesAtSite => "studies at",
-                _ => "plans to visit",
-            };
-            q.contains(&format!("{a} {verb} {b}"))
-        }
-        _ => false,
+}
+
+/// Relationship words in widely used languages beyond English and Hindi.
+/// Parent and child words name no direction here, so in free text they only
+/// support the direction-free "relative". Words that are also common ordinary
+/// words in another listed language ("prima", before; "hala", still; "mari",
+/// let's; "ibu", Mrs.; "saudara", you) or polite forms of address for people
+/// who are not kin ("阿姨", "삼촌", "amca") are left out.
+const WORLD_RELATIONS: &[(Predicate, &[&str])] = &[
+    (
+        Predicate::SpouseOf,
+        &[
+            "esposa",
+            "esposo",
+            "marido",
+            "cônjuge",
+            "conjuge",
+            "casados",
+            "épouse",
+            "époux",
+            "conjoint",
+            "conjointe",
+            "mariés",
+            "moglie",
+            "marito",
+            "coniuge",
+            "sposati",
+            "echtgenote",
+            "echtgenoot",
+            "getrouwd",
+            "ehefrau",
+            "ehemann",
+            "gattin",
+            "gatte",
+            "verheiratet",
+            "karısı",
+            "kocası",
+            "evli",
+            "istri",
+            "suami",
+            "menikah",
+            "жена",
+            "муж",
+            "супруг",
+            "супруга",
+            "женаты",
+            "زوجة",
+            "زوج",
+            "متزوجان",
+            "妻子",
+            "丈夫",
+            "配偶",
+            "夫妻",
+            "夫婦",
+            "아내",
+            "남편",
+            "배우자",
+            "부부",
+        ],
+    ),
+    (
+        Predicate::PartnerOf,
+        &[
+            "pareja",
+            "novio",
+            "novia",
+            "companheiro",
+            "companheira",
+            "namorado",
+            "namorada",
+            "partenaire",
+            "compagnon",
+            "compagne",
+            "fidanzato",
+            "fidanzata",
+            "compagno",
+            "compagna",
+            "lebensgefährte",
+            "lebensgefährtin",
+            "pacar",
+            "партнёр",
+            "партнер",
+            "شريك",
+            "شريكة",
+            "伴侣",
+            "男朋友",
+            "女朋友",
+            "恋人",
+            "彼氏",
+            "애인",
+            "연인",
+            "남자친구",
+            "여자친구",
+        ],
+    ),
+    (
+        Predicate::SiblingOf,
+        &[
+            "hermano",
+            "hermana",
+            "hermanos",
+            "irmão",
+            "irmã",
+            "irmãos",
+            "frère",
+            "sœur",
+            "soeur",
+            "fratello",
+            "sorella",
+            "fratelli",
+            "broer",
+            "zus",
+            "bruder",
+            "schwester",
+            "geschwister",
+            "kardeş",
+            "kardeşi",
+            "kakak",
+            "adik",
+            "брат",
+            "сестра",
+            "أخ",
+            "أخت",
+            "شقيق",
+            "شقيقة",
+            "兄弟",
+            "姐妹",
+            "哥哥",
+            "姐姐",
+            "弟弟",
+            "妹妹",
+            "형제",
+        ],
+    ),
+    (
+        Predicate::FriendOf,
+        &[
+            "amigo",
+            "amiga",
+            "amigos",
+            "amie",
+            "amis",
+            "amico",
+            "amica",
+            "amici",
+            "vriend",
+            "vriendin",
+            "freund",
+            "freundin",
+            "arkadaş",
+            "arkadaşı",
+            "teman",
+            "sahabat",
+            "друг",
+            "подруга",
+            "صديق",
+            "صديقة",
+            "朋友",
+            "友人",
+            "友達",
+            "친구",
+        ],
+    ),
+    (
+        Predicate::ColleagueOf,
+        &[
+            "colega",
+            "colegas",
+            "collègue",
+            "collega",
+            "kollege",
+            "kollegin",
+            "iş arkadaşı",
+            "rekan kerja",
+            "коллега",
+            "زميل",
+            "زميلة",
+            "同事",
+            "同僚",
+            "동료",
+        ],
+    ),
+    (
+        Predicate::RelativeOf,
+        &[
+            "pariente",
+            "parente",
+            "tío",
+            "tía",
+            "tio",
+            "tia",
+            "abuelo",
+            "abuela",
+            "avô",
+            "avó",
+            "cousin",
+            "cousine",
+            "oncle",
+            "grand-père",
+            "grand-mère",
+            "cugino",
+            "cugina",
+            "zio",
+            "zia",
+            "nonno",
+            "nonna",
+            "oom",
+            "oma",
+            "verwandte",
+            "verwandter",
+            "onkel",
+            "großvater",
+            "großmutter",
+            "akraba",
+            "kuzen",
+            "kerabat",
+            "sepupu",
+            "paman",
+            "bibi",
+            "kakek",
+            "nenek",
+            "родственник",
+            "родственница",
+            "дядя",
+            "тётя",
+            "тетя",
+            "дедушка",
+            "бабушка",
+            "亲戚",
+            "表哥",
+            "表姐",
+            "堂兄",
+            "舅舅",
+            "爷爷",
+            "奶奶",
+            "外公",
+            "外婆",
+            "親戚",
+            "叔父",
+            "叔母",
+            "祖父",
+            "祖母",
+            "いとこ",
+            "친척",
+            "사촌",
+            "고모",
+            "할아버지",
+            "할머니",
+            // Parent and child words: family, direction unknown.
+            "madre",
+            "padre",
+            "hijo",
+            "hija",
+            "mãe",
+            "pai",
+            "filho",
+            "filha",
+            "mère",
+            "père",
+            "fils",
+            "fille",
+            "figlio",
+            "figlia",
+            "moeder",
+            "vader",
+            "zoon",
+            "dochter",
+            "mutter",
+            "vater",
+            "sohn",
+            "tochter",
+            "annesi",
+            "babası",
+            "oğlu",
+            "ayah",
+            "anak",
+            "мать",
+            "мама",
+            "отец",
+            "папа",
+            "сын",
+            "дочь",
+            "والدة",
+            "والد",
+            "ابن",
+            "ابنة",
+            "母亲",
+            "父亲",
+            "妈妈",
+            "爸爸",
+            "儿子",
+            "女儿",
+            "母親",
+            "父親",
+            "息子",
+            "어머니",
+            "아버지",
+            "엄마",
+            "아빠",
+            "아들",
+            "딸",
+        ],
+    ),
+];
+
+/// Words that make a sentence a denial, a question or hearsay. Such a
+/// sentence never becomes a relationship, whatever else it says.
+const WORLD_DOUBT: &[&str] = &[
+    "no",
+    "not",
+    "nunca",
+    "não",
+    "nao",
+    "ne",
+    "pas",
+    "non",
+    "nicht",
+    "kein",
+    "keine",
+    "niet",
+    "geen",
+    "değil",
+    "tidak",
+    "bukan",
+    "не",
+    "нет",
+    "لا",
+    "ليس",
+    "ليست",
+    "لم",
+    "dicen",
+    "dizem",
+    "rumeur",
+    "gerücht",
+    "angeblich",
+    "говорят",
+    "يقال",
+    "据说",
+    "听说",
+    "不是",
+    "没有",
+    "沒有",
+    "ではない",
+    "じゃない",
+    "아니",
+    "않",
+];
+
+/// Han and kana words are written without spaces: matched anywhere.
+fn unspaced(term: &str) -> bool {
+    term.chars()
+        .any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF))
+}
+
+fn hangul(term: &str) -> bool {
+    term.chars().all(|c| matches!(c as u32, 0xAC00..=0xD7AF))
+}
+
+/// Korean case particles and copulas that may follow a relationship word in
+/// the same written word ("친구입니다"). Anything else makes a different word
+/// ("딸기", strawberry, is not "딸").
+const HANGUL_ENDINGS: &[&str] = &[
+    "",
+    "이",
+    "가",
+    "은",
+    "는",
+    "을",
+    "를",
+    "의",
+    "와",
+    "과",
+    "도",
+    "에게",
+    "한테",
+    "이다",
+    "입니다",
+    "이에요",
+    "예요",
+    "이야",
+    "야",
+    "들",
+    "들이",
+    "들은",
+    "들의",
+    "들과",
+    "였다",
+    "이었다",
+    "였어요",
+    "이었어요",
+    "였습니다",
+    "이었습니다",
+];
+
+/// Han and kana relationship words that are also part of an unrelated
+/// compound: (term, text right before it, text right after it).
+/// "大丈夫" means "all right", not "husband".
+const UNSPACED_TRAPS: &[(&str, &str, &str)] = &[("丈夫", "大", ""), ("いとこ", "い", "")];
+
+/// Whether `text` holds `term` as a word: whole, with a following Korean
+/// particle, or after Arabic "ال"; anywhere for Han and kana.
+fn has_term(text: &str, term: &str) -> bool {
+    if unspaced(term) {
+        return text.contains(term);
     }
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let phrase: Vec<&str> = term.split(' ').collect();
+    if phrase.len() > 1 {
+        return words.windows(phrase.len()).any(|w| w == phrase.as_slice());
+    }
+    words.iter().any(|w| word_is(w, term))
+}
+
+fn word_is(word: &str, term: &str) -> bool {
+    word == term
+        || hangul(term)
+            && word
+                .strip_prefix(term)
+                .is_some_and(|rest| HANGUL_ENDINGS.contains(&rest))
+        || word.strip_prefix("ال") == Some(term)
+}
+
+/// Stands for either person's name in the tokenised sentence.
+const NAME_MARK: char = '\u{E000}';
+/// How many words may separate a relationship word from a name: enough for
+/// "amie de B", "B sind Geschwister" or "B의 친구", not enough for a word that
+/// belongs to someone else later in the sentence ("A und B besuchten Carlas
+/// Bruder").
+const NEAR: usize = 2;
+
+#[derive(PartialEq)]
+enum Token<'a> {
+    Name,
+    Word(&'a str),
+}
+
+fn tokens(text: &str) -> Vec<Token<'_>> {
+    let mut out = vec![];
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        let word = c != NAME_MARK && (c.is_alphanumeric() || c == '-' || c == '\'');
+        if !word && let Some(s) = start.take() {
+            out.push(Token::Word(&text[s..i]));
+        }
+        if word && start.is_none() {
+            start = Some(i);
+        }
+        if c == NAME_MARK {
+            out.push(Token::Name);
+        }
+    }
+    if let Some(s) = start {
+        out.push(Token::Word(&text[s..]));
+    }
+    out
+}
+
+/// Whether a relationship word stands next to one of the two names, as in
+/// "A est une amie de B", "B's X", "X von B", "B'nin X" or "B的X". A word
+/// elsewhere in the sentence may describe someone else.
+fn related_term(tokens: &[Token], term: &str) -> bool {
+    let name_at = |i: Option<usize>| i.is_some_and(|i| tokens.get(i) == Some(&Token::Name));
+    let near = |first: usize, last: usize| {
+        (1..=NEAR).any(|d| name_at(first.checked_sub(d)) || name_at(Some(last + d)))
+    };
+    let word = |i: usize| match tokens.get(i) {
+        Some(Token::Word(w)) => Some(*w),
+        _ => None,
+    };
+    if unspaced(term) {
+        return (0..tokens.len()).any(|i| {
+            let Some(w) = word(i) else { return false };
+            w.match_indices(term).any(|(at, _)| {
+                let (before, after) = (&w[..at], &w[at + term.len()..]);
+                let trapped = UNSPACED_TRAPS.iter().any(|(t, b, a)| {
+                    *t == term
+                        && (!b.is_empty() && before.ends_with(b)
+                            || !a.is_empty() && after.starts_with(a))
+                });
+                let (pre, post) = (before.chars().count(), after.chars().count());
+                !trapped
+                    && (pre <= NEAR && name_at(i.checked_sub(1))
+                        || post <= NEAR && name_at(Some(i + 1))
+                        || pre == 0 && name_at(i.checked_sub(2))
+                        || post == 0 && name_at(Some(i + 2)))
+            })
+        });
+    }
+    let phrase: Vec<&str> = term.split(' ').collect();
+    (0..tokens.len()).any(|i| {
+        let matched = if phrase.len() > 1 {
+            (0..phrase.len()).all(|k| word(i + k) == Some(phrase[k]))
+        } else {
+            word(i).is_some_and(|w| word_is(w, term))
+        };
+        // "друг друга" is "each other", not "friend".
+        let reciprocal = term == "друг" && word(i + 1).is_some_and(|w| w.starts_with("друг"));
+        matched && !reciprocal && near(i, i + phrase.len() - 1)
+    })
+}
+
+/// A relationship stated in a language other than English or Hindi: both
+/// people named, a word for the relationship next to one of them, and no
+/// denial, question or hearsay. Directed parent/child edges need labelled
+/// fields ("Nome da mãe:").
+fn world_statement(q: &str, a: &str, b: &str, predicate: Predicate, quote: &str) -> bool {
+    if a.is_empty() || b.is_empty() || a == b || !q.contains(a) || !q.contains(b) {
+        return false;
+    }
+    if q.contains(['¿', '؟', '？']) {
+        return false;
+    }
+    // Names can contain relationship characters (a Japanese name ending in
+    // 夫): only the words around the names count. The longer name is marked
+    // first so a name inside the other is not split.
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let marked = q
+        .replace(long, &format!(" {NAME_MARK} "))
+        .replace(short, &format!(" {NAME_MARK} "));
+    let rest = marked.replace(NAME_MARK, " ");
+    if WORLD_DOUBT.iter().any(|w| has_term(&rest, w)) {
+        return false;
+    }
+    if predicate == Predicate::ParentOf {
+        return labelled_parent(quote, a, b);
+    }
+    let tokens = tokens(&marked);
+    WORLD_RELATIONS
+        .iter()
+        .filter(|(p, _)| *p == predicate)
+        .flat_map(|(_, terms)| terms.iter())
+        .any(|term| related_term(&tokens, term))
+}
+
+/// "Name: B" with "Mother's name: A" (in any supported language): A is B's
+/// parent.
+fn labelled_parent(quote: &str, a: &str, b: &str) -> bool {
+    const NAME: &[&str] = &["name", "नाम"];
+    const PARENT: &[&str] = &[
+        "nombre del padre",
+        "nombre de la madre",
+        "padre",
+        "madre",
+        "nome do pai",
+        "nome da mãe",
+        "pai",
+        "mãe",
+        "nom du père",
+        "nom de la mère",
+        "père",
+        "mère",
+        "nome del padre",
+        "nome della madre",
+        "naam vader",
+        "naam moeder",
+        "name des vaters",
+        "name der mutter",
+        "vater",
+        "mutter",
+        "baba adı",
+        "anne adı",
+        "ana adı",
+        "nama ayah",
+        "nama ibu",
+        "имя отца",
+        "имя матери",
+        "отец",
+        "мать",
+        "اسم الأب",
+        "اسم الأم",
+        "父亲",
+        "母亲",
+        "父親",
+        "母親",
+        "父",
+        "母",
+        "아버지",
+        "어머니",
+    ];
+    let clean = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let labels: BTreeMap<String, String> = quote
+        .lines()
+        .filter_map(|line| line.split_once([':', '：']))
+        .map(|(k, v)| (clean(k), clean(v)))
+        .collect();
+    // A shared surname is never kinship evidence: "Surname: B" does not name
+    // the child.
+    const SURNAME: &[&str] = &[
+        "surname",
+        "last name",
+        "family name",
+        "apellido",
+        "apellidos",
+        "sobrenome",
+        "cognome",
+        "nom",
+        "nom de famille",
+        "nachname",
+        "familienname",
+        "achternaam",
+        "soyadı",
+        "soyad",
+        "фамилия",
+        "姓",
+        "성",
+    ];
+    let named = |key: &str| !SURNAME.contains(&key) && labels.get(key).is_some_and(|v| v == b);
+    (NAME.iter().any(|k| named(k))
+        || crate::connected::world_labels::NAME_LABELS
+            .iter()
+            .any(|k| named(k)))
+        && PARENT
+            .iter()
+            .any(|k| labels.get(*k).is_some_and(|v| v == a))
 }
 
 fn contextual_statement(
@@ -637,7 +1295,12 @@ fn contextual_statement(
         &statement.quote,
     )?;
     let text = text_of(row);
-    let boundary = |c: char| matches!(c, '\n' | '.' | '।' | '!' | '?' | ';');
+    let boundary = |c: char| {
+        matches!(
+            c,
+            '\n' | '.' | '।' | '!' | '?' | ';' | '。' | '！' | '？' | '؟' | '؛'
+        )
+    };
     let start = text[..statement.start]
         .char_indices()
         .rev()
@@ -1267,9 +1930,16 @@ pub fn run(
     store: &Store,
     inference: &Path,
     model: &Path,
-    progress: impl FnMut(Progress),
+    mut progress: impl FnMut(Progress),
 ) -> Result<EnrichmentStatus> {
-    run_with_resolver(store, inference, model, progress, |store, dependency| {
+    // Settling each job re-checks that its source is unchanged. Rebuilding the
+    // whole evidence index for that took 6-13 s per job on a real library, so
+    // the per-source fingerprints are kept for as long as no other connection
+    // has committed (SQLite data_version). This pass's own writes are only
+    // job/allowance receipts, which never change a packet; the progress
+    // callback may write anything, so it drops the view.
+    let current = std::cell::RefCell::new(None::<(i64, BTreeMap<String, String>)>);
+    let resolver = |store: &Store, dependency: &Dependency| -> Result<Option<String>> {
         if dependency.id == PINS {
             return comparison::saved_pins(store)?
                 .map(|pins| fingerprint(&pins))
@@ -1278,15 +1948,28 @@ pub fn run(
         let Some(source) = dependency.id.strip_prefix(SOURCE) else {
             return Ok(None);
         };
-        let mut index = index::build(store)?;
-        review::apply_bindings(store, &mut index)?;
-        scope::configure(store, &mut index, &[])?;
-        packets(&index)
-            .iter()
-            .find(|p| p.source_id == source)
-            .map(fingerprint)
-            .transpose()
-    })
+        let version = store.revision_token()?.0;
+        let mut saved = current.borrow_mut();
+        if saved.as_ref().is_none_or(|(old, _)| *old != version) {
+            let mut index = index::build(store)?;
+            scope::configure(store, &mut index, &[])?;
+            let fingerprints = packets(&index)
+                .iter()
+                .map(|p| Ok((p.source_id.clone(), fingerprint(p)?)))
+                .collect::<Result<_>>()?;
+            ensure!(
+                store.revision_token()?.0 == version,
+                "Enrichment sources changed during validation"
+            );
+            *saved = Some((version, fingerprints));
+        }
+        Ok(saved.as_ref().unwrap().1.get(source).cloned())
+    };
+    let progress = |p: Progress| {
+        current.replace(None);
+        progress(p)
+    };
+    run_with_resolver(store, inference, model, progress, resolver)
 }
 pub fn run_with_resolver(
     store: &Store,
@@ -1296,7 +1979,6 @@ pub fn run_with_resolver(
     resolver: impl Fn(&Store, &Dependency) -> Result<Option<String>>,
 ) -> Result<EnrichmentStatus> {
     let mut index = index::build(store)?;
-    review::apply_bindings(store, &mut index)?;
     scope::configure(store, &mut index, &[])?;
     run_index_with_resolver(store, &mut index, inference, model, &mut progress, resolver)
 }
@@ -1321,6 +2003,11 @@ pub fn run_index_with_resolver(
     if total == status.reused {
         return Ok(status);
     }
+    // Saved answers for any source stay applied above; only new requests are
+    // limited to sources whose text can carry a printed name or label.
+    let packets: Vec<_> = packets.into_iter().filter(worth_asking).collect();
+    status.skipped = total - packets.len();
+    let total = packets.len();
     if !inference.is_file() || !model.join("config.json").is_file() {
         status.deferred = total.saturating_sub(status.reused);
         status.reason = Some(
@@ -1338,6 +2025,13 @@ pub fn run_index_with_resolver(
         status.reason = Some("Enrichment provider differs from frozen pins".into());
         return Ok(status);
     }
+    let total = jobs::shown_total(
+        store,
+        policy::EFFORT,
+        TaskKind::Enrichment,
+        total,
+        status.reused,
+    )?;
     let mut worker = None;
     for packet in packets {
         let input = input(&packet, &worker_pin, &model_pin, &contract)?;
@@ -1456,4 +2150,35 @@ pub fn run_index_with_resolver(
     apply_saved(store, index)?;
     index.revision = index.analytical_revision()?;
     Ok(status)
+}
+
+#[cfg(test)]
+mod precheck_tests {
+    use super::text_worth_asking;
+
+    #[test]
+    fn names_and_labels_in_any_script_are_asked_about_and_plain_text_is_not() {
+        for text in [
+            "Alex Morgan's mother is Dana Morgan.",
+            "SPRINGFIELD COMMUNITY HALL",
+            "date of birth: 1990-01-01",
+            "氏名：山田花子",
+            "王小明",
+            "Алексей Морган",
+            "אלכס מורגן",
+            "अलेक्स मॉर्गन",
+        ] {
+            assert!(text_worth_asking(text), "{text}");
+        }
+        for text in [
+            "fun day out",
+            "12/05 7pm",
+            "#2 - 40%",
+            "a",
+            "",
+            "алексей и дана",
+        ] {
+            assert!(!text_worth_asking(text), "{text}");
+        }
+    }
 }

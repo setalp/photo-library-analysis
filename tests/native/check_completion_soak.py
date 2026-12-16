@@ -71,6 +71,10 @@ if not a.resume_work:
         subprocess.run(['/usr/bin/caffeinate', '-i', *command], stdout=review, stderr=errors, check=True)
     if json.loads((a.output/'face-review.json').read_text())['plan']['state'] != 'awaiting_face_review':
         raise SystemExit('Fixture run did not reach its face review checkpoint')
+    # Continue needs exactly one person marked "This is me".
+    people=json.loads(subprocess.run([str(engine),'--work',str(work),'people'],capture_output=True,text=True,check=True).stdout)
+    if not people:raise SystemExit('Fixture run shows no person to mark as "This is me"')
+    subprocess.run([str(engine),'--work',str(work),'feedback','owner','--json',json.dumps({'person':people[0]['id']})],capture_output=True,check=True)
     command = resume_command + ['--finish-face-review']
 with (a.output/'result.json').open('w') as output,(a.output/'progress.jsonl').open('a') as errors:
     process=subprocess.Popen(command,stdout=output,stderr=errors,start_new_session=True)

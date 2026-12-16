@@ -50,7 +50,7 @@ fn fixture(root: &Path, count: usize) -> (Store, Vec<String>) {
     let mut store = Store::open(&root.join("run")).unwrap();
     let inventory = inventory::import(&mut store, &[archive], None, None, |_| {}).unwrap();
     store.write(|tx| {
-        tx.set("fresh_pipeline", &json!({"version":library_atlas::workflow::pipeline::RUN_VERSION,"archives":[],"percent":2.0,"native_digest":"","inference_digest":"","model_digest":"","requested_max_seconds":null,"visual_max_seconds":null,"forecast":{},"stage":"finished","state":"complete","started_ms":0,"updated_ms":0,"completed":["face_review"],"outcomes":{},"error":null,"recoveries":[]}).to_string())?;
+        tx.set("fresh_pipeline", &json!({"version":library_atlas::workflow::pipeline::RUN_VERSION,"archives":[],"percent":2.0,"native_digest":"","inference_digest":"","model_digest":"","requested_max_seconds":null,"visual_max_seconds":null,"forecast":{},"stage":"face_review","state":"awaiting_face_review","started_ms":0,"updated_ms":0,"completed":[],"outcomes":{},"error":null,"recoveries":[]}).to_string())?;
         tx.set("scout_version", "animal-dossier-fixture")?;
         for (n, asset) in inventory.assets.iter().enumerate() {
             let animal = json!({"schema_version":animals::SCHEMA,"coordinate_space":"normalized-oriented-top-left","width":100,"height":100,"detector_version":"fixture-detector","animals":[{"box":[0.1,0.1,0.3,0.3],"species_candidates":[{"species":"dog","score":0.9}],"detection_confidence":0.9,"scene_status":"unknown","individual_identity":"unavailable","thumbnail":""}]});
@@ -75,6 +75,19 @@ fn fixture(root: &Path, count: usize) -> (Store, Vec<String>) {
         })
         .collect();
     (store, ids)
+}
+
+/// The fixture waits at the review; this confirms Continue, after which
+/// people and pets can no longer be changed.
+fn continue_analysis(store: &Store) {
+    let mut plan: Value =
+        serde_json::from_str(&store.get("fresh_pipeline").unwrap().unwrap()).unwrap();
+    plan["stage"] = json!("finished");
+    plan["state"] = json!("complete");
+    plan["completed"] = json!(["face_review"]);
+    plan["outcomes"]["face_review"] =
+        json!({"state":"confirmed","outcome":"user_confirmed","confirmed_ms":1});
+    store.set("fresh_pipeline", &plan.to_string()).unwrap();
 }
 
 fn configure(store: &Store, root: &Path) -> (provider::Prepared, Policy) {
@@ -174,7 +187,8 @@ fn work_snapshot(store: &Store) -> Value {
             .unwrap()
     };
     json!({
-        "ledger": collect("SELECT json_array(id,phase,started_ms,elapsed_ms,status,detail) FROM runtime_ledger ORDER BY id"),
+        // Reconcile/export step timings (`dossier-*`) record time, not model work.
+        "ledger": collect("SELECT json_array(id,phase,started_ms,elapsed_ms,status,detail) FROM runtime_ledger WHERE phase NOT LIKE 'dossier-%' ORDER BY id"),
         "observations": collect("SELECT json_array(request_id,asset,stage,version,status,attempts,body,error) FROM observations ORDER BY request_id"),
         "visual": collect("SELECT json_array(id,asset,phase,version,status,attempts,context,body,error) FROM visual_jobs ORDER BY id"),
         "appearances": store.get("animal_appearances_current").unwrap(),
@@ -422,8 +436,8 @@ fn clear_live_selection(store: &Store, worker: &Path, owner: bool) -> std::threa
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let live = Store::open_live(&root).unwrap();
-        if owner {
-            scouting::feedback(&live, "owner", json!({"person":null})).unwrap();
+        let refused = if owner {
+            scouting::feedback(&live, "owner", json!({"person":null}))
         } else {
             let review = feedback::review(&live).unwrap();
             let keep = review
@@ -442,205 +456,100 @@ fn clear_live_selection(store: &Store, worker: &Path, owner: bool) -> std::threa
                     expected_revision: review.revision,
                 },
             )
-            .unwrap();
-        }
+            .map(|_| ())
+        };
+        let error = refused.unwrap_err().to_string();
+        assert!(error.starts_with("review_closed:"), "{error}");
         fs::write(release, b"edited").unwrap();
     })
 }
 
-#[test]
-fn live_name_clear_during_first_response_stops_second_reservation_and_preserves_success() {
+/// Edits during analysis are refused, so a dispatch already running is not
+/// interrupted and every named crop is embedded.
+fn edit_during_dispatch_is_refused(startup: bool) {
     let root = tempfile::tempdir().unwrap();
     let (store, people) = fixture(root.path(), 2);
     configure(&store, root.path());
     scouting::feedback(&store, "owner", json!({"person":people[0]})).unwrap();
     named_pair(&store);
-    let worker = live_edit_worker(root.path(), false);
-    let edit = clear_live_selection(&store, &worker, false);
+    continue_analysis(&store);
+    let worker = live_edit_worker(root.path(), startup);
+    let edit = clear_live_selection(&store, &worker, startup);
     let status = cli::run_configured_for_dossier(&store, &worker).unwrap();
     edit.join().unwrap();
-    assert_eq!(status.state, "partial");
-    assert_eq!(status.appearances, 1);
-    assert!(status.reason.contains("Concurrent saved changes"));
+    assert_eq!(status.state, "experimental", "{}", status.reason);
+    assert_eq!(status.appearances, 2);
+    assert!(!status.reason.contains("Concurrent saved changes"));
     let calls = fs::read_to_string(worker.with_extension("calls")).unwrap();
-    assert_eq!(calls.lines().count(), 1);
+    assert_eq!(calls.lines().count(), 2);
     let snapshot = store.snapshot().unwrap();
     let jobs: (i64, i64) = snapshot.query_row("SELECT count(*),sum(attempts) FROM observations WHERE stage='animal_embedding' AND status='done'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-    assert_eq!(jobs, (1, 1));
-    let ledger: (i64, i64) = snapshot.query_row("SELECT count(*),sum(elapsed_ms) FROM runtime_ledger WHERE phase='visual-native-source'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-    assert_eq!(ledger.0, 1);
-    assert!(ledger.1 > 0);
-    drop(snapshot);
-    let before = work_snapshot(&store);
-    assert_eq!(
-        cli::run_configured_for_dossier(&store, &worker)
-            .unwrap()
-            .state,
-        "not_selected"
-    );
-    assert_eq!(work_snapshot(&store), before);
-    assert_eq!(
-        fs::read_to_string(worker.with_extension("calls")).unwrap(),
-        calls
-    );
+    assert_eq!(jobs, (2, 2));
 }
 
 #[test]
-fn live_owner_clear_during_startup_sends_no_crop_and_keeps_spent_attempt_charge() {
-    let root = tempfile::tempdir().unwrap();
-    let (store, people) = fixture(root.path(), 2);
-    configure(&store, root.path());
-    scouting::feedback(&store, "owner", json!({"person":people[0]})).unwrap();
-    named_pair(&store);
-    let worker = live_edit_worker(root.path(), true);
-    let edit = clear_live_selection(&store, &worker, true);
-    let status = cli::run_configured_for_dossier(&store, &worker).unwrap();
-    edit.join().unwrap();
-    assert_eq!(status.state, "partial");
-    assert_eq!(status.appearances, 0);
-    assert!(status.reason.contains("Concurrent saved changes"));
-    assert!(!worker.with_extension("calls").exists());
-    let snapshot = store.snapshot().unwrap();
-    let jobs: (i64, i64) = snapshot.query_row("SELECT count(*),sum(attempts) FROM observations WHERE stage='animal_embedding' AND status='failed'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-    assert_eq!(jobs, (1, 1));
-    let ledger: (i64, i64) = snapshot.query_row("SELECT count(*),sum(elapsed_ms) FROM runtime_ledger WHERE phase='visual-native-source' AND status='failed'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-    assert_eq!(ledger.0, 1);
-    assert!(ledger.1 > 0);
-    drop(snapshot);
-    let before = work_snapshot(&store);
-    assert_eq!(
-        cli::run_configured_for_dossier(&store, &worker)
-            .unwrap()
-            .state,
-        "not_selected"
-    );
-    assert_eq!(work_snapshot(&store), before);
+fn pet_name_clear_during_dispatch_is_refused_and_every_crop_is_embedded() {
+    edit_during_dispatch_is_refused(false);
 }
 
-fn run_cli(root: &Path, args: &[&str]) {
+#[test]
+fn owner_clear_during_startup_is_refused_and_every_crop_is_embedded() {
+    edit_during_dispatch_is_refused(true);
+}
+
+fn run_cli_refused(root: &Path, args: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_library-atlas"))
         .arg("--work")
         .arg(root)
         .args(args)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["saved"],
-        true
-    );
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("review_closed:"), "{error}");
 }
 
 #[test]
-fn post_publication_feedback_and_undo_invalidate_promptly_then_refresh_from_saved_data() {
+fn feedback_and_undo_after_continue_are_refused_and_leave_the_report_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let (store, people) = fixture(root.path(), 1);
     physical_scenes(&store);
     scouting::feedback(&store, "owner", json!({"person":people[0]})).unwrap();
+    continue_analysis(&store);
     let initial = publication::export(&store).unwrap();
-    let old = publication::load(&store, None).unwrap();
-    let original_files: Vec<_> = old
-        .manifest
-        .artifacts
-        .iter()
-        .map(|a| {
-            (
-                store.root.join(&a.path),
-                fs::read(store.root.join(&a.path)).unwrap(),
-            )
-        })
-        .collect();
     let before = work_snapshot(&store);
+    let people_before = scouting::people(&store).unwrap();
     let work = store.root.clone();
     drop(store);
-    run_cli(
+    run_cli_refused(
         &work,
         &[
             "feedback",
             "name",
             "--json",
-            &json!({"person":people[1],"label":"Fictional connection"}).to_string(),
+            &json!({"person":people[1],"label":"Sam Morgan"}).to_string(),
+        ],
+    );
+    run_cli_refused(&work, &["undo"]);
+    run_cli_refused(
+        &work,
+        &[
+            "animal-feedback",
+            "--json",
+            &json!({"action":"undo","expected_revision":"fictional"}).to_string(),
         ],
     );
     let store = Store::open(&work).unwrap();
+    let people_after = scouting::people(&store).unwrap();
     assert_eq!(
-        store.get("dossier_refresh_needed").unwrap().as_deref(),
-        Some("true")
+        serde_json::to_value(&people_after).unwrap(),
+        serde_json::to_value(&people_before).unwrap()
     );
+    assert_eq!(work_snapshot(&store), before);
     assert_eq!(
         store.get("dossier_latest").unwrap().as_deref(),
-        Some(old.manifest.publication_id.as_str())
+        initial["publication_id"].as_str()
     );
-    assert_eq!(work_snapshot(&store), before);
-    let named_refresh = publication::status(&store).unwrap()["refresh_revision"].clone();
-    assert!(named_refresh.is_string());
-    assert_eq!(
-        publication::status(&store).unwrap()["refresh_revision"],
-        named_refresh
-    );
-    publication::export(&store).unwrap();
-    assert!(publication::status(&store).unwrap()["refresh_revision"].is_null());
-    let named = publication::load(&store, None).unwrap();
-    assert_ne!(named.manifest.publication_id, initial["publication_id"]);
-    assert!(
-        named
-            .dossier
-            .entities
-            .iter()
-            .any(|e| e.subject.id == people[1] && e.display_label == "Fictional connection")
-    );
-    assert_eq!(work_snapshot(&store), before);
-    let named_files: Vec<_> = named
-        .manifest
-        .artifacts
-        .iter()
-        .map(|a| (work.join(&a.path), fs::read(work.join(&a.path)).unwrap()))
-        .collect();
-    drop(store);
-    run_cli(&work, &["undo"]);
-    let store = Store::open(&work).unwrap();
-    assert_eq!(
-        store.get("dossier_refresh_needed").unwrap().as_deref(),
-        Some("true")
-    );
-    assert_eq!(
-        store.get("dossier_latest").unwrap().as_deref(),
-        Some(named.manifest.publication_id.as_str())
-    );
-    assert_eq!(work_snapshot(&store), before);
-    assert_ne!(
-        publication::status(&store).unwrap()["refresh_revision"],
-        named_refresh
-    );
-    publication::export(&store).unwrap();
-    let undone = publication::load(&store, None).unwrap();
-    assert!(
-        !undone
-            .dossier
-            .entities
-            .iter()
-            .any(|e| e.subject.id == people[1])
-    );
-    assert_eq!(work_snapshot(&store), before);
-    for (path, bytes) in original_files.into_iter().chain(named_files) {
-        assert_eq!(fs::read(path).unwrap(), bytes);
-    }
-    assert_eq!(
-        publication::load(&store, Some(&old.manifest.publication_id))
-            .unwrap()
-            .manifest
-            .publication_id,
-        old.manifest.publication_id
-    );
-    assert_eq!(
-        publication::load(&store, Some(&named.manifest.publication_id))
-            .unwrap()
-            .manifest
-            .publication_id,
-        named.manifest.publication_id
-    );
+    // A repeated export makes the same report: nothing changed.
+    assert_eq!(publication::export(&store).unwrap(), initial);
 }

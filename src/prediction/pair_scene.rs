@@ -19,16 +19,24 @@ use std::{
 
 pub const VERSION: &str = relationships::PAIR_SCENE;
 const KEY: &str = "dossier_pair_scenes";
-const MAX_PEOPLE: usize = 12;
-const PER_PERSON: usize = 4;
 /// Answers a role needs before the pair-photo guess decides it.
 const MIN_ANSWERS: usize = 2;
 /// Median life-stage steps (baby, child, teen, young adult, middle adult,
 /// older adult) that rule out a partner guess for a pair.
 pub const GENERATION_GAP: i64 = 2;
+/// Median life-stage steps at which a "siblings" reading is taken as the
+/// model mistaking a parent and child (a middle adult with a child, a young
+/// adult with a baby). Siblings a few stages apart stay siblings. Untuned.
+const SIBLING_GAP: i64 = 3;
 const OUTPUT_TOKENS: usize = 200;
+/// Floor of the time allowed for one request; a machine measured slower
+/// gets up to four times as long (`visual::paced_deadline`).
 const REQUEST_SECONDS: u64 = 120;
-const TOTAL_SECONDS: u64 = 900;
+/// Time allowed per pair photo asked, at the `REQUEST_SECONDS` floor: in
+/// testing each took about 19 s, with room to spare. The step's allowance is
+/// this times the photos it asks, scaled like the request deadline, so asking
+/// more people does not cut it short (a fixed 15 minutes once ran out).
+const SECONDS_PER_PHOTO: u64 = 22;
 /// A worker that cannot answer (for example one without image cropping) fails
 /// every request the same way; stop instead of reloading the model each time.
 const MAX_CONSECUTIVE_FAILURES: usize = 2;
@@ -173,7 +181,24 @@ fn eligible(store: &Store, index: &EvidenceIndex) -> Result<(Option<SubjectRef>,
         }
     }
     let mut people: Vec<_> = shared.into_iter().collect();
-    people.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+    // The analysed sample holds only a few photos a person, so rank by the
+    // photos each person shares with the owner across the scanned library,
+    // then by the analysed ones.
+    let empty = BTreeSet::new();
+    let own = index.appearances.get(&owner.id).unwrap_or(&empty);
+    let in_library = |id: &String| {
+        index
+            .appearances
+            .get(id)
+            .map_or(0, |photos| photos.intersection(own).count())
+    };
+    people.sort_by_cached_key(|(id, sources)| {
+        (
+            std::cmp::Reverse(in_library(id)),
+            std::cmp::Reverse(sources.len()),
+            (*id).clone(),
+        )
+    });
     let mut out = vec![];
     for (other, mut sources) in people {
         // Fewer people in the photo, then larger faces: the easiest crops first.
@@ -232,7 +257,8 @@ fn request(id: &str, image: &Path, crop: [f64; 4], marks: [[f64; 4]; 2]) -> Valu
             "interaction":{"type":"string","maxLength":120},
             "relationship":{"enum":RELATIONS}}});
     let marks = json!([{"label":"L","box":marks[0]},{"label":"R","box":marks[1]}]);
-    json!({"id":id,"image":image,"crop":crop,"marks":marks,"prompt":PROMPT,"schema":crate::worker::schema_text(&schema),
+    // Fixed instructions go before the image so the worker caches their prefill.
+    json!({"id":id,"image":image,"crop":crop,"marks":marks,"prefix":PROMPT,"prompt":"","schema":crate::worker::schema_text(&schema),
         "max_tokens":OUTPUT_TOKENS})
 }
 
@@ -314,24 +340,32 @@ pub fn run(
                 .any(|(_, targets)| targets.iter().any(|t| t.input == row.input))
         });
         let reused = state.rows.len();
-        // Each of the most-seen people is topped up to the per-person count.
+        // Each person is topped up to their rank's count, as the first pass
+        // sampled them: four photos for the twelve most seen, two for the next
+        // eighteen, one for everyone after.
         let mut pending = vec![];
-        for (other, targets) in people.iter().take(MAX_PEOPLE) {
+        for (rank, (other, targets)) in people.iter().enumerate() {
             let answered = state.rows.iter().filter(|row| &row.other == other).count();
             pending.extend(
                 targets
                     .iter()
                     .filter(|t| !state.rows.iter().any(|row| row.input == t.input))
-                    .take(PER_PERSON.saturating_sub(answered)),
+                    .take(crate::sampling::pair_quota(rank).saturating_sub(answered)),
             );
         }
+        // Allowances follow this machine's measured image speed, so a
+        // throttled Mac still finishes its pair readings.
+        let request_seconds =
+            crate::visual::paced_deadline(store, "visual-observation", REQUEST_SECONDS)?;
+        let total_seconds =
+            SECONDS_PER_PHOTO * pending.len() as u64 * request_seconds / REQUEST_SECONDS;
         let started = Instant::now();
         let (mut completed, mut failed, mut streak) = (0, 0, 0);
         let mut reason = None;
         let mut worker = None;
         let assets = &index.sources;
         for target in &pending {
-            let left = Duration::from_secs(TOTAL_SECONDS).saturating_sub(started.elapsed());
+            let left = Duration::from_secs(total_seconds).saturating_sub(started.elapsed());
             if left.is_zero() || streak == MAX_CONSECUTIVE_FAILURES {
                 break;
             }
@@ -368,7 +402,7 @@ pub fn run(
                 let id = format!("pair-scene-{}", target.input);
                 let raw = worker.as_mut().unwrap().request_bounded(
                     &request(&id, original.path(), target.crop, target.marks),
-                    left.min(Duration::from_secs(REQUEST_SECONDS)),
+                    left.min(Duration::from_secs(request_seconds)),
                 )?;
                 accept(target, &id, &raw)
             };
@@ -453,11 +487,32 @@ pub fn decide(rows: &[Row]) -> BTreeMap<String, Verdict> {
             count(&|r| r.older == "owner"),
             count(&|r| r.older == "other"),
         );
-        // Siblings are family but never a generation apart.
+        // A couple is never a generation apart, and siblings rarely three
+        // life stages apart: across such a gap those readings are the model
+        // mistaking the closeness of a parent and a young child (a hug, a
+        // kiss, a child on a lap), so they count as family instead.
+        let mistaken = |name: &str, gap_needed: i64| {
+            if gap.abs() >= gap_needed {
+                relation(name)
+            } else {
+                0
+            }
+        };
+        // A child or teen is never read as a partner, whatever the model
+        // answered for that photo.
+        let minor = |name: &str| stage(name).is_some_and(|s| s < ADULT_STAGE);
+        let minor_couples =
+            count(&|r| r.relation == "couple" && (minor(&r.owner_stage) || minor(&r.other_stage)));
+        let (couple, siblings) = (
+            (relation("couple") - mistaken("couple", GENERATION_GAP)).saturating_sub(minor_couples),
+            relation("siblings") - mistaken("siblings", SIBLING_GAP),
+        );
+        // Siblings otherwise are not counted: they are never a generation apart.
         let family = relation("parent_and_child")
             + relation("other_relatives")
-            + relation("grandparent_and_grandchild");
-        let couple = relation("couple");
+            + relation("grandparent_and_grandchild")
+            + mistaken("couple", GENERATION_GAP)
+            + mistaken("siblings", SIBLING_GAP);
         // A generation gap in a family setting is parent and child; a wider one
         // that the model called grandparent is left as a relative.
         // The model calling most photos parent and child, with one side
@@ -482,13 +537,8 @@ pub fn decide(rows: &[Row]) -> BTreeMap<String, Verdict> {
             // Most votes wins; ties go to the closer role.
             let options = [
                 (couple, Predicate::PartnerOf),
-                (relation("siblings"), Predicate::SiblingOf),
-                (
-                    relation("other_relatives")
-                        + relation("parent_and_child")
-                        + relation("grandparent_and_grandchild"),
-                    Predicate::RelativeOf,
-                ),
+                (siblings, Predicate::SiblingOf),
+                (family, Predicate::RelativeOf),
                 (relation("friends"), Predicate::FriendOf),
                 (relation("colleagues"), Predicate::ColleagueOf),
             ];
@@ -558,11 +608,10 @@ pub fn decide(rows: &[Row]) -> BTreeMap<String, Verdict> {
     verdicts
 }
 
-/// Named people whose cropped photos put them a generation from the owner
-/// (median life-stage gap of at least `GENERATION_GAP`) across at least
-/// `MIN_ANSWERS` readings: one crop no more decides this than a role. Used to
-/// keep rule guesses from calling them a partner.
-pub fn generation_apart(rows: &[Row]) -> BTreeSet<String> {
+/// Named people whose median life-stage gap to the owner (owner's stage
+/// minus theirs) passes `keep`, across at least `MIN_ANSWERS` readings: one
+/// crop no more decides this than a role.
+fn by_stage_gap(rows: &[Row], keep: impl Fn(i64) -> bool) -> BTreeSet<String> {
     let mut gaps = BTreeMap::<&String, Vec<i64>>::new();
     for row in rows {
         if let (Some(owner), Some(other)) = (stage(&row.owner_stage), stage(&row.other_stage)) {
@@ -573,20 +622,161 @@ pub fn generation_apart(rows: &[Row]) -> BTreeSet<String> {
     }
     gaps.into_iter()
         .filter(|(_, values)| values.len() >= MIN_ANSWERS)
-        .filter(|(_, values)| median(values.clone()).is_some_and(|gap| gap.abs() >= GENERATION_GAP))
+        .filter(|(_, values)| median(values.clone()).is_some_and(&keep))
+        .map(|(other, _)| other.clone())
+        .collect()
+}
+
+/// People a generation from the owner, older or younger (a median gap of at
+/// least `GENERATION_GAP`). Used to keep rule guesses from calling them a
+/// partner.
+pub fn generation_apart(rows: &[Row]) -> BTreeSet<String> {
+    by_stage_gap(rows, |gap| gap.abs() >= GENERATION_GAP)
+}
+
+/// People a generation older than the owner.
+pub fn generation_older(rows: &[Row]) -> BTreeSet<String> {
+    by_stage_gap(rows, |gap| -gap >= GENERATION_GAP)
+}
+
+/// People whose pair photos put them at about the owner's life stage.
+pub fn same_generation(rows: &[Row]) -> BTreeSet<String> {
+    by_stage_gap(rows, |gap| gap == 0)
+}
+
+/// People read below adult in a strict majority of at least `MIN_ANSWERS`
+/// readings. An even split is not a minor: someone read as a teenager in half
+/// their photos and as an adult in the rest may well be an adult.
+pub fn minors(rows: &[Row]) -> BTreeSet<String> {
+    let mut stages = BTreeMap::<&String, Vec<i64>>::new();
+    for row in rows {
+        if let Some(other) = stage(&row.other_stage) {
+            stages.entry(&row.other).or_default().push(other as i64);
+        }
+    }
+    stages
+        .into_iter()
+        .filter(|(_, values)| values.len() >= MIN_ANSWERS)
+        .filter(|(_, values)| {
+            2 * values.iter().filter(|v| **v < ADULT_STAGE as i64).count() > values.len()
+        })
         .map(|(other, _)| other.clone())
         .collect()
 }
 
 /// Saved pair-photo readings for the current owner: role guesses, and the
-/// people a generation apart from the owner. Both empty when none were made.
+/// people a generation apart from or the same age as the owner. All empty
+/// when none were made.
 pub fn readings(
     store: &Store,
     index: &EvidenceIndex,
-) -> Result<(BTreeMap<String, Verdict>, BTreeSet<String>)> {
+) -> Result<(BTreeMap<String, Verdict>, relationships::Ages)> {
     let rows = current_rows(store, index)?;
-    Ok((decide(&rows), generation_apart(&rows)))
+    Ok((decide(&rows), ages(&rows, index)))
 }
+
+/// Age readings from the pair photos, joined by the life stages the
+/// relationship scenes gave the owner and a named person in the same photo.
+/// A pair photo's own reading wins for that photo. Scene readings only shape
+/// the ages (never a role vote), so a child pictured with the owner in photos
+/// the pair scenes did not ask about is still known to be a generation
+/// younger and is not guessed a partner.
+pub fn ages(rows: &[Row], index: &EvidenceIndex) -> relationships::Ages {
+    let asked: BTreeSet<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.other.as_str(), r.source.as_str()))
+        .collect();
+    let scenes: Vec<Row> = scene_stages(index)
+        .into_iter()
+        .filter(|r| !asked.contains(&(r.other.as_str(), r.source.as_str())))
+        .collect();
+    let all: Vec<Row> = rows.iter().cloned().chain(scenes).collect();
+    relationships::Ages {
+        apart: generation_apart(&all),
+        older: generation_older(&all),
+        similar: same_generation(&all),
+        minors: minors(&all),
+        owner_stages: owner_stages(rows, index),
+    }
+}
+
+/// One stage-only row per photo in which a relationship scene read the life
+/// stage of both the owner and a named person.
+fn scene_stages(index: &EvidenceIndex) -> Vec<Row> {
+    let Some(scope) = index.scope.as_ref() else {
+        return vec![];
+    };
+    let Some(owner) = scope.owner.as_ref() else {
+        return vec![];
+    };
+    let mut by_source = BTreeMap::<&String, BTreeMap<&String, &'static str>>::new();
+    for row in index.evidence.values() {
+        let EvidenceFeature::PersonAppearance {
+            subject,
+            description,
+            ..
+        } = &row.feature
+        else {
+            continue;
+        };
+        let Some(stage) = relationship_scene::life_stage_of(description) else {
+            continue;
+        };
+        if subject.id != owner.id && !scope.named_subject_ids.contains(&subject.id) {
+            continue;
+        }
+        for source in &row.root_sources {
+            by_source
+                .entry(source)
+                .or_default()
+                .entry(&subject.id)
+                .or_insert(stage);
+        }
+    }
+    let mut out = vec![];
+    for (source, stages) in by_source {
+        let Some(mine) = stages.get(&owner.id) else {
+            continue;
+        };
+        for (other, theirs) in stages.iter().filter(|(id, _)| **id != &owner.id) {
+            out.push(Row {
+                other: (*other).clone(),
+                source: source.clone(),
+                input: String::new(),
+                owner_stage: (*mine).into(),
+                other_stage: (*theirs).into(),
+                older: String::new(),
+                relation: "unclear".into(),
+                interaction: String::new(),
+            });
+        }
+    }
+    out
+}
+
+/// The owner's life stage in each pair photo, by the photo's year, as an
+/// index into the stages from baby to older adult.
+fn owner_stages(rows: &[Row], index: &EvidenceIndex) -> Vec<(i32, usize)> {
+    rows.iter()
+        .filter_map(|row| {
+            let year = index
+                .sources
+                .get(&row.source)
+                .filter(|a| !a.date_conflict)?
+                .capture_day
+                .as_deref()?
+                .get(..4)?
+                .parse()
+                .ok()?;
+            Some((year, stage(&row.owner_stage)?))
+        })
+        .collect()
+}
+
+/// Index of the first adult life stage ("young_adult").
+pub const ADULT_STAGE: usize = 3;
+/// Index of "middle_adult", past study age.
+pub const SETTLED_ADULT_STAGE: usize = 4;
 
 fn current_rows(store: &Store, index: &EvidenceIndex) -> Result<Vec<Row>> {
     let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.as_ref()) else {
@@ -620,6 +810,58 @@ mod tests {
             relation: relation.into(),
             interaction: String::new(),
         }
+    }
+
+    #[test]
+    fn minors_need_two_readings_with_a_median_below_adult() {
+        let rows = vec![
+            // Mostly read as a child or teen; one odd adult reading.
+            row("k", "middle_adult", "child", "owner", "unclear"),
+            row("k", "middle_adult", "teen", "owner", "unclear"),
+            row("k", "middle_adult", "young_adult", "owner", "unclear"),
+            // One reading only.
+            row("t", "young_adult", "teen", "owner", "friends"),
+            // Mostly adult; one child reading.
+            row("y", "young_adult", "young_adult", "similar", "friends"),
+            row("y", "young_adult", "child", "owner", "friends"),
+            row("y", "young_adult", "young_adult", "similar", "friends"),
+            // Stages that are not on the scale do not count.
+            row("u", "young_adult", "unknown", "similar", "friends"),
+            row("u", "young_adult", "teen", "similar", "friends"),
+        ];
+        assert_eq!(minors(&rows), BTreeSet::from(["k".to_string()]));
+    }
+
+    #[test]
+    fn an_even_split_of_teen_and_adult_readings_is_not_a_minor() {
+        let rows = vec![
+            row("e", "young_adult", "teen", "similar", "unclear"),
+            row("e", "young_adult", "teen", "similar", "unclear"),
+            row("e", "young_adult", "young_adult", "similar", "unclear"),
+            row("e", "young_adult", "young_adult", "similar", "unclear"),
+            // Three of four below adult is a majority.
+            row("m", "young_adult", "teen", "similar", "unclear"),
+            row("m", "young_adult", "child", "similar", "unclear"),
+            row("m", "young_adult", "teen", "similar", "unclear"),
+            row("m", "young_adult", "young_adult", "similar", "unclear"),
+        ];
+        assert_eq!(minors(&rows), BTreeSet::from(["m".to_string()]));
+    }
+
+    #[test]
+    fn a_teen_beside_a_young_adult_is_never_read_as_a_couple() {
+        let rows = vec![
+            row("t", "young_adult", "teen", "owner", "couple"),
+            row("t", "young_adult", "teen", "owner", "couple"),
+            row("t", "young_adult", "teen", "owner", "couple"),
+        ];
+        let verdicts = decide(&rows);
+        assert!(
+            verdicts
+                .get("t")
+                .is_none_or(|v| v.predicate != Predicate::PartnerOf),
+            "{verdicts:?}"
+        );
     }
 
     #[test]
@@ -946,6 +1188,117 @@ mod tests {
         assert_eq!(median(vec![0, 2]), Some(0));
         assert_eq!(median(vec![-3, -2, 1]), Some(-2));
         assert_eq!(median(vec![]), None);
+    }
+
+    #[test]
+    fn a_young_child_misread_as_partner_sibling_or_friend_is_still_the_owners_child() {
+        let at = |mut row: Row, source: &str| {
+            row.source = source.into();
+            row
+        };
+        let rows = vec![
+            // A baby and a toddler held close: posed like a couple.
+            at(row("baby", "young_adult", "baby", "owner", "couple"), "b1"),
+            at(row("baby", "young_adult", "baby", "owner", "couple"), "b2"),
+            at(
+                row("baby", "young_adult", "child", "owner", "unclear"),
+                "b3",
+            ),
+            // A child next to a middle-aged owner read as siblings.
+            at(
+                row("kid", "middle_adult", "child", "owner", "siblings"),
+                "k1",
+            ),
+            at(
+                row("kid", "middle_adult", "child", "owner", "siblings"),
+                "k2",
+            ),
+            at(
+                row("kid", "middle_adult", "teen", "owner", "parent_and_child"),
+                "k3",
+            ),
+            // A child who grows up across the library: baby to young adult,
+            // the owner from young to middle adult.
+            at(
+                row("grown", "young_adult", "baby", "owner", "parent_and_child"),
+                "g1",
+            ),
+            at(
+                row("grown", "young_adult", "child", "owner", "couple"),
+                "g2",
+            ),
+            at(
+                row("grown", "middle_adult", "teen", "owner", "other_relatives"),
+                "g3",
+            ),
+            at(
+                row(
+                    "grown",
+                    "middle_adult",
+                    "young_adult",
+                    "owner",
+                    "parent_and_child",
+                ),
+                "g4",
+            ),
+            // The owner's own parent, in the owner's childhood and adult years.
+            at(
+                row("elder", "child", "middle_adult", "other", "couple"),
+                "e1",
+            ),
+            at(
+                row("elder", "teen", "middle_adult", "other", "parent_and_child"),
+                "e2",
+            ),
+            at(
+                row(
+                    "elder",
+                    "middle_adult",
+                    "older_adult",
+                    "other",
+                    "parent_and_child",
+                ),
+                "e3",
+            ),
+            // A couple of about the same age stays a couple.
+            at(
+                row("spouse", "young_adult", "young_adult", "similar", "couple"),
+                "s1",
+            ),
+            at(
+                row("spouse", "young_adult", "middle_adult", "other", "couple"),
+                "s2",
+            ),
+            // Siblings a little apart stay siblings.
+            at(
+                row("little", "young_adult", "teen", "owner", "siblings"),
+                "l1",
+            ),
+            at(
+                row("little", "young_adult", "teen", "owner", "siblings"),
+                "l2",
+            ),
+        ];
+        let verdicts = decide(&rows);
+        let role = |id: &str| (verdicts[id].predicate, verdicts[id].other_is_parent);
+        // The owner is the parent: other_is_parent is false.
+        assert_eq!(role("baby"), (Predicate::ParentOf, false));
+        assert_eq!(role("kid"), (Predicate::ParentOf, false));
+        assert_eq!(role("grown"), (Predicate::ParentOf, false));
+        // The named person is the owner's parent.
+        assert_eq!(role("elder"), (Predicate::ParentOf, true));
+        assert_eq!(role("spouse"), (Predicate::PartnerOf, false));
+        assert_eq!(role("little"), (Predicate::SiblingOf, false));
+        // A child read only as friends is never a partner: a tie or a friends
+        // reading, and the age readings keep it from the partner rule.
+        let friendly = [
+            row("pal", "middle_adult", "child", "owner", "friends"),
+            row("pal", "middle_adult", "child", "owner", "couple"),
+            row("pal", "middle_adult", "child", "owner", "couple"),
+        ];
+        assert_ne!(decide(&friendly)["pal"].predicate, Predicate::PartnerOf);
+        assert!(generation_apart(&friendly).contains("pal"));
+        assert!(!generation_older(&friendly).contains("pal"));
     }
 
     #[test]

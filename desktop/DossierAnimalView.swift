@@ -5,7 +5,6 @@ import SwiftUI
 struct DossierAnimalView: View {
     let cards: [DossierAnimalCard]
     let onOpenSource: (String) -> Void
-    var onName: ((String) -> Void)? = nil
 
     var body: some View {
         if cards.isEmpty {
@@ -21,7 +20,6 @@ struct DossierAnimalView: View {
                             Text(card.displayLabel).font(.headline)
                             Spacer()
                             Text(card.identityLabel).font(.caption).foregroundStyle(.secondary)
-                            if let onName { Button("Name…") { onName(card.id) } }
                         }
                         if let first = card.firstDay {
                             Text(

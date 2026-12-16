@@ -1,3 +1,4 @@
+mod support;
 use library_atlas::{
     model::{Asset, FORMAT, Inventory, Metadata},
     prediction::{enrichment, index, jobs, policy::EffortPolicy, publication, scope},
@@ -245,7 +246,7 @@ fn naming_eligibility_changes_revision_but_label_spelling_does_not() {
 }
 
 #[test]
-fn changing_scope_publishes_new_output_and_preserves_old_publication_bytes() {
+fn changing_scope_publishes_new_output_and_replaces_the_old_report() {
     let (root, store, ids) = fixture();
     owner(&store, &ids[0]);
     name(&store, &ids[1], "Ada Fixture");
@@ -257,14 +258,9 @@ fn changing_scope_publishes_new_output_and_preserves_old_publication_bytes() {
     publication::export(&store).unwrap();
     let new = publication::load(&store, None).unwrap();
     assert_ne!(old.manifest.publication_id, new.manifest.publication_id);
-    assert_eq!(std::fs::read(path).unwrap(), bytes);
-    assert!(
-        !publication::load(&store, Some(&old.manifest.publication_id))
-            .unwrap()
-            .dossier
-            .predictions
-            .is_empty()
-    );
+    // Only the latest report is kept: the replaced one and its file are gone.
+    assert!(!bytes.is_empty() && !path.exists());
+    assert!(publication::load(&store, Some(&old.manifest.publication_id)).is_err());
     assert!(
         new.dossier
             .predictions
@@ -419,7 +415,8 @@ fn animal_detections(store: &Store) -> Vec<library_atlas::animals::Detection> {
         .write(|tx| {
             tx.set(
                 "fresh_pipeline",
-                &json!({"version":library_atlas::workflow::pipeline::RUN_VERSION}).to_string(),
+                // A run waiting at the review, where pets can be named and merged.
+                &json!({"version":library_atlas::workflow::pipeline::RUN_VERSION,"archives":[],"percent":2.0,"native_digest":"","inference_digest":"","model_digest":"","requested_max_seconds":null,"visual_max_seconds":null,"forecast":{},"stage":"face_review","state":"awaiting_face_review","started_ms":0,"updated_ms":0,"completed":[],"outcomes":{},"error":null,"recoveries":[]}).to_string(),
             )
         })
         .unwrap();
@@ -434,41 +431,8 @@ fn animal_detections(store: &Store) -> Vec<library_atlas::animals::Detection> {
     }).unwrap();
     animals::detections(store).unwrap()
 }
-fn dossier_animal_name(store: &Store, subject: library_atlas::prediction::SubjectRef, label: &str) {
-    use library_atlas::prediction::review::{self, Edit, Event, Request};
-    let mut history = review::history(store).unwrap();
-    let seq = history.len() + 1;
-    history.push(Event {
-        seq,
-        id: format!("fixture-name-{seq}"),
-        request: Request {
-            schema_version: review::VERSION.into(),
-            publication_id: "fictional-publication".into(),
-            prediction_id: None,
-            basis_hash: "fictional".into(),
-            edit_revision: "fictional".into(),
-            edit: Edit::Rename {
-                entity: subject.id.clone(),
-                label: label.into(),
-            },
-        },
-        bindings: vec![subject],
-        previous_exclusion: None,
-        undo_target: None,
-        confirmed: None,
-    });
-    store
-        .write(|tx| {
-            tx.set(
-                "dossier-review-history-v1",
-                &serde_json::to_string(&history)?,
-            )
-        })
-        .unwrap();
-}
-
 #[test]
-fn dossier_only_animal_name_is_stable_before_projection_and_permits_observed_owner_association() {
+fn animal_name_is_stable_before_projection_and_permits_observed_owner_association() {
     use library_atlas::{
         analysis_assets,
         animals::{
@@ -583,9 +547,6 @@ fn dossier_only_animal_name_is_stable_before_projection_and_permits_observed_own
     for row in &animal_proofs {
         index.evidence.remove(&row.id);
     }
-    let mut stale = animal_ref.clone();
-    stale.generation = "stale-model".into();
-    dossier_animal_name(&store, stale, "Stale name");
     scope::configure(&store, &mut index, &[]).unwrap();
     assert!(
         scope::named_animal_observation_ids(&store, &index)
@@ -593,7 +554,7 @@ fn dossier_only_animal_name_is_stable_before_projection_and_permits_observed_own
             .is_empty()
     );
     assert!(!scope::allows_source(&index, "source-1"));
-    dossier_animal_name(&store, animal_ref.clone(), "Fictional pet");
+    identity::set_name(&store, &group.id, "Fictional pet").unwrap();
     scope::configure(&store, &mut index, &[]).unwrap();
     let early = index.scope.clone();
     let early_revision = scope::identity_revision(&index).unwrap();
@@ -621,7 +582,6 @@ fn dossier_only_animal_name_is_stable_before_projection_and_permits_observed_own
         "Naming enables scope only; two physical interactions supply the association"
     );
     assert!(output.predictions[0].subjects.contains(&owner_ref));
-    review::apply_display_names(&store, &mut index).unwrap();
     scope::configure(&store, &mut index, &output.cards).unwrap();
     assert_eq!(early_revision, scope::identity_revision(&index).unwrap());
     assert_eq!(early, index.scope);
@@ -644,7 +604,7 @@ fn dossier_only_animal_name_is_stable_before_projection_and_permits_observed_own
         0,
     )
     .unwrap();
-    library_atlas::evidence::exclude(&store, "source-1", true, "fixture exclusion").unwrap();
+    support::exclude(&store, "source-1", true);
     let mut filtered = index::build(&store).unwrap();
     scope::configure(&store, &mut filtered, &[]).unwrap();
     assert!(scope::eligible(&filtered, &animal_ref));
@@ -656,16 +616,6 @@ fn dossier_only_animal_name_is_stable_before_projection_and_permits_observed_own
     assert_eq!(
         scope::named_animal_observation_ids(&store, &filtered).unwrap(),
         BTreeSet::from([remaining.observation_id.clone()])
-    );
-    assert!(
-        animals::feedback::review(&store)
-            .unwrap()
-            .groups
-            .iter()
-            .any(|group| {
-                group.label.as_deref() == Some("Fictional pet")
-                    && group.members == BTreeSet::from([remaining.observation_id.clone()])
-            })
     );
     for row in index.evidence.values().filter(|row| {
         row.root_sources
@@ -683,13 +633,11 @@ fn dossier_only_animal_name_is_stable_before_projection_and_permits_observed_own
         &mut filtered,
     )
     .unwrap();
-    review::apply_display_names(&store, &mut filtered).unwrap();
     let animal = output
         .cards
         .iter()
         .find(|card| card.subject.id == group.id)
         .unwrap();
-    assert_eq!(filtered.entities[&group.id].display_label, "Fictional pet");
     assert_eq!(animal.occurrences.len(), 1);
     assert_eq!(animal.occurrences[0].source_id, "source-0");
     assert!(
@@ -725,7 +673,7 @@ fn animal_merge_name_clear_and_undo_keep_early_selection_consistent_without_owne
         .collect();
     assert_eq!(dogs.len(), 2);
     let keep = dogs[0].id.clone();
-    let named = feedback::apply(
+    feedback::apply(
         &store,
         &Feedback::Edit {
             keep: keep.clone(),
@@ -760,9 +708,7 @@ fn animal_merge_name_clear_and_undo_keep_early_selection_consistent_without_owne
         .find(|c| c.display_label == "Fictional pet")
         .unwrap();
     assert!(scope::eligible(&index, &card.subject));
-    dossier_animal_name(&store, card.subject.clone(), "Dossier override");
     let review = feedback::review(&store).unwrap();
-    assert_ne!(named.revision, review.revision);
     let cleared = feedback::apply(
         &store,
         &Feedback::Edit {
@@ -778,7 +724,7 @@ fn animal_merge_name_clear_and_undo_keep_early_selection_consistent_without_owne
         scope::named_animal_observation_ids(&store, &index)
             .unwrap()
             .is_empty(),
-        "Explicit clear supersedes the older dossier rename"
+        "An explicit clear removes the name"
     );
     feedback::apply(
         &store,

@@ -88,7 +88,7 @@ for line in sys.stdin:
   if time.monotonic()>deadline:raise RuntimeError('fixture barrier timed out')
   time.sleep(.01)
  body={'medium':'document','layout':'text_dominant','visible':[],'documentary':[{'subject':'unspecified','role':'unlabeled text','value':'Fixture event','quote':'Fixture event','ocr_ids':['T1']}],'uncertainties':[],'scene_context':{'settings':[]},'person_observations':[]}
- result={'results':[{'id':x['id'],'body':body} for x in r['batch']]}
+ result={'results':[{'id':x['id'],'body':dict(body,animal_observations=[]) if 'animal_observations' in json.loads(x['schema'])['properties'] else body} for x in r['batch']]}
  print(json.dumps(result),flush=True)
 "#,
     );
@@ -168,9 +168,24 @@ fn release(f: &Fixture, phase: &str) {
     fs::remove_file(f.dir.path().join(format!("{phase}.hold"))).unwrap();
 }
 
+fn call_refused(f: &Fixture, args: &[&str]) {
+    let o = cli(f, args).output().unwrap();
+    assert!(!o.status.success());
+    let error = String::from_utf8_lossy(&o.stderr);
+    assert!(error.contains("review_closed:"), "{error}");
+}
+
 #[test]
-fn review_and_snapshot_reads_work_during_observation_without_repeating_pixels() {
+fn reads_work_during_observation_while_edits_are_refused_and_pixels_are_not_repeated() {
     let f = fixture();
+    // The run is past Continue: people can be read but no longer changed.
+    Store::open(&f.root)
+        .unwrap()
+        .set(
+            "fresh_pipeline",
+            &json!({"version":library_atlas::workflow::pipeline::RUN_VERSION,"archives":[],"percent":2.0,"native_digest":"","inference_digest":"","model_digest":"","requested_max_seconds":null,"visual_max_seconds":null,"forecast":{},"stage":"observe","state":"running","started_ms":0,"updated_ms":0,"completed":["face_review"],"outcomes":{"face_review":{"state":"confirmed","outcome":"user_confirmed","confirmed_ms":1}},"error":null,"recoveries":[]}).to_string(),
+        )
+        .unwrap();
     let frozen = fs::read(f.root.join("visual-sample.json")).unwrap();
     let run = start(&f, "observe", true);
     assert!(Store::open(&f.root).is_err());
@@ -178,16 +193,16 @@ fn review_and_snapshot_reads_work_during_observation_without_repeating_pixels() 
     assert_eq!(groups.as_array().unwrap().len(), 2);
     let left = groups[0]["id"].as_str().unwrap();
     let right = groups[1]["id"].as_str().unwrap();
-    call(
+    call_refused(
         &f,
         &[
             "feedback",
             "name",
             "--json",
-            &json!({"person":left,"label":"Display only"}).to_string(),
+            &json!({"person":left,"label":"Sam Morgan"}).to_string(),
         ],
     );
-    call(
+    call_refused(
         &f,
         &[
             "feedback",
@@ -196,25 +211,10 @@ fn review_and_snapshot_reads_work_during_observation_without_repeating_pixels() 
             &json!({"keep":left,"remove":right}).to_string(),
         ],
     );
-    let merged = call(&f, &["people"]);
-    assert_eq!(merged.as_array().unwrap().len(), 1);
-    let face = merged[0]["faces"][0]["id"].as_str().unwrap();
-    call(
-        &f,
-        &[
-            "feedback",
-            "split",
-            "--json",
-            &json!({"face":face}).to_string(),
-        ],
-    );
-    assert_eq!(call(&f, &["people"]).as_array().unwrap().len(), 2);
-    call(&f, &["undo"]);
-    assert_eq!(call(&f, &["people"]).as_array().unwrap().len(), 1);
-    call(&f, &["exclude", &f.ids[0]]);
-    assert_eq!(call(&f, &["visual-status"])["excluded"], 1);
+    call_refused(&f, &["undo"]);
+    assert_eq!(call(&f, &["people"]), groups);
     release(&f, "observe");
-    assert_eq!(run.finish()["successful"], 1);
+    assert_eq!(run.finish()["successful"], 2);
     let s = Store::open_live(&f.root).unwrap();
     let raw: String = s
         .snapshot()
@@ -225,20 +225,8 @@ fn review_and_snapshot_reads_work_during_observation_without_repeating_pixels() 
             |r| r.get(0),
         )
         .unwrap();
-    assert!(!raw.contains("Display only"));
-    assert_eq!(
-        s.snapshot()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM visual_jobs WHERE phase='observe' AND status='done'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        2
-    );
+    assert!(!raw.contains("Sam Morgan"));
     let before = fs::read(f.dir.path().join("calls.jsonl")).unwrap();
-    call(&f, &["exclude", &f.ids[0], "--restore"]);
     assert_eq!(start(&f, "observe", false).finish()["successful"], 2);
     assert_eq!(before, fs::read(f.dir.path().join("calls.jsonl")).unwrap());
     assert_eq!(frozen, fs::read(f.root.join("visual-sample.json")).unwrap());
@@ -251,7 +239,7 @@ fn snapshot_readers_do_not_block_edits_or_mix_revisions() {
     let edit = Store::open_live(&f.root).unwrap();
     let snapshot = s.snapshot().unwrap();
     let before = profile::revision(&s).unwrap();
-    evidence::exclude(&edit, &f.ids[0], true, "parallel reader").unwrap();
+    support::exclude(&edit, &f.ids[0], true);
     assert_eq!(profile::revision(&s).unwrap(), before);
     assert!(evidence::excluded(&s).unwrap().is_empty());
     drop(snapshot);

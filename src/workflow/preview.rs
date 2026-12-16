@@ -18,7 +18,12 @@ use std::{
 };
 
 const PHASE: &str = "image-preview";
-const KEY: &str = "image_preview_selection";
+pub(crate) const KEY: &str = "image_preview_selection";
+
+/// Preview photos for a sample share: a twentieth, at most 24.
+pub(crate) fn planned_count(target: usize) -> usize {
+    target.div_ceil(20).min(24)
+}
 
 pub(crate) fn records(store: &Store) -> Result<BTreeMap<String, Value>> {
     visual::supplemental_records(store, PHASE, None)
@@ -43,9 +48,16 @@ pub(crate) fn run(
             .iter()
             .filter(|a| face.contains(&a.id) && ocr.contains(&a.id))
             .collect();
+        // A focused sample is chosen from reviewed people, not from preview
+        // scenes: measured on a real run, its preview fed no finding.
+        let count = if crate::profile::will_focus(store)? {
+            0
+        } else {
+            planned_count(candidates.target)
+        };
         let ids: Vec<_> = sampling::reviewed_order(&eligible, "review-preview")
             .into_iter()
-            .take(candidates.target.div_ceil(20).min(24))
+            .take(count)
             .collect();
         store.write(|tx| tx.set(KEY, &serde_json::to_string(&ids)?))?;
         ids
@@ -127,7 +139,13 @@ pub(crate) fn run(
             worker = Some(loaded);
         }
         let worker = worker.as_mut().unwrap();
-        let request = json!({"id":job,"image":original.path(),"prompt":super::observation_prompt(&context)?,"schema":crate::worker::schema_text(&super::observation_schema(&context)?),"max_tokens":1200});
+        let request = crate::visual::observation_request(
+            &job,
+            original.path(),
+            &context,
+            &super::observation_schema(&context)?,
+            1200,
+        )?;
         store.write(|tx| Ok(tx.execute(
             "INSERT INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES(?,?,?,?,'running',1,?)",
             params![job,source,PHASE,version,context_body],

@@ -376,7 +376,6 @@ fn geographic_lookup_retries_a_restored_pack_without_changing_its_pin() {
     let mut index = EvidenceIndex {
         scope: None,
         appearances: Default::default(),
-        settled_holders: Default::default(),
         schema_version: "dossier-evidence-index-v1".into(),
         revision: String::new(),
         entities: BTreeMap::new(),
@@ -704,6 +703,36 @@ fn cli_drains_bounded_checkpoints_and_binds_committed_revisions() {
         args.action,
         cli::MapCommand::PrepareMapWork { .. }
     ));
+    // "Retry map" passes the model so a renamed place rewrites the profile;
+    // the worker and the model come together.
+    let args = Args::try_parse_from([
+        "atlas",
+        "prepare-publication-maps",
+        "original",
+        "--inference-worker",
+        "/fictional/inference",
+        "--model",
+        "/fictional/model",
+    ])
+    .unwrap();
+    assert!(matches!(
+        args.action,
+        cli::MapCommand::PrepareMapWork {
+            inference_worker: Some(_),
+            model: Some(_),
+            ..
+        }
+    ));
+    assert!(
+        Args::try_parse_from([
+            "atlas",
+            "prepare-publication-maps",
+            "original",
+            "--model",
+            "/fictional/model",
+        ])
+        .is_err()
+    );
     assert!(
         Args::try_parse_from(["atlas", "map-work-status", "original"])
             .unwrap()
@@ -727,6 +756,8 @@ fn cli_drains_bounded_checkpoints_and_binds_committed_revisions() {
             prepare_regions: false,
             resume: false,
             new_allowance: false,
+            inference_worker: None,
+            model: None,
         },
         |planned, status, cards| {
             assert_eq!(planned, "original");

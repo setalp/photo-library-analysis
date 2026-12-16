@@ -107,7 +107,7 @@ extension AtlasModel {
         let request = pilotStatusRequests.begin()
         let value: PipelineStatus
         do {
-            let data = try await call(["pilot-status"])
+            let data = try await call(pilotStatusArguments)
             value = try decoder.decode(PipelineStatus.self, from: data)
             if value.available && value.plan == nil {
                 throw DecodingError.dataCorrupted(
@@ -139,12 +139,23 @@ extension AtlasModel {
         pipelineStatusError = nil
         hasFreshPipeline = value.available
         reviewLockedByPreview = value.identityReviewReady == false
+        noFacesFound = value.noFacesFound == true
         guard hasFreshPipeline, let plan = value.plan else {
             pipelineResumable = false
+            pipelineBlockedReason = nil
             return
         }
         pipelineResumable = value.resumable == true
         let state = plan.state
+        // Unfinished, outside the review, and still not resumable: only a new
+        // run helps, and the engine saved the reason to show. Workers or a
+        // model that no longer match the run block it even at the review; the
+        // engine checks that live, so the matching version unblocks it.
+        pipelineBlockedReason =
+            value.pinsChanged == true
+            ? plan.error ?? "This run can’t continue with this version of Library Atlas."
+            : !pipelineResumable && !state.isFinished && state != .awaitingFaceReview
+                ? plan.error : nil
         let stage = plan.stage
         let savedPercent = plan.percent
         if savedPercent.isFinite, (1...100).contains(savedPercent),
@@ -155,24 +166,39 @@ extension AtlasModel {
         let enteringFeedback = pilotState != .awaitingFaceReview && state == .awaitingFaceReview
         runVersion = plan.version
         pilotState = state
-        if enteringFeedback && hasCombinedFeedback { showingFaceFeedback = true }
+        if enteringFeedback && hasCombinedFeedback && pipelineBlockedReason == nil {
+            showingFaceFeedback = true
+        }
         if pilotPhase != stage { pilotPhaseFraction = 0 }
         pilotPhase = stage
         completedPilotPhases = Set(plan.completed)
         overallETA = value.remainingEstimateSeconds
         etaKind = value.remainingEstimateKind
         etaBasis = value.estimateBasis
+        machineSlowed = value.machineSlowed ?? false
+        unobservedPhotos = value.unobservedPhotos ?? 0
+    }
+    /// Status is read with the workers and model a resume would use, so the
+    /// engine can say at once when they no longer match the run.
+    var pilotStatusArguments: [String] {
+        ["pilot-status", "--native-worker", native.path, "--inference-worker", inference.path]
+            + (modelDirectory.map { ["--model", $0.path] } ?? [])
     }
     func updatePilotProgress(_ activity: String, fraction: Double) {
         let phases: Set<PipelineStage>
+        var fraction = fraction
         switch activity {
+        case "Reading archive directories":
+            // Listing comes before the entry scan; it fills only the start.
+            phases = [.import]
+            fraction *= 0.05
         case "inventory": phases = [.import]
         case "native discovery": phases = [.scoutBootstrap, .scoutFinal]
         case "Previewing photos before face review", "Analyzing preview photos": phases = [.preview]
-        case "visual": phases = [.observe]
+        case "visual", "Pausing to let the Mac cool down": phases = [.observe]
         case "Connected profile documents":
             phases = [.earlyDocuments, .mainDocuments, .documents]
-        case "reconciliation", "dossier_comparison":
+        case "reconciliation", "dossier_comparison", "dossier_enrichment":
             phases = [.reconcile]
         default: return
         }
@@ -186,6 +212,7 @@ extension AtlasModel {
     }
     func runFreshPilot(archives: [URL] = [], finishReview: Bool = false) {
         guard !working, let workspace else { return }
+        powerNotice = nil
         guard archives.isEmpty || analysisAssets.ready else {
             error = "Library Atlas is still preparing. Please try again when it is ready."
             return
@@ -260,8 +287,23 @@ extension AtlasModel {
     func resumePilot() { runFreshPilot() }
     func pollAnalysis() -> Task<Void, Never> {
         Task {
+            // Battery and charger notices describe a running analysis: they
+            // go when it ends, except the one that explains a power pause.
+            var pausedForPower = false
+            defer { if !pausedForPower { powerNotice = nil } }
             while analysisActive && !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                let power = PowerReading.current()
+                if let power, power.shouldPause, busy {
+                    // Stop cleanly before the Mac sleeps mid-request; the run
+                    // then shows as paused and Resume continues it.
+                    pausedForPower = true
+                    stop()
+                    powerNotice =
+                        "Paused because the battery is low. Plug in a charger and press Resume to continue."
+                    return
+                }
+                powerNotice = power?.notice
                 if analysisActive && !reviewBusy {
                     await refreshPipelineStatus()
                     if !hasFreshPipeline && faceReviewPending {

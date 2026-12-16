@@ -253,8 +253,11 @@ fn damaged_map_keeps_core_evidence_readable_and_cli_preparation_reachable() {
         store.get("dossier_latest").unwrap().as_deref(),
         Some(id.as_str())
     );
-    assert_eq!(
-        fingerprint(&publication::load(&store, Some(id)).unwrap()).unwrap(),
+    // Only the latest report is kept; the replaced one is not read any more.
+    let error = publication::load(&store, Some(id)).unwrap_err().to_string();
+    assert!(error.contains("missing_saved_artifact"), "{error}");
+    assert_ne!(
+        fingerprint(&publication::load(&store, None).unwrap()).unwrap(),
         fingerprint(&saved).unwrap()
     );
     assert_eq!(fs::read(path).unwrap(), b"corrupt map pixels");

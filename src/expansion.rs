@@ -81,8 +81,16 @@ pub fn plan(store: &Store, percent: f64) -> Result<VisualSample> {
         .iter()
         .filter(|s| s.reason == "document-always")
         .count();
-    let target = ((candidate.eligible as f64 * percent / 100.0).ceil() as usize + documents)
-        .min(candidate.eligible);
+    let share = (candidate.eligible as f64 * percent / 100.0).ceil() as usize + documents;
+    // A focused sample analysed fewer photos than its percentage share. An
+    // expansion adds the difference between the two shares to what was
+    // analysed, so a small step stays small instead of filling the old gap.
+    let requested = previous.allocation["requested_target"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(previous.target)
+        .max(previous.target);
+    let target = (previous.target + share.saturating_sub(requested)).min(candidate.eligible);
     ensure!(
         target > previous.target,
         "This percentage does not add a source; choose a larger percentage"
@@ -108,8 +116,8 @@ pub fn plan(store: &Store, percent: f64) -> Result<VisualSample> {
         target <= available,
         "The requested target is {target}, but only {available} retained or non-excluded sources are available; restore sources or choose a smaller expansion"
     );
-    // The reserve is a fifth of the percentage share; documents are extra.
-    let reserve_target = (target - documents).div_ceil(5).max(previous.reserve.len());
+    // The reserve follows the percentage share, as at freeze; documents are extra.
+    let reserve_target = sampling::reserve_size(target - documents).max(previous.reserve.len());
     let mut reserve = previous.reserve.clone();
     for id in sampling::order(&assets, &candidate.seed) {
         if reserve.len() >= reserve_target {
@@ -131,8 +139,10 @@ pub fn plan(store: &Store, percent: f64) -> Result<VisualSample> {
         &previous.selected,
         &reserve,
         &excluded,
+        false,
     )?;
-    allocation["expansion_policy"] = json!("atlas-expansion-1");
+    allocation["expansion_policy"] = json!("atlas-expansion-2");
+    allocation["requested_target"] = json!(share.min(candidate.eligible));
     allocation["parent_target"] = json!(previous.target);
     allocation["added_count"] = json!(target - previous.target);
     allocation["excluded_retained"] = json!(retained.intersection(&excluded).count());
@@ -142,7 +152,7 @@ pub fn plan(store: &Store, percent: f64) -> Result<VisualSample> {
         "Earlier selections and reserve are retained. Recompute coverage deficits against the larger target using frozen discovery categories; new reserve and metadata fallback may add unscouted sources. Excluded prior choices remain in selection history and reduce active coverage."
     );
     Ok(VisualSample {
-        version: "atlas-visual-development-3".into(),
+        version: "atlas-visual-development-4".into(),
         snapshot: previous.snapshot,
         candidate_plan: previous.candidate_plan,
         evidence_revision: profile::revision(store)?,

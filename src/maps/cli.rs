@@ -56,6 +56,12 @@ pub enum MapCommand {
         /// Grant a new map-only allowance after saved exhaustion.
         #[arg(long)]
         new_allowance: bool,
+        /// With `--model`: when map work renames a place, write the profile
+        /// again for the renamed findings instead of dropping it.
+        #[arg(long, requires = "model")]
+        inference_worker: Option<PathBuf>,
+        #[arg(long, requires = "inference_worker")]
+        model: Option<PathBuf>,
     },
     /// Persist a paused map queue; future automatic draining stays paused.
     PauseMapWork,
@@ -172,6 +178,7 @@ pub fn execute_with_checkpoint(
             prepare_regions,
             resume,
             new_allowance,
+            ..
         } => {
             ensure!(
                 !prepare_regions,

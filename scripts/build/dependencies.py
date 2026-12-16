@@ -57,6 +57,10 @@ def main():
         raise SystemExit('Missing Swift dependencies. Run sh scripts/bootstrap.sh first.')
     checkout_provenance.verify(ROOT, allow_unpatched=True)
     pin = json.loads(PIN.read_text())
+    if sha(SOURCE) in pin.get('superseded_patched_source_sha256', []):
+        # An earlier revision of the same patch: restore the locked bytes first.
+        subprocess.run(['git', '-C', str(SOURCE.parents[3]), 'checkout', '--',
+                        str(SOURCE.relative_to(SOURCE.parents[3]))], check=True)
     if sha(SOURCE) == pin['original_source_sha256']:
         subprocess.run(['patch', '-p1', '--forward', '-i', str(PATCH)],
                        cwd=SOURCE.parents[3], check=True)

@@ -303,9 +303,32 @@ fn effort_empty_library_retains_text_work_without_new_sources() {
             p.discovery_rounds,
             p.broad_reserve
         ),
-        (64, 192, 11, 13)
+        (64, 192, 3, 13)
     );
     assert_eq!((p.comparisons, p.enrichments), (96, 24));
+}
+#[test]
+fn a_focused_sample_keeps_one_narrow_follow_up_round() {
+    let full = EffortPolicy::freeze(300, (0..1000).map(|i| i.to_string()).collect());
+    let p = full.clone().focused();
+    // One round of one tranche, with no broad reserve.
+    assert_eq!(
+        (p.discovery_rounds, p.broad_reserve, p.additional_sources),
+        (1, 0, policy::TRANCHE)
+    );
+    // Text work is unchanged.
+    assert_eq!(
+        (
+            p.comparisons,
+            p.enrichments,
+            p.native_sources,
+            p.main_target
+        ),
+        (full.comparisons, full.enrichments, full.native_sources, 300)
+    );
+    // A library with nothing left to fetch stays at none.
+    let empty = EffortPolicy::freeze(0, BTreeSet::new()).focused();
+    assert_eq!((empty.discovery_rounds, empty.additional_sources), (0, 0));
 }
 #[test]
 fn reservation_crash_settlement_and_success_reuse_never_reset_allowance() {

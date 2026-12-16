@@ -21,6 +21,8 @@ pub struct Store {
     pub run_id: String,
     _lock: Option<fs::File>,
     session: RefCell<Weak<SessionState>>,
+    /// Unique per opened Store in this process; keys process-local memos.
+    instance: u64,
 }
 
 // A lease keeps an owned transaction open until its last reader leaves. The
@@ -273,6 +275,7 @@ impl Store {
             root: root.to_path_buf(),
             run_id,
             _lock: Some(lock),
+            instance: next_instance(),
             session: RefCell::new(Weak::new()),
         })
     }
@@ -317,6 +320,7 @@ impl Store {
             root: root.to_path_buf(),
             run_id,
             _lock: None,
+            instance: next_instance(),
             session: RefCell::new(Weak::new()),
         })
     }
@@ -430,6 +434,17 @@ impl Store {
         }
     }
 
+    /// Names this connection's committed database state for process-local
+    /// memos of derived results. None while any transaction or snapshot is
+    /// open: uncommitted or pinned reads are never memoized or served.
+    pub(crate) fn memo_token(&self) -> Result<Option<(u64, i64, u64)>> {
+        if !self.db.connection.is_autocommit() {
+            return Ok(None);
+        }
+        let (version, changes) = self.revision_token()?;
+        Ok(Some((self.instance, version, changes)))
+    }
+
     /// Change detector for optimistic publication/review. Capture before opening
     /// a read snapshot and compare after acquiring a writer on this connection.
     pub fn revision_token(&self) -> Result<(i64, u64)> {
@@ -499,6 +514,11 @@ fn create_identity(path: &Path, bytes: &[u8]) -> Result<()> {
         Err(error) => return Err(error.error.into()),
     }
     Ok(())
+}
+
+fn next_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

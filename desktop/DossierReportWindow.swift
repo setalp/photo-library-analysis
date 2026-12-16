@@ -6,18 +6,22 @@ import SwiftUI
 struct DossierReportWindow: View {
     let workspace: URL
     let resources: EngineResources
-    let modelDirectory: URL?
+    /// The analysis model, read when maps are retried (it may finish
+    /// installing after the window opens), so a place renamed by map work
+    /// rewrites the profile; without it the profile is left out until the
+    /// next run.
+    let model: @MainActor () -> URL?
     /// This window's own Stop/reset scope; created once per window.
     @State private var scope: any EngineCalling
     private var client: any EngineCalling { scope }
 
     init(
         workspace: URL, client: any EngineCalling, resources: EngineResources,
-        modelDirectory: URL?
+        model: @escaping @MainActor () -> URL? = { nil }
     ) {
         self.workspace = workspace
         self.resources = resources
-        self.modelDirectory = modelDirectory
+        self.model = model
         _scope = State(initialValue: client.scoped())
     }
     @State private var publication: DossierPublication?
@@ -27,15 +31,14 @@ struct DossierReportWindow: View {
     @State private var visibleFinding: String?
     @State private var selected: DossierPrediction?
     @State private var sourceFinding: DossierPrediction?
-    @State private var newer: String?
     @State private var notice: String?
     @State private var loadError: String?
     @State private var loading = false
     @State private var checking = false
-    @State private var refresh = DossierRefresh()
-    @State private var refreshNotice: String?
-    @State private var mapBusy = false
-    @State private var editRequest: DossierEditSelection?
+    /// The latest report was made by another app version: it is neither
+    /// rebuilt nor deleted; the person starts a new run instead.
+    @State private var otherVersion = false
+    @State private var mapTask: Task<Void, Never>?
     @State private var sourceSelection: SavedSources?
     private struct SavedSources: Identifiable {
         let ids: [String]
@@ -56,35 +59,27 @@ struct DossierReportWindow: View {
                     Text("Your dossier").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Menu("Edit") {
-                    if let focus {
-                        Button("Edit your name…") {
-                            editRequest = .init(action: "rename", entity: focus)
-                        }
-                    }
-                    Button("Assign document subject…") {
-                        editRequest = .init(action: "link_subject")
-                    }
-                    Button("Undo last dossier edit…") { editRequest = .init(action: "undo") }
-                }.disabled(publication?.owner == nil)
-                if newer != nil {
-                    Button("Load newer report") { Task { await load(id: newer) } }
-                        .disabled(loading)
-                }
-                Button {
-                    Task { await checkNewer(retry: true) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }.help("Refresh saved report after edits")
-                    .disabled(checking || loading || mapBusy)
             }.padding(16)
-            if let notice = refreshNotice ?? notice {
+            if let notice {
                 Text(notice).font(.caption).foregroundStyle(.secondary).padding(.bottom, 8)
             }
             Divider()
-            if let publication, publication.owner == nil {
+            if otherVersion {
+                ContentUnavailableView {
+                    Label("Start a new run", systemImage: "arrow.triangle.2.circlepath")
+                } description: {
+                    Text(
+                        "This report was made by another version of Library Atlas, so this version can’t open it. Start a new run from the main window to make a new report."
+                    )
+                } actions: {
+                    Button("Open saved Markdown") {
+                        NSWorkspace.shared.open(workspace.appendingPathComponent("dossier.md"))
+                    }
+                }
+            } else if let publication, publication.owner == nil {
                 ContentUnavailableView(
-                    "Choose yourself in People", systemImage: "person.crop.circle.badge.checkmark",
+                    "This report has no owner",
+                    systemImage: "person.crop.circle.badge.questionmark",
                     description: Text(publication.ownerNotice))
             } else if let publication {
                 HSplitView {
@@ -109,21 +104,29 @@ struct DossierReportWindow: View {
             }
         }
         .frame(minWidth: 850, minHeight: 565)
-        .task { await load(id: nil) }
+        .task { await load() }
         .task {
+            // A run may save a newer report while this window is open.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(8))
-                if !Task.isCancelled { await checkNewer() }
+                if !Task.isCancelled { await followLatest() }
             }
+        }
+        .onChange(of: sheetOpen) { _, open in
+            if !open { Task { await followLatest() } }
+        }
+        .onDisappear {
+            // Stop the map work process too, not only the task waiting on it:
+            // a preparation left running holds the workspace and blocks Resume.
+            mapTask?.cancel()
+            mapTask = nil
+            scope.cancel()
         }
         .sheet(item: $sourceFinding) { finding in
             if let publication {
                 DossierEvidenceView(
                     workspace: workspace, client: client, publication: publication, finding: finding
-                ) { selection in
-                    sourceFinding = nil
-                    editRequest = selection
-                }
+                )
             }
         }
         .sheet(item: $sourceSelection) { sources in
@@ -131,26 +134,17 @@ struct DossierReportWindow: View {
                 DossierEvidenceView(
                     workspace: workspace, client: client, publication: publication, finding: nil,
                     sourceIds: sources.ids
-                ) { selection in
-                    sourceSelection = nil
-                    editRequest = selection
-                }
+                )
             }
         }
         .sheet(item: $selected) { finding in
             if let publication { detail(finding, publication: publication) }
         }
-        .sheet(item: $editRequest) { selection in
-            if let publication {
-                DossierEditView(
-                    workspace: workspace, client: client, resources: resources,
-                    modelDirectory: modelDirectory, publication: publication, selection: selection
-                ) { id in
-                    editRequest = nil
-                    Task { await load(id: id) }
-                }
-            }
-        }
+    }
+
+    /// A detail sheet keeps its report until it closes.
+    private var sheetOpen: Bool {
+        selected != nil || sourceFinding != nil || sourceSelection != nil
     }
 
     @ViewBuilder private func content(_ publication: DossierPublication) -> some View {
@@ -248,8 +242,7 @@ struct DossierReportWindow: View {
                 if !cards.isEmpty {
                     DossierAnimalView(
                         cards: cards,
-                        onOpenSource: { source in sourceSelection = .init(ids: [source]) },
-                        onName: { animal in editRequest = .init(action: "rename", entity: animal) })
+                        onOpenSource: { source in sourceSelection = .init(ids: [source]) })
                 }
                 ForEach(expanded.contains("animals") ? findings : Array(findings.prefix(6))) {
                     card($0, publication: publication)
@@ -290,7 +283,7 @@ struct DossierReportWindow: View {
                     DossierMapView(
                         card: map, workspace: workspace,
                         title: publication.mapTitle(siteID: map.siteId),
-                        recovery: { Task { await prepareMaps() } })
+                        recovery: prepareMaps)
                     if let site = publication.dossier.geography?.sites.first(where: {
                         $0.subject.id == map.siteId
                     }), !site.sourceIds.isEmpty {
@@ -343,9 +336,7 @@ struct DossierReportWindow: View {
                 DossierMapView(
                     card: map, workspace: workspace,
                     title: publication.mapTitle(siteID: map.siteId),
-                    recovery: {
-                        Task { await prepareMaps() }
-                    })
+                    recovery: prepareMaps)
             }
         }.padding(16).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
             .id(finding.id)
@@ -380,70 +371,95 @@ struct DossierReportWindow: View {
                 selected = nil
                 sourceFinding = finding
             }
-            Button("Edit current finding…") {
-                selected = nil
-                editRequest = .init(action: "confirm", finding: finding)
-            }
         }.padding(24).frame(width: 650, height: 510).textSelection(.enabled)
     }
 
-    @MainActor private func load(id: String?) async {
+    /// Always opens the latest report: only the latest one is kept.
+    @MainActor private func load() async {
         guard !loading else { return }
         loading = true
+        defer { loading = false }
         do {
-            let saved = try await DossierPublication.load(
-                workspace: workspace, client: client, id: id)
-            if !Task.isCancelled {
-                let selection = saved.focus(restoring: focus)
-                publication = saved
-                focus = selection.id
-                notice = selection.notice
-                newer = nil
-                loadError = nil
-            }
+            let saved = try await DossierPublication.load(workspace: workspace, client: client)
+            guard !Task.isCancelled else { return }
+            let selection = saved.focus(restoring: focus)
+            publication = saved
+            focus = selection.id
+            notice = selection.notice
+            loadError = nil
+            otherVersion = false
         } catch {
-            if !Task.isCancelled {
-                loadError = error.localizedDescription
-                notice = publication == nil ? nil : loadError
+            guard !Task.isCancelled else { return }
+            if DossierPublicationStatus.isOtherVersion(error) {
+                otherVersion = true
+                publication = nil
+                return
             }
+            loadError = error.localizedDescription
+            notice = publication == nil ? nil : loadError
         }
-        loading = false
-        if !Task.isCancelled { await checkNewer() }
     }
-    @MainActor private func checkNewer(retry: Bool = false) async {
-        guard !checking, !loading, !mapBusy else { return }
+    /// Publication IDs only tell whether this window shows the latest report;
+    /// if it doesn’t, the latest one is loaded once no detail sheet is open.
+    @MainActor private func followLatest() async {
+        guard !checking, !loading, !sheetOpen else { return }
         checking = true
         defer { checking = false }
-        do {
-            guard
-                let result = try await refresh.check(
-                    workspace: workspace, client: client, retry: retry), !Task.isCancelled
-            else { return }
-            newer =
-                result.publicationID == publication?.manifest.publicationId
-                ? nil : result.publicationID
-            refreshNotice = result.message
-        } catch {
-            if retry && !Task.isCancelled {
-                refreshNotice = "Could not check the saved report: \(error.localizedDescription)"
-            }
+        guard
+            let status = try? await DossierPublicationStatus.load(
+                workspace: workspace, client: client), !Task.isCancelled,
+            let latest = status.publicationId
+        else { return }
+        if !status.currentVersion {
+            otherVersion = true
+            publication = nil
+        } else if latest != publication?.manifest.publicationId || otherVersion {
+            await load()
         }
     }
-    @MainActor private func prepareMaps() async {
-        guard let publication, !mapBusy else { return }
+    /// Map preparation runs beside the window: it never blocks reading or
+    /// following the latest report, always prepares maps for the latest
+    /// report, and stops when the window closes.
+    @MainActor private func prepareMaps() {
+        guard mapTask == nil else { return }
         client.resetCancellation()
-        mapBusy = true
-        defer { mapBusy = false }
-        do {
-            let status = try await DossierMapCommands.retry(
-                workspace: workspace, publication: publication.manifest.publicationId,
-                resources: resources, client: client)
-            notice =
-                status.state == .exhausted
-                ? "Maps paused after reaching this run’s time limit. The locations and their sources are still available."
-                : "Map preparation updated. Load the newer report when it is available."
-            await checkNewer()
-        } catch { notice = error.localizedDescription }
+        mapTask = Task { @MainActor in
+            defer { mapTask = nil }
+            do {
+                var status: DossierMapWorkStatus?
+                while status == nil {
+                    try Task.checkCancellation()
+                    // A run holds the workspace: wait for it rather than
+                    // start a preparation that fails at once.
+                    if DossierMapCommands.workspaceBusy(workspace) {
+                        notice = "Maps will be prepared when the current run finishes."
+                        try await Task.sleep(for: .seconds(15))
+                        continue
+                    }
+                    let latest = try await DossierPublicationStatus.load(
+                        workspace: workspace, client: client)
+                    guard latest.currentVersion, let id = latest.publicationId else { return }
+                    do {
+                        status = try await DossierMapCommands.retry(
+                            workspace: workspace, publication: id, resources: resources,
+                            client: client, model: model())
+                    } catch let error where DossierMapCommands.isWorkspaceBusy(error) {
+                        notice = "Maps will be prepared when the current run finishes."
+                        try await Task.sleep(for: .seconds(15))
+                    }
+                }
+                guard let status, !Task.isCancelled else { return }
+                notice =
+                    status.state == .exhausted
+                    ? "Maps paused after reaching this run’s time limit. The locations and their sources are still available."
+                    : "Map preparation updated."
+                await followLatest()
+            } catch {
+                if !Task.isCancelled && !(error is CancellationError) {
+                    notice = error.localizedDescription
+                }
+            }
+        }
     }
 }
 
@@ -453,7 +469,6 @@ private struct DossierEvidenceView: View {
     let publication: DossierPublication
     let finding: DossierPrediction?
     var sourceIds: [String] = []
-    let edit: (DossierEditSelection) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var evidence: DossierEvidenceResponse?
     @State private var source: String?
@@ -473,17 +488,6 @@ private struct DossierEvidenceView: View {
                     ForEach(evidence.sources) { row in
                         Text("\(row.captureDay ?? "Undated") · \(row.id.suffix(10))").tag(
                             Optional(row.id))
-                    }
-                }
-                if let source {
-                    let excluded = evidence.currentOverlay.excludedSources.contains(source)
-                    Button(
-                        excluded ? "Restore source to analysis…" : "Exclude source from analysis…"
-                    ) {
-                        edit(
-                            .init(
-                                action: "exclude", finding: finding, source: source,
-                                restore: excluded))
                     }
                 }
                 HSplitView {
@@ -536,12 +540,6 @@ private struct DossierEvidenceView: View {
                                 Text(
                                     "\(row.binding.rawValue.replacingOccurrences(of: "_", with: " ")) · \(row.transcription.rawValue.replacingOccurrences(of: "_", with: " "))"
                                 ).font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let source, evidence.currentOverlay.excludedSources.contains(source)
-                            {
-                                Text(
-                                    "Currently excluded from analysis. This saved publication retains its original evidence."
-                                ).font(.caption)
                             }
                         }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                             .padding()

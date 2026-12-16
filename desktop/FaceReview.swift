@@ -6,6 +6,8 @@ struct MergeSuggestion: Decodable {
     let personId: String
     let referenceFace: String
     let candidateFace: String
+    /// Google Photos tags this group with the reference group's name.
+    let sameGooglePhotosName: Bool?
 }
 struct MergeSuggestionResponse: Decodable {
     let suggestions: [MergeSuggestion]
@@ -90,8 +92,18 @@ struct FaceGroupPreview: View, Equatable {
             Text("\(person.distinctAssets) sampled photos").font(.caption).foregroundStyle(
                 .secondary)
             if person.label == nil, let suggested = person.suggestedName {
-                Text("Google Photos: \(suggested)").font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1)
+                let others = person.sameNameGroups ?? 0
+                Text(
+                    others > 0
+                        ? "Google Photos: \(suggested) · \(others) more groups"
+                        : "Google Photos: \(suggested)"
+                )
+                .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(1)
+                .help(
+                    others > 0
+                        ? "Open this group to merge the others with the same Google Photos name."
+                        : "")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -130,6 +142,7 @@ struct PeopleReviewSection: View {
     @State private var scope = Scope.all
     @State private var selecting = false
     @State private var selected = Set<String>()
+    @State private var confirmingOwnerless = false
 
     init(model: AtlasModel, includesAnimals: Bool = false) {
         self.model = model
@@ -203,7 +216,10 @@ struct PeopleReviewSection: View {
     {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.headline)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 220), spacing: 14, alignment: .top)],
+                spacing: 14
+            ) {
                 ForEach(groups.prefix(limit.wrappedValue)) { identity in
                     let compatible =
                         !selecting || selectedGroups.allSatisfy { identity.canMerge(with: $0) }
@@ -218,11 +234,17 @@ struct PeopleReviewSection: View {
                             hide: selecting ? nil : { model.hidePerson(person) }
                         ).equatable()
                     case .animal(let animal):
+                        let likely = AnimalReviewMatches.likely(
+                            for: animal, in: animals.snapshot?.groups ?? [])
                         AnimalReviewCard(
                             group: animal, selected: selected.contains(identity.id),
                             enabled: animals.canSave && compatible, showsCheckbox: selecting,
                             loadThumbnails: model.loadAnimalThumbnails,
-                            action: { selectOrOpen(identity) }
+                            action: { selectOrOpen(identity) },
+                            likelyMatch: likely,
+                            mergeLikely: likely.map { match in
+                                { model.mergeLikelyAnimal(animal, with: match) }
+                            }
                         ).equatable()
                     }
                 }
@@ -249,8 +271,23 @@ struct PeopleReviewSection: View {
                 Spacer()
                 if includesAnimals {
                     Button("Continue analysis") {
-                        if model.finishFaceReview() { dismissWindow(id: "face-feedback") }
+                        if model.continuesWithoutOwner {
+                            confirmingOwnerless = true
+                        } else if model.finishFaceReview() {
+                            dismissWindow(id: "face-feedback")
+                        }
                     }.buttonStyle(.borderedProminent).disabled(!model.canFinishFaceReview)
+                        .help(
+                            model.continuesWithoutOwner
+                                ? "No faces were found, so the report will have no owner."
+                                : model.ownerChosen
+                                    ? "People and pets can’t be changed after you continue."
+                                    : "Mark one person as ‘This is me’ to continue."
+                        )
+                        .modifier(
+                            OwnerlessContinueConfirmation(
+                                model: model, isPresented: $confirmingOwnerless
+                            ) { dismissWindow(id: "face-feedback") })
                 }
             }
             Text(
@@ -372,6 +409,7 @@ struct PersonReviewView: View, Equatable {
     @State private var limit = 36
     @State private var faceLimit = 36
     @State private var showingPhotos = false
+    @State private var showingSingles = false
 
     init(model: AtlasModel, person: Person) {
         self.model = model
@@ -501,12 +539,26 @@ struct PersonReviewView: View, Equatable {
                 cards(browse.recommended)
             }
             let other = browse.search(query)
-            if !other.isEmpty {
+            // Single-photo groups are folded away unless searched for or opened.
+            let shown =
+                query.isEmpty && !showingSingles ? other.filter { $0.distinctAssets > 1 } : other
+            let folded = other.count - shown.count
+            if !shown.isEmpty {
                 Text(query.isEmpty ? "Other groups" : "Search results")
                     .font(.subheadline.weight(.semibold))
-                cards(Array(other.prefix(limit)))
-                if other.count > limit { Button("Show more groups") { limit += 36 } }
-            } else if !query.isEmpty {
+                cards(Array(shown.prefix(limit)))
+                if shown.count > limit { Button("Show more groups") { limit += 36 } }
+            }
+            if folded > 0 {
+                Button(
+                    folded == 1
+                        ? "Show 1 group with a single photo"
+                        : "Show \(folded) groups with a single photo"
+                ) {
+                    showingSingles = true
+                }
+            }
+            if other.isEmpty && !query.isEmpty {
                 Text("No matching names").foregroundStyle(.secondary)
             }
         }
@@ -629,6 +681,9 @@ struct PersonReviewView: View, Equatable {
             bestFaces = Dictionary(
                 response.ranked.map { ($0.personId, $0.candidateFace) },
                 uniquingKeysWith: { first, _ in first })
+            // Suggestions start unticked: a wrong tick merges two people,
+            // while a missed one only costs a click. Same-name groups are
+            // listed first among the suggestions.
             updateBrowse()
         } catch {
             guard !Task.isCancelled else { return }

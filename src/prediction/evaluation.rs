@@ -809,7 +809,6 @@ pub fn fictional_fixture() -> Result<FixedEvidence> {
     let mut index = EvidenceIndex {
         scope: None,
         appearances: Default::default(),
-        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: String::new(),
         entities: BTreeMap::new(),

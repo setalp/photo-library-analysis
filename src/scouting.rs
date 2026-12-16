@@ -526,6 +526,37 @@ pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>() / norm
 }
 
+/// True only when the face scan is settled on every planned photo, read at
+/// least one, and found no face at all, hidden or not. Only then may a run
+/// continue without anyone marked as "This is me": there is no one to mark.
+/// A photo whose scan failed for good (blocked, or out of retries) is ignored,
+/// so one unreadable photo does not hold up a library with no faces. Hiding
+/// every group, a scan still pending a retry, or a scan that read no photo at
+/// all is not the same thing.
+pub fn no_faces_found(store: &Store) -> Result<bool> {
+    let _snapshot = store.snapshot()?;
+    if store.get("candidates")?.is_none() {
+        return Ok(false);
+    }
+    let planned = plan(store)?.faces;
+    let mut read = 0;
+    for asset in &planned {
+        let (done, settled): (i64, i64) = store.db.query_row(
+            "SELECT COALESCE(sum(status='done'),0),
+                    COALESCE(sum(status='blocked' OR (status='failed' AND attempts>=2)),0)
+             FROM observations WHERE asset=? AND stage='faces'",
+            [asset],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if done > 0 {
+            read += 1;
+        } else if settled == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(read > 0 && faces(store)?.is_empty())
+}
+
 pub fn people(store: &Store) -> Result<Vec<Person>> {
     let _snapshot = store.snapshot()?;
     people_with_base(store, false)
@@ -616,10 +647,16 @@ pub fn people_for_review(store: &Store) -> Result<Value> {
     let _snapshot = store.snapshot()?;
     let groups = people(store)?;
     let names = tag_suggestions(store, &groups)?;
+    let mut per_name = BTreeMap::<&str, usize>::new();
+    for name in names.values() {
+        *per_name.entry(name).or_default() += 1;
+    }
     let mut rows = serde_json::to_value(&groups)?;
     for row in rows.as_array_mut().into_iter().flatten() {
         if let Some(name) = row["id"].as_str().and_then(|id| names.get(id)) {
             row["suggested_name"] = json!(name);
+            // Other groups with this name: one person split across groups.
+            row["same_name_groups"] = json!(per_name[name.as_str()] - 1);
         }
     }
     Ok(rows)
@@ -678,10 +715,12 @@ pub fn merge_suggestions(store: &Store, person: &str) -> Result<Value> {
             .then(b.0.total_cmp(&a.0))
             .then(a.1.cmp(b.1))
     });
+    // Every same-name group is suggested, even past the usual twelve.
+    let named = candidates.iter().filter(|(_, id, _)| same_name(id)).count();
     let suggestions: Vec<_> = candidates
         .iter()
         .take_while(|(score, id, _)| same_name(id) || *score >= 0.35)
-        .take(12)
+        .take(named.max(12))
         .map(|(_, _, row)| row)
         .collect();
     let ranked: Vec<_> = candidates.iter().map(|(_, _, row)| row).collect();
@@ -760,10 +799,7 @@ fn feedback_inner(
     mut body: Value,
 ) -> Result<()> {
     let store = tx.store();
-    ensure!(
-        crate::workflow::pipeline::identity_review_ready(store)?,
-        "Face review opens after the image preview"
-    );
+    crate::workflow::pipeline::ensure_identity_review_open(store)?;
     ensure!(
         [
             "name",
@@ -865,6 +901,26 @@ fn feedback_inner(
                     "The name must be at most 120 characters"
                 );
             }
+            // Merging a named group into an unnamed one with the name field
+            // left blank keeps the merged group's name: a blank field there
+            // means no name was typed, not that the name should be removed.
+            // With several different names merged, the blank stays blank.
+            let blank = body["label"].as_str().is_some_and(|l| l.trim().is_empty());
+            let keep_named = selected
+                .iter()
+                .any(|p| p.id == keep && p.label.as_deref().is_some_and(|l| !l.trim().is_empty()));
+            if blank && !remove.is_empty() && !keep_named {
+                let names: BTreeSet<&str> = selected
+                    .iter()
+                    .filter(|p| p.id != keep)
+                    .filter_map(|p| p.label.as_deref())
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if names.len() == 1 {
+                    body["label"] = json!(names.first().unwrap());
+                }
+            }
         }
         "merge" => {
             for key in ["keep", "remove"] {
@@ -930,17 +986,12 @@ fn feedback_inner(
 }
 
 fn record_feedback(tx: &crate::store::WriteSession<'_>, action: &str, body: Value) -> Result<()> {
-    tx.append_feedback(action, &body)?;
-    // Save promptly; the report window rebuilds derived output independently.
-    // Persist the invalidation in the same transaction as the identity edit.
-    if tx.store().get("dossier_latest")?.is_some() {
-        tx.set("dossier_refresh_needed", "true")?;
-    }
-    Ok(())
+    tx.append_feedback(action, &body)
 }
 
 pub fn undo_last(store: &Store) -> Result<()> {
     let tx = store.edit()?;
+    crate::workflow::pipeline::ensure_identity_review_open(store)?;
     let rows: Vec<_> = store.feedback_rows()?.into_iter().rev().collect();
     let mut undone = BTreeSet::new();
     for (_, action, body) in &rows {

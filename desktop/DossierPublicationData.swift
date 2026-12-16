@@ -1,68 +1,21 @@
 import Foundation
 
-/// Refresh derived output independently of People edits. This never loads a
-/// replacement into the displayed report and never starts inference or maps.
-@MainActor final class DossierRefresh {
-    struct Outcome {
-        let publicationID: String?
-        let message: String?
-    }
-    private struct Status: Decodable {
-        let publicationId: String?
-        let refreshNeeded: Bool?
-        let refreshRevision: String?
-    }
-    private struct Attempt: Equatable {
-        let workspace: URL
-        let publication: String?
-        let revision: String?
-    }
-    private static var checking = Set<URL>()
-    private var attempted: Attempt?
-    private var failure: String?
+/// Which report is the latest, and whether this app version can open it.
+/// The report window uses it only to keep showing the latest report.
+struct DossierPublicationStatus: Decodable, Sendable {
+    let publicationId: String?
+    let currentVersion: Bool
 
-    func check(workspace: URL, client: any EngineCalling, retry: Bool = false) async throws
-        -> Outcome?
-    {
-        let key = workspace.standardizedFileURL
-        guard Self.checking.insert(key).inserted else { return nil }
-        defer { Self.checking.remove(key) }
-        func status() async throws -> Status {
-            let data = try await client.call(
-                workspace: workspace, arguments: ["publication-status"])
-            return try DossierContract.decoder().decode(Status.self, from: data)
-        }
-        let saved = try await status()
-        try Task.checkCancellation()
-        guard saved.refreshNeeded == true else {
-            attempted = nil
-            failure = nil
-            return Outcome(publicationID: saved.publicationId, message: nil)
-        }
-        let attempt = Attempt(
-            workspace: key,
-            publication: saved.refreshRevision == nil ? saved.publicationId : nil,
-            revision: saved.refreshRevision)
-        guard retry || attempted != attempt else {
-            return Outcome(publicationID: saved.publicationId, message: failure)
-        }
-        attempted = attempt
-        do {
-            // No reconcile, model, asset-preparation, or map-work command here.
-            _ = try await client.call(workspace: workspace, arguments: ["export-dossier"])
-            let updated = try await status()
-            failure =
-                updated.refreshNeeded == true
-                ? "Your edits are saved. The report is still waiting to update. Use Refresh to retry."
-                : nil
-            return Outcome(publicationID: updated.publicationId, message: failure)
-        } catch {
-            // Busy writers and failed exports retain both the old report and
-            // dirty receipt. Polling will not retry this same edit revision.
-            failure =
-                "Your edits are saved. The report could not update: \(error.localizedDescription) Use Refresh to retry."
-            return Outcome(publicationID: saved.publicationId, message: failure)
-        }
+    static func load(workspace: URL, client: any EngineCalling) async throws -> Self {
+        let data = try await client.call(workspace: workspace, arguments: ["publication-status"])
+        return try DossierContract.decoder().decode(Self.self, from: data)
+    }
+
+    /// The engine's refusal of a report made by another app version.
+    static func isOtherVersion(_ error: Error) -> Bool {
+        let text = (error as? EngineFailure)?.diagnostics ?? error.localizedDescription
+        return text.contains("other_version:")
+            || error.localizedDescription.contains("other_version:")
     }
 }
 
@@ -182,9 +135,11 @@ struct DossierPublication: Decodable, Sendable {
         if dossier.scope?.status == .ambiguousOwner
             || dossier.entities.filter(\.owner).count > 1
         {
-            return "Choose one person as This is me in People to create your dossier."
+            return
+                "More than one person is marked as This is me, so this report has no owner. People can’t be changed after Continue: start a new run to create your dossier."
         }
-        return "Mark yourself as This is me in People to create your dossier."
+        return
+            "No one was marked as This is me, so this report has no owner. To get a dossier about you, start a new run with a larger sample that includes photos of you."
     }
     func includes(_ subject: DossierSubject) -> Bool {
         guard [.person, .documentSubject, .animal].contains(subject.kind),
@@ -232,11 +187,10 @@ struct DossierPublication: Decodable, Sendable {
             default: specificity = 2
             }
             return [
-                candidate.assessmentMethod == "participant_confirmed" ? 1 : 0,
                 specificity, candidate.evidenceTier, candidate.netIndependentSupport,
                 candidate.assessment == .supported ? 1 : 0,
             ]
-        }.max { $0.lexicographicallyPrecedes($1) } ?? [-1, -1, -1, -1, -1]
+        }.max { $0.lexicographicallyPrecedes($1) } ?? [-1, -1, -1, -1]
     }
 
     /// Reorder existing cited sentences to match the findings shown below them.
@@ -286,26 +240,11 @@ struct DossierPublication: Decodable, Sendable {
         return names.isEmpty
             ? finding.wording : "\(names.joined(separator: ", ")): \(finding.wording)"
     }
+    /// The saved reader text. Every report this build reads carries its owner
+    /// scope; reports from older builds are refused before they get here.
     var ownerReport: String {
-        guard owner != nil else { return ownerNotice }
-        if dossier.scope != nil { return reader }
-        // Older immutable readers contain several dossiers. Project their saved
-        // owner findings without rewriting the historical Markdown artifact.
-        let rows = findings(for: owner?.id).map { finding in
-            let sources = finding.sourceExamples.map { "`\($0)`" }.joined(separator: ", ")
-            let periods = [
-                finding.period.effective.label.isEmpty
-                    ? nil : "Effective: \(finding.period.effective.label)",
-                finding.period.observed.label.isEmpty
-                    ? nil : "Observed: \(finding.period.observed.label)",
-            ].compactMap { $0 }.joined(separator: " · ")
-            return [
-                "## \(finding.subjects.map(label).joined(separator: " · "))",
-                finding.wording, finding.detail, periods,
-                "Prediction `\(finding.id)`; sources: \(sources).",
-            ].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        }
-        return (["# Your dossier"] + rows).joined(separator: "\n\n")
+        guard owner != nil, dossier.scope != nil else { return ownerNotice }
+        return reader
     }
     func label(_ subject: DossierSubject) -> String {
         if subject == owner?.subject { return "You" }
@@ -357,8 +296,6 @@ extension DossierCandidateValue {
 }
 extension DossierCandidate {
     var methodLabel: String {
-        if assessmentMethod == "participant_confirmed" { return "Confirmed by you" }
-        if assessmentMethod.hasPrefix("participant") { return "Your correction" }
         if assessmentMethod.hasPrefix("hypothesis-comparison") { return "Local model assessment" }
         if assessmentMethod.hasPrefix("pair-scene") { return "Guess from photos of you together" }
         if assessmentMethod.hasPrefix("library-prior") {

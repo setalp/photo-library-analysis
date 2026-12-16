@@ -21,7 +21,6 @@ fn index(text: &str) -> EvidenceIndex {
     let mut index = EvidenceIndex {
         scope: None,
         appearances: Default::default(),
-        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: String::new(),
         entities: BTreeMap::new(),
@@ -919,4 +918,130 @@ fn legacy_terminal_failure_does_not_receive_a_v2_job_or_new_retry() {
         persistence::list::<Job>(&store, RecordKind::Job).unwrap()
     );
     assert_eq!(contract(&store).unwrap(), policy::ENRICHMENT);
+}
+
+#[test]
+fn relationships_are_read_in_many_languages_and_denials_never_count() {
+    // Fictional people. (sentence, predicate, first mention, second mention)
+    let a = "Ana Lima";
+    let b = "João Lima";
+    let accepted = [
+        (
+            format!("{a} é casada com {b}, ou seja, {b} é marido dela."),
+            "spouse_of",
+        ),
+        (format!("{a} und {b} sind Geschwister."), "sibling_of"),
+        (format!("{a} est une amie de {b}."), "friend_of"),
+        (
+            format!("{a} es colega de {b} en la oficina."),
+            "colleague_of",
+        ),
+        (format!("{a} ist die Mutter von {b}."), "relative_of"),
+        (format!("{a}と{b}は同僚です。"), "colleague_of"),
+        (format!("{a}은 {b}의 친구입니다."), "friend_of"),
+        (format!("{a} — сестра {b}."), "sibling_of"),
+        (format!("Nome: {b}\nNome da mãe: {a}"), "parent_of"),
+    ];
+    let rejected = [
+        // Denials, questions and hearsay, and a directed parent edge from
+        // free text, which names no direction any parser could check.
+        (format!("{a} não é irmã de {b}."), "sibling_of"),
+        (
+            format!("{a} ist nicht die Schwester von {b}."),
+            "sibling_of",
+        ),
+        (format!("¿Es {a} la hermana de {b}?"), "sibling_of"),
+        (format!("Dicen que {a} es la esposa de {b}."), "spouse_of"),
+        (format!("{a} ist die Mutter von {b}."), "parent_of"),
+        // No relationship word at all.
+        (format!("{a} und {b} waren im Urlaub."), "friend_of"),
+    ];
+    for (cases, ok) in [(&accepted[..], true), (&rejected[..], false)] {
+        for (text, predicate) in cases {
+            let packet = packets(&index(text)).remove(0);
+            let value = json!({"mentions":[mention("M1","person",None,None,a,text),mention("M2","person",None,None,b,text)],
+                "statements":[{"predicate":predicate,"subject":"M1","object":"M2","speaker":null,"polarity":"positive","span":"S1","start":0,"end":text.len(),"quote":text}],"dates":[],"normalizations":[]});
+            assert_eq!(validate(&packet, &value).is_ok(), ok, "{predicate}: {text}");
+        }
+    }
+}
+
+/// Whether a positive statement between the two fictional mentions validates.
+fn world_relation_accepted(text: &str, a: &str, b: &str, predicate: &str) -> bool {
+    let packet = packets(&index(text)).remove(0);
+    let value = json!({"mentions":[mention("M1","person",None,None,a,text),mention("M2","person",None,None,b,text)],
+        "statements":[{"predicate":predicate,"subject":"M1","object":"M2","speaker":null,"polarity":"positive","span":"S1","start":0,"end":text.len(),"quote":text}],"dates":[],"normalizations":[]});
+    validate(&packet, &value).is_ok()
+}
+
+#[test]
+fn relationship_words_must_belong_to_the_named_pair_and_false_friends_never_count() {
+    // Fictional people.
+    let a = "Ana Lima";
+    let b = "Bea Souza";
+    let rejected = [
+        // The word describes a third person.
+        (
+            format!("{a} und {b} besuchten Carlas Bruder."),
+            "sibling_of",
+        ),
+        // Ordinary words that only look like relationship words.
+        (format!("{a} and {b} look familiar."), "relative_of"),
+        (format!("{a} e {b} prima erano a casa."), "relative_of"),
+        (format!("{a} ve {b} hala burada."), "relative_of"),
+        (format!("{a} ve {b} sevgili dostlar."), "partner_of"),
+        (format!("{a} és {b}, ami szép."), "friend_of"),
+        (format!("{a} dan {b}, mari makan."), "spouse_of"),
+        (format!("{a} dan {b}, saudara harus datang."), "sibling_of"),
+        (format!("Ibu {a} dan {b}."), "relative_of"),
+        (format!("{a}と{b}は大丈夫です。"), "spouse_of"),
+        (format!("{a}와 {b}는 딸기를 좋아해요."), "relative_of"),
+        (format!("{a} и {b} любят друг друга."), "friend_of"),
+    ];
+    for (text, predicate) in &rejected {
+        assert!(
+            !world_relation_accepted(text, a, b, predicate),
+            "{predicate}: {text}"
+        );
+    }
+    let accepted = [
+        (format!("{a} es la hermana de {b}."), "sibling_of"),
+        (format!("{a}是{b}的丈夫。"), "spouse_of"),
+        (format!("{a}는 {b}의 딸입니다."), "relative_of"),
+    ];
+    for (text, predicate) in &accepted {
+        assert!(
+            world_relation_accepted(text, a, b, predicate),
+            "{predicate}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_surname_label_never_names_the_child_of_a_labelled_parent() {
+    // Fictional people.
+    let parent = "Ana Lima";
+    for label in [
+        "Surname",
+        "Apellidos",
+        "Apellido",
+        "Cognome",
+        "Nom de famille",
+        "Nachname",
+        "Soyadı",
+        "Фамилия",
+    ] {
+        let text = format!("{label}: Souza\nNombre de la madre: {parent}");
+        assert!(
+            !world_relation_accepted(&text, parent, "Souza", "parent_of"),
+            "{text}"
+        );
+    }
+    let text = format!("Nombre: Bea Souza\nNombre de la madre: {parent}");
+    assert!(world_relation_accepted(
+        &text,
+        parent,
+        "Bea Souza",
+        "parent_of"
+    ));
 }

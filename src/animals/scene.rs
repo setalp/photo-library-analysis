@@ -167,7 +167,7 @@ pub fn validate_into(body: &Value, context: &Value, grounded: &mut Grounded) -> 
         .context("Missing animal source binding")?;
     let mut seen = BTreeSet::new();
     let mut observations = Vec::new();
-    for raw in rows {
+    for mut raw in rows {
         ensure!(
             seen.insert(raw.animal_id.clone()),
             "Duplicate animal scene region"
@@ -196,11 +196,16 @@ pub fn validate_into(body: &Value, context: &Value, grounded: &mut Grounded) -> 
         );
         let ordinary = grounded.observation.medium == "photograph"
             && grounded.observation.layout == "single_scene";
-        if raw.scene_status != SceneStatus::Unknown {
-            ensure!(
-                !raw.detail.trim().is_empty() && !raw.visible_refs.is_empty(),
-                "Animal scene label lacks visible support"
-            );
+        // A label with no cited detail is repaired to unknown rather than
+        // failing the whole photo: the rest of the answer stays usable.
+        if raw.scene_status != SceneStatus::Unknown
+            && (raw.detail.trim().is_empty() || raw.visible_refs.is_empty())
+        {
+            raw.scene_status = SceneStatus::Unknown;
+            raw.interactions.clear();
+            grounded
+                .warnings
+                .push("Animal scene label without visible support was set to unknown".into());
         }
         ensure!(
             raw.scene_status != SceneStatus::Physical

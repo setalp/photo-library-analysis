@@ -94,6 +94,8 @@ def verify(root, *, checkouts=None, allow_unpatched=False):
     patch['allowed_hashes'] = {patch['patched_source_sha256']}
     if allow_unpatched:
         patch['allowed_hashes'].add(patch['original_source_sha256'])
+        # dependencies.py restores and re-patches an earlier patch revision.
+        patch['allowed_hashes'].update(patch.get('superseded_patched_source_sha256', []))
     directories = checkout_directories(checkouts)
     verified = {}
     for pin in pins:

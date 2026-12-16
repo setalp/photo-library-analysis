@@ -171,7 +171,17 @@ pub fn import(
         "Supply the complete original archive set when adding parts"
     );
     let mut unavailable = BTreeSet::new();
-    for path in &paths {
+    for (listed, path) in paths.iter().enumerate() {
+        // Listing a large ZIP's directory from an external drive takes a
+        // while; report each archive so the first minutes are not silent.
+        progress(Progress {
+            stage: "Reading archive directories".into(),
+            completed: listed,
+            total: paths.len(),
+            reused: 0,
+            failed: 0,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+        });
         let path_text = path.to_string_lossy().into_owned();
         let id = digest(path_text.as_bytes());
         let signature = match fingerprint(path) {
@@ -653,6 +663,9 @@ fn assemble(store: &Store) -> Result<Inventory> {
     let library_offset = metadata::library_offset_minutes(assets.values());
     for asset in assets.values_mut() {
         metadata::resolve_with(asset, library_offset);
+    }
+    metadata::clear_placeholder_dates(assets.values_mut());
+    for asset in assets.values_mut() {
         if asset.kind == "still" {
             coverage.unique_stills += 1;
         } else {

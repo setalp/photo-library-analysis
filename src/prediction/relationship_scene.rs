@@ -91,6 +91,35 @@ pub enum LifeStage {
     OlderAdult,
     Unclear,
 }
+const STAGE_PREFIX: &str = "Approximate visible life stage: ";
+const STAGE_SUFFIX: &str = " (appearance estimate).";
+
+/// The life stage a relationship scene gave a person, read back from the
+/// appearance row's description, in the pair-scene stage names ("child",
+/// "young_adult", ...). None when unclear or not a scene description.
+pub fn life_stage_of(description: &str) -> Option<&'static str> {
+    let label = description
+        .strip_prefix(STAGE_PREFIX)?
+        .split_once(STAGE_SUFFIX)?
+        .0;
+    [
+        LifeStage::Child,
+        LifeStage::Teen,
+        LifeStage::YoungAdult,
+        LifeStage::MiddleAdult,
+        LifeStage::OlderAdult,
+    ]
+    .into_iter()
+    .find(|stage| stage.label() == label)
+    .map(|stage| match stage {
+        LifeStage::Child => "child",
+        LifeStage::Teen => "teen",
+        LifeStage::YoungAdult => "young_adult",
+        LifeStage::MiddleAdult => "middle_adult",
+        _ => "older_adult",
+    })
+}
+
 impl LifeStage {
     fn label(&self) -> &'static str {
         match self {
@@ -185,7 +214,6 @@ fn plan_revision(plan: &Plan) -> Result<String> {
 }
 pub fn selection(store: &Store) -> Result<Plan> {
     let mut index = index::build(store)?;
-    review::apply_bindings(store, &mut index)?;
     scope::configure(store, &mut index, &[])?;
     selection_from_index(store, &index)
 }
@@ -197,8 +225,8 @@ pub fn selection_from_index(store: &Store, index: &EvidenceIndex) -> Result<Plan
     select(store, index, Selection::Initial)
 }
 
-/// Only current saved assessments guide extra retrieval. They are not evidence,
-/// SceneInput fields, or inputs to an explicitly frozen refinement pass.
+/// Only current saved assessments guide extra retrieval. They are not evidence
+/// or SceneInput fields.
 pub fn followup_selection_from_index(
     store: &Store,
     index: &EvidenceIndex,
@@ -207,17 +235,10 @@ pub fn followup_selection_from_index(
     select(store, index, Selection::Followup(predictions))
 }
 
-/// Freeze the expanded candidate pool from BASE inputs, independent of outputs.
-/// The named ledger still meters the same 24 sources and cumulative ten minutes.
-pub fn refinement_selection_from_index(store: &Store, index: &EvidenceIndex) -> Result<Plan> {
-    select(store, index, Selection::Refinement)
-}
-
 #[derive(Clone, Copy)]
 enum Selection<'a> {
     Initial,
     Followup(&'a [Prediction]),
-    Refinement,
 }
 
 fn directly_resolved(
@@ -503,7 +524,7 @@ fn select(store: &Store, index: &EvidenceIndex, mode: Selection<'_>) -> Result<P
                 {
                     MAX_PER_PAIR
                 }
-                Selection::Followup(_) | Selection::Refinement => MAX_FOLLOWUP_PER_PAIR,
+                Selection::Followup(_) => MAX_FOLLOWUP_PER_PAIR,
             };
             (pair.clone(), cap)
         })
@@ -687,7 +708,6 @@ struct CurrentInputs {
     people: Vec<scouting::Person>,
     excluded: BTreeSet<String>,
     generation: String,
-    declared: Vec<(SubjectRef, String)>,
 }
 impl CurrentInputs {
     fn load(store: &Store, sources: &BTreeSet<String>) -> Result<Self> {
@@ -717,7 +737,6 @@ impl CurrentInputs {
             generation: store
                 .get("scout_version")?
                 .unwrap_or_else(|| "native-unavailable".into()),
-            declared: review::declared_names(store)?,
         })
     }
 }
@@ -750,11 +769,7 @@ fn current_in(current: &CurrentInputs, input: &SceneInput) -> Result<bool> {
         };
         if current.generation != binding.subject.generation
             || (person.id != input.owner.id
-                && !person.label.as_ref().is_some_and(|s| !s.trim().is_empty())
-                && !current
-                    .declared
-                    .iter()
-                    .any(|(s, _)| s.semantic_key() == binding.subject.semantic_key()))
+                && !person.label.as_ref().is_some_and(|s| !s.trim().is_empty()))
         {
             return Ok(false);
         }
@@ -1507,7 +1522,7 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<usize> {
                 .and_then(|a| index.entities.get(&input.faces[a].subject.id))
                 .map(|e| e.subject.clone());
             let description = format!(
-                "Approximate visible life stage: {} (appearance estimate). {}",
+                "{STAGE_PREFIX}{}{STAGE_SUFFIX} {}",
                 person.life_stage.label(),
                 person.description
             )

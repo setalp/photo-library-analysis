@@ -363,3 +363,58 @@ fn numbered_duplicate_sidecars_attach_to_the_numbered_copy() {
     assert_eq!(day("Photos/IMG_1(1).jpg").as_deref(), Some("2025-02-01"));
     assert_eq!(day("Photos/IMG_1(2).jpg").as_deref(), Some("2025-03-01"));
 }
+
+#[test]
+fn a_camera_default_date_shared_by_many_photos_is_left_undated() {
+    let dated = |instant: &str, day: &str| {
+        let mut a = asset(Metadata::default());
+        a.capture_utc = Some(instant.into());
+        a.capture_day = Some(day.into());
+        a
+    };
+    // Midnight on 1 January in a UTC-03:00 zone, shared by many photos.
+    let mut assets: Vec<Asset> = (0..12)
+        .map(|_| dated("2010-01-01T03:00:00Z", "2010-01-01"))
+        .collect();
+    // A real New Year photo, a busy real second and a shared default on another
+    // date all keep their dates.
+    assets.push(dated("2018-01-01T03:00:07Z", "2018-01-01"));
+    assets.extend((0..12).map(|_| dated("2014-08-09T10:15:42Z", "2014-08-09")));
+    assets.extend((0..12).map(|_| dated("2012-05-19T00:00:00Z", "2012-05-19")));
+    assert_eq!(metadata::clear_placeholder_dates(assets.iter_mut()), 12);
+    assert!(
+        assets[..12]
+            .iter()
+            .all(|a| a.capture_day.is_none() && a.capture_utc.is_none())
+    );
+    assert!(assets[..12].iter().all(|a| {
+        a.metadata
+            .warnings
+            .iter()
+            .any(|w| w.contains("camera default"))
+    }));
+    assert!(assets[12..].iter().all(|a| a.capture_day.is_some()));
+    // Too few photos share the instant to call it a default.
+    let mut few: Vec<Asset> = (0..3)
+        .map(|_| dated("2010-01-01T03:00:00Z", "2010-01-01"))
+        .collect();
+    assert_eq!(metadata::clear_placeholder_dates(few.iter_mut()), 0);
+}
+
+#[test]
+fn import_writes_only_a_summary_and_report_keeps_the_full_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("springfield.zip");
+    zip(&archive, &[("alex-morgan.jpg", b"fictional pixels")]);
+    let work = dir.path().join("run");
+    let mut store = Store::open(&work).unwrap();
+    let inv = inventory::import(&mut store, &[archive], None, None, |_| {}).unwrap();
+    report::export(&store, &work.join("inventory.md")).unwrap();
+    let summary = std::fs::read_to_string(work.join("inventory.md")).unwrap();
+    assert!(summary.starts_with(&report::render_summary(&inv)));
+    assert!(!summary.contains("```jsonl"));
+    assert!(!summary.contains(&inv.assets[0].id));
+    let full = report::render(&inv);
+    assert!(full.starts_with(&report::render_summary(&inv)));
+    assert!(full.contains("```jsonl") && full.contains(&inv.assets[0].id));
+}

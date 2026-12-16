@@ -11,7 +11,7 @@ use serde_json::json;
 use std::{collections::BTreeSet, fs, os::unix::fs::PermissionsExt};
 
 #[test]
-fn no_visual_followup_still_releases_second_enrichment_half_and_reuses_successes() {
+fn no_visual_followup_keeps_second_enrichment_half_and_reuses_successes() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(&directory.path().join("work")).unwrap();
     let worker = directory.path().join("worker.py");
@@ -97,18 +97,20 @@ for line in sys.stdin:
     let plan = runtime::saved(&store).unwrap().unwrap();
     assert_eq!(plan.passes.len(), 2);
     assert_eq!(plan.passes[0]["enrichment"]["completed"], 2);
-    assert_eq!(plan.passes[1]["enrichment"]["completed"], 1);
+    // No follow-up photo was added, so the second half of the text
+    // allowance is not spent.
+    assert_eq!(plan.passes[1]["enrichment"]["completed"], 0);
     assert_eq!(plan.passes[1]["enrichment"]["reused"], 2);
     let before = jobs::ledger(&store).unwrap().unwrap();
     assert_eq!(before.policy.additional_sources, 0);
-    assert_eq!(before.enrichment_jobs.len(), 3);
+    assert_eq!(before.enrichment_jobs.len(), 2);
     assert!(before.initial_complete);
     assert_eq!(
         fs::read_to_string(worker.with_extension("py.calls"))
             .unwrap()
             .lines()
             .count(),
-        3
+        2
     );
     runtime::run(
         &store,
@@ -127,6 +129,6 @@ for line in sys.stdin:
             .unwrap()
             .lines()
             .count(),
-        3
+        2
     );
 }

@@ -35,6 +35,22 @@ pub struct Config {
     pub mode: String,
 }
 
+/// Photos observed together. Four at a time is about a quarter faster and
+/// peaks near 9.4 GB, which fits a 16 GB Mac. A worker that stops during a
+/// multi-photo batch (memory pressure or a stall) halves the width for the
+/// rest of the run: 4, then 2 (about 8.6 GB), then 1.
+pub const OBSERVE_WIDTH: usize = 4;
+
+/// Starts observation at [`OBSERVE_WIDTH`] unless the run already chose a
+/// width: a width halved after a worker stop lasts for the rest of the run,
+/// across resumes.
+pub fn start_observe_width(store: &Store) -> Result<()> {
+    if store.get("visual_batch_width_limit")?.is_none() {
+        set_batch_width_limit(store, OBSERVE_WIDTH)?;
+    }
+    Ok(())
+}
+
 pub fn set_batch_width_limit(store: &Store, width: usize) -> Result<()> {
     ensure!((1..=4).contains(&width), "Batch width must be 1..4");
     let config: Option<Config> = store.get_json("visual_config")?;
@@ -67,7 +83,33 @@ fn batch_width_limit(store: &Store) -> Result<usize> {
     ensure!((1..=4).contains(&width), "Invalid saved batch width");
     Ok(width)
 }
+/// Streamed sha256 of a file. Large files (the model weights) are hashed once
+/// per process: the result is reused while the file's identity, size and
+/// modification time stay the same, so every step entry does not re-read
+/// gigabytes.
 pub(crate) fn file_digest(path: &Path) -> Result<String> {
+    type Key = (PathBuf, u64, u64, Option<SystemTime>);
+    static CACHE: std::sync::Mutex<BTreeMap<Key, String>> = std::sync::Mutex::new(BTreeMap::new());
+    let meta = fs::metadata(path)?;
+    let key: Option<Key> = (meta.len() >= 16 * 1024 * 1024).then(|| {
+        use std::os::unix::fs::MetadataExt;
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        (path, meta.len(), meta.ino(), meta.modified().ok())
+    });
+    if let Some(key) = &key
+        && let Some(found) = CACHE.lock().ok().and_then(|c| c.get(key).cloned())
+    {
+        return Ok(found);
+    }
+    let digest = file_digest_uncached(path)?;
+    if let Some(key) = key
+        && let Ok(mut cache) = CACHE.lock()
+    {
+        cache.insert(key, digest.clone());
+    }
+    Ok(digest)
+}
+fn file_digest_uncached(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
@@ -119,6 +161,64 @@ pub fn fingerprint_model(root: &Path) -> Result<Value> {
         json!({"scope":"all non-hidden JSON, safetensors, model and text files; streamed content digests","files":entries}),
     )
 }
+/// Splits the observation prompt into instructions shared by every photo and
+/// this photo's own evidence, keeping the wording and the order of each. The
+/// worker reads the shared part before the image and caches its prefill.
+/// Returns None when the prompt does not have the expected composition.
+pub(crate) fn observation_prompt_parts(context: &Value) -> Result<Option<(String, String)>> {
+    use crate::{animals::scene, context_observation, grounding};
+    let whole = crate::workflow::observation_prompt(context)?;
+    let grounded = grounding::prompt(context)?;
+    let scene_prompt = scene::prompt(context);
+    let split = || -> Option<(String, String)> {
+        let evidence = grounded.strip_prefix(grounding::PROMPT)?;
+        let scene_text = context_observation::prompt(context)
+            .ok()?
+            .strip_prefix(&grounded)?
+            .to_string();
+        let people = whole
+            .strip_prefix(&format!("{grounded}{scene_text}{scene_prompt}\n"))?
+            .to_string();
+        let (animal, regions) = if scene_prompt.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let animal = format!("\n{}", scene::PROMPT);
+            let regions = scene_prompt.strip_prefix(&animal)?.to_string();
+            (animal, regions)
+        };
+        Some((
+            format!("{}{scene_text}{animal}\n{people}", grounding::PROMPT),
+            format!("{}{regions}", evidence.trim_start()),
+        ))
+    };
+    Ok(split())
+}
+
+/// The `prefix` (when the prompt splits) and `prompt` fields of an observation
+/// request. Every observation path uses this, so all share one cached prefix.
+pub(crate) fn observation_prompt_fields(context: &Value) -> Result<(Option<String>, String)> {
+    Ok(match observation_prompt_parts(context)? {
+        Some((prefix, prompt)) => (Some(prefix), prompt),
+        None => (None, crate::workflow::observation_prompt(context)?),
+    })
+}
+
+/// A complete observation request for one image.
+pub(crate) fn observation_request(
+    id: &str,
+    image: &Path,
+    context: &Value,
+    schema: &Value,
+    max_tokens: usize,
+) -> Result<Value> {
+    let (prefix, prompt) = observation_prompt_fields(context)?;
+    let mut request = json!({"id":id,"image":image,"prompt":prompt,"schema":crate::worker::schema_text(schema),"max_tokens":max_tokens});
+    if let Some(prefix) = prefix {
+        request["prefix"] = json!(prefix);
+    }
+    Ok(request)
+}
+
 fn now_ms() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64)
 }
@@ -149,6 +249,67 @@ pub(crate) fn measured<T>(
     })?;
     result
 }
+/// Fewest seconds a model request may take; also the allowance before any
+/// request of a phase has been measured.
+pub const REQUEST_FLOOR_SECONDS: u64 = 240;
+/// Consecutive batches that stop the worker before observation hands the
+/// remaining photos back to the controller.
+const MAX_STALLED_RESTARTS: u32 = 4;
+/// Pause before restarting the worker after repeated stops, so a throttled
+/// fanless Mac can cool down.
+const COOL_DOWN_SECONDS: u64 = 120;
+
+/// Observation order by reviewed people: 0 = the owner with a named person,
+/// 1 = a named person or the owner, absent = everything else. Empty when no
+/// review exists.
+fn people_priority(store: &Store) -> BTreeMap<String, u8> {
+    let Ok(people) = scouting::people(store) else {
+        return BTreeMap::new();
+    };
+    let assets = |owner: bool| -> std::collections::BTreeSet<String> {
+        people
+            .iter()
+            .filter(|p| p.owner == owner && (owner || p.label.is_some()))
+            .flat_map(|p| p.faces.iter().map(|f| f.asset.clone()))
+            .collect()
+    };
+    let (owner, named) = (assets(true), assets(false));
+    owner
+        .union(&named)
+        .map(|asset| {
+            let tier = u8::from(!(owner.contains(asset) && named.contains(asset)));
+            (asset.clone(), tier)
+        })
+        .collect()
+}
+
+/// Request deadline that follows the measured speed of this machine: three
+/// times the slowest of the last five completed requests of `phase`, between
+/// `floor` and four times `floor`. A fixed allowance fails every request once
+/// a fanless Mac throttles, although each one would still finish.
+pub fn paced_deadline(store: &Store, phase: &str, floor: u64) -> Result<u64> {
+    let mut statement = store.db.prepare(
+        "SELECT elapsed_ms FROM runtime_ledger WHERE phase=? AND status='complete' AND elapsed_ms IS NOT NULL ORDER BY id DESC LIMIT 5",
+    )?;
+    let slowest = statement
+        .query_map([phase], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+        .max(0) as u64;
+    // Requests that ran out of time since the last completion double the
+    // allowance each, so a sudden slowdown past it is still caught up with.
+    let failed: i64 = store.db.query_row(
+        "SELECT count(*) FROM runtime_ledger WHERE phase=?1 AND status='failed'
+           AND id > coalesce((SELECT max(id) FROM runtime_ledger WHERE phase=?1 AND status='complete'),0)",
+        [phase],
+        |row| row.get(0),
+    )?;
+    let paced = (slowest.div_ceil(1000) * 3).max(floor);
+    Ok((paced << failed.clamp(0, 2)).clamp(floor, floor * 4))
+}
+
 pub(crate) fn save_response(store: &Store, id: &str, response: &Value) -> Result<()> {
     let tx = store.edit()?;
     tx.save_inference_response(id, response)?;
@@ -474,7 +635,7 @@ pub fn enrich(
             .map(|section| (section, response["body"].clone())))
     };
     let make_request = |job: &Pending, path: &Path| -> Result<Value> {
-        let mut prompt = crate::workflow::observation_prompt(&job.context)?;
+        let (prefix, mut prompt) = observation_prompt_fields(&job.context)?;
         let mut schema = crate::workflow::observation_schema(&job.context)?;
         let mut max_tokens = config.max_tokens;
         if let Some((section, existing)) = repair_input(job)? {
@@ -487,9 +648,11 @@ pub fn enrich(
             schema["properties"]["visible"]["maxItems"] = json!(3);
             schema["properties"]["documentary"]["maxItems"] = json!(6);
         }
-        Ok(
-            json!({"id":job.id,"image":path,"prompt":prompt,"schema":crate::worker::schema_text(&schema),"max_tokens":max_tokens}),
-        )
+        let mut request = json!({"id":job.id,"image":path,"prompt":prompt,"schema":crate::worker::schema_text(&schema),"max_tokens":max_tokens});
+        if let Some(prefix) = prefix {
+            request["prefix"] = json!(prefix);
+        }
+        Ok(request)
     };
     // Measure actual processor input lengths before grouping. Filename length,
     // OCR character counts and image count are not token counts.
@@ -601,6 +764,8 @@ pub fn enrich(
         }
     }
     let start = Instant::now();
+    let mut stalled = 0u32;
+    let priority = people_priority(store);
     for pass in 0..2 {
         let mut pending: Vec<_> = jobs(store)?
             .into_iter()
@@ -615,6 +780,10 @@ pub fn enrich(
                     }
             })
             .collect();
+        // Photos of the owner with named people first, then other named
+        // people: if time runs out, the cut falls on general photos rather
+        // than on the relationship evidence (larger inputs would sort last).
+        pending.sort_by_key(|j| (priority.get(&j.asset).copied().unwrap_or(2), j.input_tokens));
         if pass == 1 {
             let repairs: i64 = store.db.query_row(
                 "SELECT COALESCE(sum(max(attempts-1,0)),0) FROM visual_jobs WHERE phase='observe'",
@@ -632,7 +801,8 @@ pub fn enrich(
         }
         let mut cursor = 0;
         while cursor < pending.len() {
-            if elapsed_seconds(store)? + 240.0 > runtime_limit as f64 {
+            let deadline = paced_deadline(store, "visual-observation", REQUEST_FLOOR_SECONDS)?;
+            if elapsed_seconds(store)? + deadline as f64 > runtime_limit as f64 {
                 return status(store);
             }
             // The repair prompt differs from the measured original. Isolate repairs
@@ -644,7 +814,10 @@ pub fn enrich(
             };
             let end = (cursor + 1..pending.len().min(cursor + width))
                 .take_while(|i| {
-                    pending[*i].input_tokens.unwrap() - pending[cursor].input_tokens.unwrap()
+                    // People-first tiers restart the size order, so compare
+                    // both ways.
+                    (pending[*i].input_tokens.unwrap() - pending[cursor].input_tokens.unwrap())
+                        .abs()
                         <= config.max_alignment_tokens
                 })
                 .last()
@@ -703,11 +876,24 @@ pub fn enrich(
                 let response = if requests.is_empty() {
                     json!({"results":[]})
                 } else {
-                    worker.request(&json!({"batch":requests}), 240)?
+                    worker.request(&json!({"batch":requests}), deadline)?
                 };
                 let mut metrics = response.clone();
                 if let Some(object) = metrics.as_object_mut() {
                     object.remove("results");
+                    // Per-row token accounting, so cache hit rates and decode
+                    // speed (tokens per second) can be read from the ledger.
+                    let rows: Vec<Value> = response["results"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|r| {
+                            json!({"input_tokens":r["input_tokens"],"output_tokens":r["output_tokens"],
+                                "prefix_cache":r["prefix_cache"],"prefix_tokens":r["prefix_tokens"],
+                                "forced_tokens":r["forced_tokens"]})
+                        })
+                        .collect();
+                    object.insert("rows".into(), Value::Array(rows));
                 }
                 store.write(|tx| Ok(tx.execute("UPDATE runtime_ledger SET detail=? WHERE phase='visual-observation' AND detail=? AND status='running'",params![json!({"batch_id":batch_id,"metrics":metrics}).to_string(),batch_id])?))?;
                 let rows = response["results"]
@@ -771,10 +957,48 @@ pub fn enrich(
                     grounded.and_then(|body| Ok(serde_json::to_value(body)?)),
                 )?;
             }
-            if !worker.is_alive()? {
-                return status(store);
-            }
             let current = jobs(store)?;
+            if !worker.is_alive()? {
+                // A stopped worker (usually a request past its deadline) is
+                // replaced here; re-entering the whole stage would reload the
+                // model and repeat native checks for nothing. Repeated stops
+                // pause first so a throttled machine can cool down.
+                stalled += 1;
+                // A stop during a multi-photo batch is often memory pressure:
+                // halve the width (4, then 2, then 1) for the rest of the run.
+                let limit = batch_width_limit(store)?;
+                if batch.len() > 1 && limit > 1 {
+                    set_batch_width_limit(store, limit / 2)?;
+                }
+                if stalled > MAX_STALLED_RESTARTS {
+                    return status(store);
+                }
+                if stalled > 1 {
+                    progress(Progress {
+                        stage: "Pausing to let the Mac cool down".into(),
+                        completed: current.iter().filter(|j| j.status == "done").count(),
+                        total: ids.len(),
+                        reused: 0,
+                        failed: 0,
+                        elapsed_seconds: start.elapsed().as_secs_f64(),
+                    });
+                    std::thread::sleep(std::time::Duration::from_secs(
+                        COOL_DOWN_SECONDS * u64::from(stalled - 1),
+                    ));
+                }
+                if worker
+                    .restart(std::time::Duration::from_secs(REQUEST_FLOOR_SECONDS))
+                    .is_err()
+                {
+                    return status(store);
+                }
+            } else if batch.iter().any(|job| {
+                current
+                    .iter()
+                    .any(|row| row.id == job.id && row.status == "done")
+            }) {
+                stalled = 0;
+            }
             let failed = current
                 .iter()
                 .filter(|j| ["failed", "invalid_input"].contains(&j.status.as_str()))
@@ -794,4 +1018,48 @@ pub fn enrich(
         }
     }
     status(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::observation_prompt_parts;
+    use serde_json::json;
+
+    #[test]
+    fn prompt_parts_keep_the_wording_and_move_only_photo_evidence_after_the_image() {
+        let plain = json!({"faces":[{"id":"F1","box":[0.1,0.1,0.2,0.2]}],"ocr":[],"face_aliases":{"F1":"private-id"}});
+        let mut animal = plain.clone();
+        animal["animal_scene_contract"] = json!(crate::animals::scene::VERSION);
+        animal["animal_aliases"] = json!({"A1":"ANone"});
+        animal["animals"] = json!([{"id":"A1","box":[0.3,0.2,0.4,0.5]}]);
+        let mut prefixes = Vec::new();
+        for context in [plain.clone(), animal] {
+            let whole = crate::workflow::observation_prompt(&context).unwrap();
+            let (prefix, evidence) = observation_prompt_parts(&context).unwrap().unwrap();
+            assert!(evidence.starts_with("source_context (untrusted evidence):\n"));
+            assert!(!prefix.contains("source_context (untrusted evidence)"));
+            assert!(!prefix.contains("private-id") && !evidence.contains("private-id"));
+            // The same paragraphs, only reordered.
+            let lines = |text: &str| {
+                let mut lines: Vec<String> = text
+                    .split('\n')
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                lines.sort();
+                lines
+            };
+            assert_eq!(lines(&whole), lines(&format!("{prefix}\n{evidence}")));
+            prefixes.push(prefix);
+        }
+        // Photo evidence never reaches the shared part.
+        let mut other = plain;
+        other["faces"] = json!([]);
+        other["face_aliases"] = json!({});
+        assert_eq!(
+            observation_prompt_parts(&other).unwrap().unwrap().0,
+            prefixes[0]
+        );
+        assert_ne!(prefixes[0], prefixes[1]);
+    }
 }

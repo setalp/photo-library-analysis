@@ -37,6 +37,66 @@ fn owner_only_photos_do_not_match_every_relationship_question() {
     assert_eq!(question_match(&place, None, Some("owner")), 0);
 }
 
+#[test]
+fn a_focused_follow_up_only_fills_pairs_the_first_pass_could_not_cover() {
+    let question = |other: &str, domain: &str| Question {
+        prediction_id: format!("q-{other}"),
+        revision: "r".into(),
+        domain: domain.into(),
+        subjects: BTreeSet::from(["owner".into(), other.into()]),
+        evidence_sources: BTreeSet::new(),
+        competing_roles: vec![Predicate::FriendOf],
+    };
+    let questions = vec![
+        question("alex", "relationships"),
+        question("sam", "relationships"),
+        question("jordan", "places"),
+    ];
+    // Fictional Springfield photos: four analysed of the owner with Alex
+    // Morgan, one with Sam Morgan, and one of Sam alone.
+    let mut people = BTreeMap::<String, BTreeSet<String>>::new();
+    for n in 0..4 {
+        people.insert(
+            format!("alex-{n}"),
+            BTreeSet::from(["owner".into(), "alex".into()]),
+        );
+    }
+    people.insert(
+        "sam-1".into(),
+        BTreeSet::from(["owner".into(), "sam".into()]),
+    );
+    people.insert("sam-alone".into(), BTreeSet::from(["sam".into()]));
+    let observed: Vec<String> = people.keys().cloned().collect();
+    let ranks = vec!["alex".to_string(), "sam".to_string(), "jordan".to_string()];
+    let gaps = pair_gaps(&questions, observed.iter(), &people, "owner", &ranks);
+    // Alex has a full share; Sam has one photo with the owner; Jordan's
+    // question is not about a relationship.
+    assert_eq!(gaps, BTreeSet::from(["sam".to_string()]));
+    // Once Sam has a full share too, no follow-up round is needed.
+    for n in 2..=4 {
+        people.insert(
+            format!("sam-{n}"),
+            BTreeSet::from(["owner".into(), "sam".into()]),
+        );
+    }
+    let observed: Vec<String> = people.keys().cloned().collect();
+    assert!(pair_gaps(&questions, observed.iter(), &people, "owner", &ranks).is_empty());
+    // Someone ranked past the first thirty is a gap only with no photo.
+    let late: Vec<String> = (0..30)
+        .map(|n| format!("other-{n}"))
+        .chain(["alex".into(), "sam".into()])
+        .collect();
+    people.retain(|source, _| source.starts_with("alex") || source == "sam-1");
+    let observed: Vec<String> = people.keys().cloned().collect();
+    assert!(pair_gaps(&questions, observed.iter(), &people, "owner", &late).is_empty());
+    people.remove("sam-1");
+    let observed: Vec<String> = people.keys().cloned().collect();
+    assert_eq!(
+        pair_gaps(&questions, observed.iter(), &people, "owner", &late),
+        BTreeSet::from(["sam".to_string()])
+    );
+}
+
 fn fixture() -> (tempfile::TempDir, Store, String) {
     let root = tempfile::tempdir().unwrap();
     let zip = root.path().join("fixture.zip");
@@ -494,6 +554,68 @@ fn changed_owner_stops_saved_tranche_before_any_native_or_model_reservation() {
         persistence::list::<jobs::Job>(&store, RecordKind::Job)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn unchanged_identity_dispatches_sources_the_partial_index_cannot_relate() {
+    // Selection ranks sources over the complete evidence (relationship-photo,
+    // place and animal evidence included). A source tied to a named person
+    // only by that evidence must not be rejected at dispatch as a changed
+    // selection while the owner and names are unchanged.
+    let (root, store, _source, _named, expected) = scoped_fixture();
+    let mut inventory = store.inventory().unwrap();
+    let mut unlinked = inventory.assets[0].clone();
+    unlinked.id = "fictional-unlinked-source".into();
+    unlinked.copies.clear();
+    inventory.assets.push(unlinked.clone());
+    inventory.snapshot = "scoped-fixture-unlinked".into();
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO snapshots(id,body) VALUES(?,?)",
+                rusqlite::params![inventory.snapshot, serde_json::to_string(&inventory)?],
+            )?;
+            tx.set("inventory", &inventory.snapshot)?;
+            tx.set("visual_config", &serde_json::to_string(&config())?)
+        })
+        .unwrap();
+    let mut current = index::build(&store).unwrap();
+    scope::configure(&store, &mut current, &[]).unwrap();
+    assert!(!scope::allows_source(&current, &unlinked.id));
+    let budget = jobs::ledger(&store).unwrap().unwrap();
+    let mut tranche = budget.active_tranche.clone().unwrap();
+    tranche.sources = BTreeSet::from([unlinked.id.clone()]);
+    let mut plan = Plan {
+        schema_version: VERSION.into(),
+        selection_policy: String::new(),
+        id: "fixture-tranche".into(),
+        input_revision: "fixture".into(),
+        tranche,
+        questions: vec![],
+        reasons: BTreeMap::new(),
+        independent_before: BTreeSet::new(),
+        state: "pending".into(),
+        completed_sources: BTreeSet::new(),
+        failures: BTreeMap::new(),
+        scope_revision: Some(expected),
+    };
+    run_tranche(
+        &store,
+        &mut plan,
+        &root.path().join("absent-native"),
+        &root.path().join("absent-inference"),
+        &root.path().join("absent-model"),
+        |_| {},
+    )
+    .unwrap();
+    assert!(plan.completed_sources.contains(&unlinked.id));
+    assert!(
+        plan.failures
+            .get(&unlinked.id)
+            .is_none_or(|reason| !reason.contains("selection changed")),
+        "{:?}",
+        plan.failures
     );
 }
 

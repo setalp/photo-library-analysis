@@ -109,6 +109,28 @@ pub struct Progress {
     pub elapsed_seconds: f64,
 }
 
+/// Progress writer for the command line: one JSON line per stage change,
+/// failure change or finish, otherwise at most one every quarter second. Per
+/// item lines made the log 80,000 lines long for one import.
+pub fn progress_lines() -> impl FnMut(Progress) {
+    let mut last: Option<(String, usize, std::time::Instant)> = None;
+    move |p: Progress| {
+        let now = std::time::Instant::now();
+        let quiet = last.as_ref().is_some_and(|(stage, failed, at)| {
+            *stage == p.stage
+                && *failed == p.failed
+                && p.completed < p.total
+                && now.duration_since(*at) < std::time::Duration::from_millis(250)
+        });
+        if !quiet {
+            if let Ok(line) = serde_json::to_string(&p) {
+                eprintln!("{line}");
+            }
+            last = Some((p.stage.clone(), p.failed, now));
+        }
+    }
+}
+
 pub fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))

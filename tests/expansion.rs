@@ -183,7 +183,10 @@ fn nested_expansions_preserve_exact_choices_reserve_and_immutable_manifests() {
                     value(&previous)["selected"].as_array().unwrap()
                 );
                 assert!(expanded.reserve.starts_with(&previous.reserve));
-                assert_eq!(expanded.reserve.len(), target.div_ceil(5));
+                assert_eq!(
+                    expanded.reserve.len(),
+                    library_atlas::sampling::reserve_size(target)
+                );
                 assert!(
                     expanded
                         .reserve
@@ -285,8 +288,8 @@ fn exclusions_retain_history_skip_new_sources_and_reject_impossible_targets() {
         .find(|a| !selected.contains(&a.id))
         .unwrap()
         .id;
-    evidence::exclude(&store, &first.selected[0].asset, true, "fixture").unwrap();
-    evidence::exclude(&store, &unselected, true, "fixture").unwrap();
+    support::exclude(&store, &first.selected[0].asset, true);
+    support::exclude(&store, &unselected, true);
     let expanded = expansion::apply(&store, 50.0).unwrap();
     assert!(ids(&expanded).is_superset(&selected));
     assert!(!ids(&expanded).contains(&unselected));
@@ -294,7 +297,7 @@ fn exclusions_retain_history_skip_new_sources_and_reject_impossible_targets() {
     let current = store.get("visual_sample").unwrap();
     assert!(expansion::apply(&store, 100.0).is_err());
     assert_eq!(store.get("visual_sample").unwrap(), current);
-    evidence::exclude(&store, &unselected, false, "restore").unwrap();
+    support::exclude(&store, &unselected, false);
     assert_eq!(expansion::apply(&store, 100.0).unwrap().target, 20);
 }
 
@@ -302,7 +305,7 @@ fn exclusions_retain_history_skip_new_sources_and_reject_impossible_targets() {
 fn restored_sources_outside_original_eligible_frame_are_not_admitted() {
     let (_dir, store) = fixture(20, 10.0, false, false);
     let id = store.inventory().unwrap().assets[0].id.clone();
-    evidence::exclude(&store, &id, true, "before discovery").unwrap();
+    support::exclude(&store, &id, true);
     // Construct a fresh candidate snapshot with that source excluded before discovery.
     store
         .seed("DELETE FROM state WHERE key='visual_sample'", [])
@@ -311,7 +314,7 @@ fn restored_sources_outside_original_eligible_frame_are_not_admitted() {
     save_candidates(&store, &evidence::active_inventory(&store).unwrap(), 10.0);
     seed_discovery(&store);
     profile::freeze(&store).unwrap();
-    evidence::exclude(&store, &id, false, "later restore").unwrap();
+    support::exclude(&store, &id, false);
     let expanded = expansion::apply(&store, 100.0).unwrap();
     assert_eq!(expanded.target, 19);
     assert!(!ids(&expanded).contains(&id));

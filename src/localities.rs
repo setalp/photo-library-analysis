@@ -100,6 +100,12 @@ fn cities() -> &'static [City] {
         cities
     })
 }
+/// Every region and country name in the bundled places, with repeats.
+pub fn region_and_country_names() -> impl Iterator<Item = &'static str> {
+    cities()
+        .iter()
+        .flat_map(|city| [city.region.as_str(), city.country.as_str()])
+}
 pub fn resolve(lat: f64, lon: f64) -> Option<Place> {
     if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90. || lon.abs() > 180. {
         return None;

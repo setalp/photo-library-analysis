@@ -104,7 +104,7 @@ import UniformTypeIdentifiers
                 if let published = report.wrappedValue {
                     DossierReportWindow(
                         workspace: published.deletingLastPathComponent(), client: model.client,
-                        resources: model.resources, modelDirectory: model.modelDirectory)
+                        resources: model.resources, model: { model.modelDirectory })
                 }
             }
             .defaultSize(width: 1180, height: 820)

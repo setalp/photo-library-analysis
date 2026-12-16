@@ -50,30 +50,39 @@ fn fixture() -> (tempfile::TempDir, Store, Vec<String>) {
     store.set("inventory", "test-snapshot").unwrap();
     (root, store, ids)
 }
+/// A document copy link between two sources (the engine reads these links;
+/// no command writes them).
+fn link(store: &Store, left: &str, right: &str, confirmed: bool) {
+    let (left, right) = if left < right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    store
+        .seed(
+            "INSERT INTO lineage(left_asset,right_asset,kind,basis,confirmed) \
+             VALUES(?,?,'document','fixture',?)",
+            rusqlite::params![left, right, confirmed],
+        )
+        .unwrap();
+}
+
 #[test]
 fn exclusions_recompute_active_inventory_and_aggregates() {
     let (_root, store, ids) = fixture();
     assert_eq!(evidence::active_inventory(&store).unwrap().assets.len(), 3);
-    evidence::exclude(&store, &ids[1], true, "participant exclusion").unwrap();
+    support::exclude(&store, &ids[1], true);
     let active = evidence::active_inventory(&store).unwrap();
     assert_eq!(active.assets.len(), 2);
     assert!(active.assets.iter().all(|asset| asset.id != ids[1]));
-    evidence::exclude(&store, &ids[1], false, "restore").unwrap();
+    support::exclude(&store, &ids[1], false);
     assert_eq!(evidence::active_inventory(&store).unwrap().assets.len(), 3);
 }
 
 #[test]
 fn forwarded_and_cropped_statement_links_reduce_support_without_erasing_fields() {
     let (_root, store, ids) = fixture();
-    evidence::link(
-        &store,
-        &ids[0],
-        &ids[1],
-        "document",
-        "same invitation with different crop",
-        true,
-    )
-    .unwrap();
+    link(&store, &ids[0], &ids[1], true);
     let support = evidence::support(&store, &ids, "document").unwrap();
     assert_eq!(support["observed_sources"], 3);
     assert_eq!(support["source_groups_after_known_copy_links"], 2);
@@ -86,19 +95,11 @@ fn forwarded_and_cropped_statement_links_reduce_support_without_erasing_fields()
             .sum::<usize>(),
         3
     );
-    evidence::link(
-        &store,
-        &ids[1],
-        &ids[2],
-        "document",
-        "possible forwarding",
-        false,
-    )
-    .unwrap();
+    link(&store, &ids[1], &ids[2], false);
     let uncertain = evidence::support(&store, &ids, "document").unwrap();
     assert_eq!(uncertain["source_groups_after_known_copy_links"], 2);
     assert_eq!(uncertain["uncertain_links"].as_array().unwrap().len(), 1);
-    evidence::exclude(&store, &ids[1], true, "exclude").unwrap();
+    support::exclude(&store, &ids[1], true);
     assert!(
         evidence::support(&store, &ids, "document").unwrap()["uncertain_links"]
             .as_array()

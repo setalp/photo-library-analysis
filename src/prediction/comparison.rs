@@ -16,8 +16,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const PROMPT: &str = include_str!("../../contracts/hypothesis-comparison-v7.prompt.txt");
-const SCHEMA: &str = include_str!("../../contracts/hypothesis-comparison-v7.schema.json");
+const PROMPT: &str = include_str!("../../contracts/hypothesis-comparison-v8.prompt.txt");
+const SCHEMA: &str = include_str!("../../contracts/hypothesis-comparison-v8.schema.json");
 const QUESTION_PREFIX: &str = "comparison-question/";
 const PINS: &str = "comparison-runtime-pins";
 mod cache;
@@ -1169,27 +1169,6 @@ pub fn compare(
     predictions: &mut [Prediction],
     inference: &Path,
     model: &Path,
-    progress: impl FnMut(Progress),
-) -> Result<ComparisonStatus> {
-    compare_under_policy(
-        store,
-        index,
-        predictions,
-        inference,
-        model,
-        policy::EFFORT,
-        progress,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn compare_under_policy(
-    store: &Store,
-    index: &EvidenceIndex,
-    predictions: &mut [Prediction],
-    inference: &Path,
-    model: &Path,
-    effort_policy: &str,
     mut progress: impl FnMut(Progress),
 ) -> Result<ComparisonStatus> {
     let previous = predictions.to_vec();
@@ -1198,7 +1177,7 @@ pub fn compare_under_policy(
         .map(|p| p.derivation.model_version.clone())
         .unwrap_or_default();
     let revisions = cache::LiveRevisions::new(store);
-    compare_under_policy_with_resolver(
+    compare_with_resolver(
         store,
         index,
         predictions,
@@ -1212,36 +1191,12 @@ pub fn compare_under_policy(
                 Ok(predictions)
             })
         },
-        effort_policy,
     )
 }
 
 /// The resolver runs INSIDE the writer immediately before success is adopted.
 /// Missing current dependencies make a charged result terminal/inapplicable.
-#[allow(clippy::too_many_arguments)]
 pub fn compare_with_resolver(
-    store: &Store,
-    index: &EvidenceIndex,
-    predictions: &mut [Prediction],
-    inference: &Path,
-    model: &Path,
-    progress: impl FnMut(Progress),
-    resolver: impl Fn(&Store, &Dependency) -> Result<Option<String>>,
-) -> Result<ComparisonStatus> {
-    compare_under_policy_with_resolver(
-        store,
-        index,
-        predictions,
-        inference,
-        model,
-        progress,
-        resolver,
-        policy::EFFORT,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn compare_under_policy_with_resolver(
     store: &Store,
     index: &EvidenceIndex,
     predictions: &mut [Prediction],
@@ -1249,8 +1204,8 @@ pub fn compare_under_policy_with_resolver(
     model: &Path,
     mut progress: impl FnMut(Progress),
     resolver: impl Fn(&Store, &Dependency) -> Result<Option<String>>,
-    effort_policy: &str,
 ) -> Result<ComparisonStatus> {
+    let effort_policy = policy::EFFORT;
     let mut status = ComparisonStatus::default();
     let started = Instant::now();
     status.reused = apply_saved(store, index, predictions)?;
@@ -1262,15 +1217,18 @@ pub fn compare_under_policy_with_resolver(
         .flatten()
         .collect();
     let mut domains = BTreeMap::<String, std::collections::VecDeque<Packet>>::new();
+    let overridden = guess_overridden(store, index, predictions);
     let mut ordered = all;
     ordered.sort_by(|a, b| {
         (
+            overridden.contains(&a.prediction_id),
             question_priority(index, a),
             !a.candidates.iter().any(|c| !c.opposition.is_empty()),
             &a.prediction_id,
             a.candidates.first().map(|c| &c.id),
         )
             .cmp(&(
+                overridden.contains(&b.prediction_id),
                 question_priority(index, b),
                 !b.candidates.iter().any(|c| !c.opposition.is_empty()),
                 &b.prediction_id,
@@ -1335,7 +1293,15 @@ pub fn compare_under_policy_with_resolver(
         )?;
         return Ok(status);
     }
+    let total = jobs::shown_total(
+        store,
+        effort_policy,
+        TaskKind::Comparison,
+        total,
+        status.reused,
+    )?;
     let mut worker = None;
+    let (mut dispatched, mut dispatch_ms) = (0u64, 0u64);
     // Supplemental passes can reuse successful packets from an earlier allowance.
     // A changed policy ID must not dispatch an unchanged successful question.
     let successful: BTreeMap<_, Vec<_>> = persistence::list::<Job>(store, RecordKind::Job)?
@@ -1367,6 +1333,28 @@ pub fn compare_under_policy_with_resolver(
             status.reasons.insert(
                 packet.prediction_id.clone(),
                 "No usable source evidence in bounded packet".into(),
+            );
+            continue;
+        }
+        // A question is started only when one more answer, at this pass's
+        // measured pace, still fits both the pass cap and the remaining text
+        // allowance. Otherwise a large allowance (dozens of packets at several
+        // minutes each) could run for hours, and a too-small reservation would
+        // only end in a deadline failure.
+        let expected = dispatch_ms.checked_div(dispatched).unwrap_or(0);
+        let remaining = jobs::ledger_for_policy(store, effort_policy)
+            .ok()
+            .flatten()
+            .map_or(u64::MAX, |l| {
+                l.policy.text_runtime_ms.saturating_sub(l.text_charged_ms)
+            });
+        if millis(started).saturating_add(expected) > policy::COMPARISON_PASS_MS
+            || expected > remaining
+        {
+            status.fallback += 1;
+            status.reasons.insert(
+                packet.prediction_id.clone(),
+                "Comparison time limit reached; deterministic source evidence retained".into(),
             );
             continue;
         }
@@ -1487,6 +1475,8 @@ pub fn compare_under_policy_with_resolver(
             if matches!(kind, FailureKind::Transport | FailureKind::Deadline) {
                 worker = None;
             }
+            dispatched += 1;
+            dispatch_ms += millis(attempt_start);
             let job = jobs::settle_classified(
                 store,
                 &id,
@@ -1531,6 +1521,46 @@ pub fn compare_under_policy_with_resolver(
         )?;
     }
     Ok(status)
+}
+
+/// Predictions whose lead the publication-time pair-photo or review-name guess
+/// (`publication::apply_guesses`) replaces whatever a comparison answers. They
+/// are asked last: owner-relationship questions otherwise go first and would
+/// spend the allowance on answers nobody sees. Decided by running that same
+/// guess on a copy, so it stays exact as the guess rules change. A guess never
+/// blocks comparison: an unreadable pair-scene store leaves the order as is.
+pub(crate) fn guess_overridden(
+    store: &Store,
+    index: &EvidenceIndex,
+    predictions: &[Prediction],
+) -> BTreeSet<String> {
+    let Ok((verdicts, _)) = super::pair_scene::readings(store, index) else {
+        return BTreeSet::new();
+    };
+    overridden_by_guess(index, predictions, &verdicts)
+}
+/// The pure part of [`guess_overridden`], given the pair-photo verdicts.
+pub fn overridden_by_guess(
+    index: &EvidenceIndex,
+    predictions: &[Prediction],
+    verdicts: &BTreeMap<String, super::pair_scene::Verdict>,
+) -> BTreeSet<String> {
+    predictions
+        .iter()
+        .filter(|p| p.domain == "relationships")
+        .filter(|p| {
+            let mut copy = [(*p).clone()];
+            relationships::guess_from_pair_scenes(index, &mut copy, verdicts).is_ok()
+                && copy[0].candidates.iter().any(|c| {
+                    c.model_preference == Some(true)
+                        && matches!(
+                            c.assessment_method.as_str(),
+                            relationships::PAIR_SCENE | relationships::LIBRARY_PRIOR
+                        )
+                })
+        })
+        .map(|p| p.id.clone())
+        .collect()
 }
 
 /// Ordering uses only observed inputs, never a previous model's assessment.

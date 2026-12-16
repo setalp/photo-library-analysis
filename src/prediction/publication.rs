@@ -1,7 +1,7 @@
 //! Immutable dossier publications. Rendering precedes a short semantic-basis
 //! check under the writer lock; job ledger writes cannot invalidate the report.
 mod presentation;
-mod reader;
+pub(crate) mod reader;
 pub use presentation::write_presentation;
 mod worker;
 pub use worker::resolve_map_renderer;
@@ -48,8 +48,6 @@ pub struct DossierSnapshot {
     pub maps: Vec<crate::maps::MapCard>,
     #[serde(default)]
     pub animals: Vec<animal_domain::AnimalCard>,
-    #[serde(default)]
-    pub edits: Vec<review::EditState>,
     pub geography: geographic::GeographicProjection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<scope::DossierScope>,
@@ -72,7 +70,6 @@ impl DossierSnapshot {
             &self.identity_lineage,
             &self.maps,
             &self.animals,
-            &self.edits,
             &self.geography,
         ))?;
         let basis = match &self.scope {
@@ -241,37 +238,83 @@ pub struct Publication {
     pub reader: String,
 }
 
+/// The latest report, when this build saved it. One from another build may
+/// not parse with this build's types; a new report is built without it.
 fn previous(store: &Store) -> Result<Option<Publication>> {
-    store
-        .get("dossier_latest")?
-        .map(|id| persistence::read(store, RecordKind::Publication, &id))
-        .transpose()
-        .map(Option::flatten)
+    let Some(id) = store.get("dossier_latest")? else {
+        return Ok(None);
+    };
+    if !saved_versions(store, &id)?.is_some_and(|v| current_build(&v)) {
+        return Ok(None);
+    }
+    persistence::read(store, RecordKind::Publication, &id)
 }
 /// Pointer discovery is deliberately independent of execution-policy decoding.
 /// Opening the report still verifies its complete immutable artifact manifest.
 pub fn status(store: &Store) -> Result<Value> {
     let _snapshot = store.snapshot()?;
     let id = store.get("dossier_latest")?;
-    let refresh_needed = store.get("dossier_refresh_needed")?.as_deref() == Some("true");
-    // A cheap opaque edit token permits one automatic refresh per changed input
-    // after a failed attempt. It is not an analytical or publication fingerprint.
-    let refresh_revision = if refresh_needed {
-        Some(fingerprint(&(
-            store.feedback_rows()?,
-            store.get("animal-review-state-1")?,
-            store.get("dossier-review-history-v1")?,
-        ))?)
-    } else {
-        None
+    // A report saved by another build cannot be opened. It is neither
+    // rebuilt nor deleted: the app asks for a new run instead.
+    let current_version = match &id {
+        Some(id) => saved_versions(store, id)?.is_some_and(|v| current_build(&v)),
+        None => false,
     };
     Ok(
-        json!({"schema_version":"publication-status-v1","publication_id":id,
-        "dossier_available":id.is_some(),"legacy_available":store.root.join("connected-profile.md").is_file(),
-        "refresh_needed":refresh_needed,"refresh_revision":refresh_revision}),
+        json!({"schema_version":"publication-status-v2","publication_id":id,
+        "dossier_available":id.is_some(),"current_version":current_version}),
     )
 }
-pub fn derive(store: &Store) -> Result<(EvidenceIndex, DossierSnapshot)> {
+type Derived = (EvidenceIndex, DossierSnapshot);
+type MemoToken = (u64, i64, u64);
+thread_local! {
+    /// The last derivation and the committed database state it was made from.
+    static DERIVED: std::cell::RefCell<Option<(MemoToken, Derived)>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// The current analytical index and dossier. A derivation reads only the
+/// database, so one made from the same committed state of the same
+/// connection is reused (as a copy); any write, by this or another
+/// connection, makes the next call derive again. Inside a transaction or
+/// snapshot nothing is reused or remembered.
+pub fn derive(store: &Store) -> Result<Derived> {
+    let before = store.memo_token()?;
+    if let Some(token) = before
+        && let Some(saved) = DERIVED.with(|memo| {
+            memo.borrow()
+                .as_ref()
+                .filter(|(saved, _)| *saved == token)
+                .map(|(_, derived)| derived.clone())
+        })
+    {
+        return Ok(saved);
+    }
+    let derived = derive_uncached(store)?;
+    if let Some(token) = before
+        && store.memo_token()? == Some(token)
+    {
+        DERIVED.with(|memo| *memo.borrow_mut() = Some((token, derived.clone())));
+    }
+    Ok(derived)
+}
+/// After this connection wrote only runtime_ledger rows (which no derivation
+/// reads), the remembered derivation still describes the new state.
+fn carry_memo(before: Option<MemoToken>, after: Option<MemoToken>) {
+    if let (Some(before), Some(after)) = (before, after)
+        && after.0 == before.0
+        && after.1 == before.1
+        && after.2 == before.2 + 1
+    {
+        DERIVED.with(|memo| {
+            if let Some((saved, _)) = memo.borrow_mut().as_mut()
+                && *saved == before
+            {
+                *saved = after;
+            }
+        });
+    }
+}
+fn derive_uncached(store: &Store) -> Result<Derived> {
     let _snapshot = store.snapshot()?;
     // Reconciliation needs earlier prediction periods, not another complete
     // retained copy of the source metadata, evidence and rendered publication.
@@ -310,9 +353,9 @@ pub(crate) fn apply_guesses(
     predictions: &mut [Prediction],
 ) -> Result<()> {
     // A guess never blocks publication.
-    let (verdicts, generation_apart) = pair_scene::readings(store, index).unwrap_or_default();
+    let (verdicts, ages) = pair_scene::readings(store, index).unwrap_or_default();
     relationships::guess_from_pair_scenes(index, predictions, &verdicts)?;
-    relationships::guess_from_library(index, predictions, &generation_apart)?;
+    relationships::guess_from_library(index, predictions, &ages)?;
     domains::refresh_wording(index, predictions);
     relationships::refresh_wording(index, predictions);
     Ok(())
@@ -337,6 +380,9 @@ fn project(
     }
     apply_guesses(store, &index, &mut predictions)?;
     animal_domain::refresh_wording(&index, &mut predictions)?;
+    for prediction in &mut predictions {
+        describe_support(&index.sources, prediction);
+    }
     let geography = geographic::augment(store, &mut index.clone())?;
     let (maps, maps_limited) = project_maps(store, &index, &predictions, &geography)?;
     if maps_limited {
@@ -357,17 +403,20 @@ fn project(
                 .collect::<Vec<_>>()
                 .join(" and ");
             SummarySentence {
-                text: format!("{names}: {}.", p.wording),
+                text: format!(
+                    "{names}: {}{}.",
+                    p.wording,
+                    if p.period.source_ids.len() == 1 {
+                        " (from one photo)"
+                    } else {
+                        ""
+                    }
+                ),
                 prediction_ids: vec![p.id.clone()],
                 subjects: p.subjects.clone(),
             }
         })
         .collect();
-    let edits = review::states(
-        store,
-        &predictions,
-        &index.entities.values().cloned().collect::<Vec<_>>(),
-    )?;
     let mut dossier = DossierSnapshot {
         schema_version: SCHEMA_VERSION.into(),
         input_revision: index.revision.clone(),
@@ -399,15 +448,89 @@ fn project(
         identity_lineage: geography.lineage.clone(),
         maps,
         animals,
-        edits,
         geography,
         scope: index.scope.clone(),
         narrative: None,
     };
     super::narrative::attach(store, &mut dossier)?;
+    keep_cited_sources(&mut dossier)?;
     dossier.basis_hash = dossier.fingerprint()?;
     dossier.validate()?;
     Ok((index, dossier))
+}
+/// Says what a finding rests on: how many photos, over how many days and
+/// years. A finding from a single photo says so, so it reads as a hint.
+pub(crate) fn describe_support(sources: &BTreeMap<String, Asset>, prediction: &mut Prediction) {
+    let photos = &prediction.period.source_ids;
+    // Findings from how busy the library is state their own photo counts;
+    // the few example photos they cite would contradict them.
+    if photos.is_empty()
+        || prediction.detail.starts_with(super::domains::STATED_BASIS)
+        || prediction.semantic_slot.starts_with("major_event")
+        || prediction.semantic_slot.starts_with("recurring_date")
+    {
+        return;
+    }
+    let note = support_note(sources, photos);
+    prediction.detail = if prediction.detail.trim().is_empty() {
+        note
+    } else {
+        format!("{} {note}", prediction.detail.trim_end())
+    };
+}
+
+/// "From N photos on D days between Y1 and Y2." for the photos behind a
+/// finding, or a one-photo hint.
+pub(crate) fn support_note(sources: &BTreeMap<String, Asset>, photos: &BTreeSet<String>) -> String {
+    let days: BTreeSet<&str> = photos
+        .iter()
+        .filter_map(|id| sources.get(id)?.capture_day.as_deref())
+        .collect();
+    let years: BTreeSet<&str> = days.iter().filter_map(|d| d.get(..4)).collect();
+    if photos.len() == 1 {
+        match days.first() {
+            Some(day) => format!(
+                "From one photo ({}) only, so treat it as a hint.",
+                super::domains::day_span(day, day)
+            ),
+            None => "From one photo only, so treat it as a hint.".into(),
+        }
+    } else {
+        let span = match (years.first(), years.last()) {
+            (Some(a), Some(b)) if a == b => format!(" in {a}"),
+            (Some(a), Some(b)) => format!(" between {a} and {b}"),
+            _ => String::new(),
+        };
+        match days.len() {
+            0 => format!("From {} undated photos.", photos.len()),
+            1 => format!("From {} photos taken on one day{span}.", photos.len()),
+            n => format!("From {} photos on {n} days{span}.", photos.len()),
+        }
+    }
+}
+
+/// The snapshot carries only the sources something in it refers to. Saving
+/// every photo in the library made a 200 MB file for a few hundred citations.
+fn keep_cited_sources(dossier: &mut DossierSnapshot) -> Result<()> {
+    let mut sources = std::mem::take(&mut dossier.sources);
+    let mut referenced = BTreeSet::new();
+    fn strings(value: &Value, into: &mut BTreeSet<String>) {
+        match value {
+            Value::String(text) => {
+                into.insert(text.clone());
+            }
+            Value::Array(items) => items.iter().for_each(|v| strings(v, into)),
+            Value::Object(map) => map.iter().for_each(|(k, v)| {
+                into.insert(k.clone());
+                strings(v, into);
+            }),
+            _ => {}
+        }
+    }
+    strings(&serde_json::to_value(&*dossier)?, &mut referenced);
+    sources.retain(|id, _| referenced.contains(id));
+    dossier.sources = sources;
+    Ok(())
 }
 /// Reconstruct only analytical inputs/results; never reads model assessment
 /// outputs or mutable map queues. Used for same-transaction dependency checks.
@@ -420,27 +543,12 @@ pub fn analytical(
     Vec<Prediction>,
     Vec<animal_domain::AnimalCard>,
 )> {
-    analytical_from_inputs(store, previous, model, true)
-}
-
-fn analytical_from_inputs(
-    store: &Store,
-    previous: &[Prediction],
-    model: &str,
-    apply_finding_feedback: bool,
-) -> Result<(
-    EvidenceIndex,
-    Vec<Prediction>,
-    Vec<animal_domain::AnimalCard>,
-)> {
     let mut index = index::build(store)?;
-    review::apply_bindings(store, &mut index)?;
     scope::configure(store, &mut index, &[])?;
     super::relationship_scene::augment(store, &mut index)?;
     geographic::augment(store, &mut index)?;
     let mut predictions = domains::derive(&mut index, previous, model)?;
     let mut animals = animal_domain::augment(store, &mut index)?;
-    review::apply_display_names(store, &mut index)?;
     scope::configure(store, &mut index, &animals.cards)?;
     animals
         .cards
@@ -456,14 +564,10 @@ fn analytical_from_inputs(
     }
     predictions.extend(animals.predictions);
     predictions.extend(relationships::derive(&mut index, previous, model)?);
-    review::apply_display_names(store, &mut index)?;
     for card in &mut animals.cards {
         if let Some(entity) = index.entities.get(&card.subject.id) {
             card.display_label = entity.display_label.clone();
         }
-    }
-    if apply_finding_feedback {
-        review::apply(store, &mut index, &mut predictions)?;
     }
     predictions.retain(|prediction| scope::allows_prediction(&index, prediction));
     index.providers.extend(animals.providers);
@@ -493,8 +597,10 @@ fn prepare(dossier: DossierSnapshot) -> Result<Publication> {
         reader::render_owner(
             &dossier.entities,
             &dossier.predictions,
+            &dossier.sources,
             &dossier.animals,
             scope,
+            dossier.narrative.as_ref(),
         )?
     } else {
         reader::render(&dossier.entities, &dossier.predictions)?
@@ -516,8 +622,14 @@ fn prepare(dossier: DossierSnapshot) -> Result<Publication> {
             media_type: "text/markdown".into(),
         },
     ];
+    let mut seen_maps = BTreeSet::new();
     for card in &dossier.maps {
-        for image in &card.artifacts {
+        // Two findings at one site share its rendered map: list it once.
+        for image in card
+            .artifacts
+            .iter()
+            .filter(|image| seen_maps.insert(image.path.clone()))
+        {
             artifacts.push(Artifact {
                 path: image.path.clone(),
                 sha256: image.sha256.clone(),
@@ -564,28 +676,6 @@ pub fn export(store: &Store) -> Result<Value> {
     }
     export_with_checkpoint(store, || Ok(()))
 }
-/// Attempt publication after the edit transaction has committed. The receipt is
-/// separate so a failed refresh cannot be mistaken for a failed save.
-pub fn refresh_after_review(store: &Store) -> Value {
-    let refresh = (|| -> Result<Value> {
-        let locked = Store::open(&store.root)?;
-        match export(&locked) {
-            Ok(report) => Ok(report),
-            Err(error) => {
-                locked.write(|tx| tx.set("dossier_refresh_needed", "true"))?;
-                Err(error)
-            }
-        }
-    })();
-    refresh.unwrap_or_else(|error| {
-        json!({
-            "schema_version": SCHEMA_VERSION,
-            "state": "refresh_needed",
-            "reason": format!("{error:#}"),
-        })
-    })
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PreparedMaps {
     plan: geographic::MapPlan,
@@ -596,12 +686,20 @@ pub fn prepare_maps_plan(
     packs: &Path,
     renderer: Option<&crate::maps::MapRenderer>,
 ) -> Result<geographic::MapPlan> {
-    let plan = {
-        let (index, dossier) = derive(store)?;
-        geographic::prepare_plan(store, &index, &dossier.predictions, packs, renderer)?
-    };
-    let targets = {
-        let (index, dossier) = derive(store)?;
+    // Planning saves the place projection the next derivation reads. When it
+    // saved the projection it read, and no other connection wrote meanwhile,
+    // the first derivation still is the current one: its targets are reused.
+    let projection = || store.get(geographic::CURRENT);
+    let before = (store.revision_token()?.0, projection()?);
+    let (index, dossier) = timed(store, "dossier-export", "derive", || derive(store))?;
+    let plan = timed(store, "dossier-export", "maps-plan", || {
+        geographic::prepare_plan(store, &index, &dossier.predictions, packs, renderer)
+    })?;
+    let targets = if (store.revision_token()?.0, projection()?) == before {
+        geographic::map_targets(&index, &dossier.predictions, &dossier.geography)?
+    } else {
+        drop((index, dossier));
+        let (index, dossier) = timed(store, "dossier-export", "derive", || derive(store))?;
         geographic::map_targets(&index, &dossier.predictions, &dossier.geography)?
     };
     ensure!(
@@ -676,55 +774,61 @@ pub fn export_with_checkpoint(
     store: &Store,
     mut before_commit: impl FnMut() -> Result<()>,
 ) -> Result<Value> {
+    // Step times are written with the save: a ledger row written between the
+    // two revision checks below would itself count as a change.
+    let mut steps = Steps::default();
     for _ in 0..3 {
-        let (index, dossier) = derive(store)?;
-        let publication = prepare(dossier)?;
-        let snapshot_bytes = serde_json::to_vec(&publication.dossier)?;
-        artifacts::stage(
-            &safe_path(&store.root, &publication.manifest.snapshot_file)?,
-            &snapshot_bytes,
-        )?;
+        let revision = store.revision_token()?;
+        let (index, dossier) = steps.time("derive", || derive(store))?;
+        let (publication, snapshot_bytes) = steps.time("render", || {
+            let publication = prepare(dossier)?;
+            let bytes = serde_json::to_vec(&publication.dossier)?;
+            Ok((publication, bytes))
+        })?;
+        steps.time("stage-files", || {
+            artifacts::stage(
+                &safe_path(&store.root, &publication.manifest.snapshot_file)?,
+                &snapshot_bytes,
+            )?;
+            artifacts::stage(
+                &safe_path(&store.root, &publication.manifest.reader_file)?,
+                publication.reader.as_bytes(),
+            )
+        })?;
         drop(snapshot_bytes);
-        artifacts::stage(
-            &safe_path(&store.root, &publication.manifest.reader_file)?,
-            publication.reader.as_bytes(),
-        )?;
         before_commit()?;
         let tx = store.edit()?;
-        // Compare the actual basis, not SQLite's coarse mutation counter.
-        if derive(store)?.1.basis_hash != publication.manifest.basis_hash {
+        // Nothing was written by any connection since the derivation, so it is
+        // still current. Otherwise compare the actual basis, not SQLite's
+        // coarse mutation counter.
+        if store.revision_token()? != revision
+            && steps.time("recheck", || derive(store))?.1.basis_hash
+                != publication.manifest.basis_hash
+        {
             tx.rollback()?;
             continue;
         }
-        for row in index.evidence.values() {
-            persistence::immutable(&tx, RecordKind::Evidence, &row.id, &row.id, row)?;
+        // The same report is already the latest save: its records and files
+        // were saved together with the pointer, so nothing is saved again.
+        let unchanged = store.get("dossier_latest")?.as_deref()
+            == Some(publication.manifest.publication_id.as_str());
+        if unchanged {
+            // Workspaces saved before only the latest report was kept are
+            // cleaned up here too.
+            steps.time("prune", || prune(&tx, &index, &publication, None))?;
+            steps.save(&tx)?;
+            tx.commit()?;
+        } else {
+            steps.time("save", || save(&tx, &index, &publication))?;
+            steps.save(&tx)?;
+            tx.commit()?;
         }
-        for p in &publication.dossier.predictions {
-            persistence::immutable(
-                &tx,
-                RecordKind::Prediction,
-                &format!("{}@{}@{}", p.id, p.revision, fingerprint(p)?),
-                &p.revision,
-                p,
-            )?;
+        // The report is saved: leftover files from older reports are only
+        // clean-up, and a failure there must not report the save as failed.
+        if let Err(error) = remove_unreferenced_files(store) {
+            let _ = store.write(|tx| tx.set("dossier_cleanup_error", &format!("{error:#}")));
         }
-        persistence::immutable(
-            &tx,
-            RecordKind::Index,
-            &format!("dossier-index-{}", fingerprint(&index)?),
-            &index.revision,
-            &index,
-        )?;
-        persistence::immutable(
-            &tx,
-            RecordKind::Publication,
-            &publication.manifest.publication_id,
-            &publication.manifest.basis_hash,
-            &publication,
-        )?;
-        tx.set("dossier_latest", &publication.manifest.publication_id)?;
-        tx.set("dossier_refresh_needed", "false")?;
-        tx.commit()?;
+        drop(index);
         if let Some(prepared) = store.get_json::<PreparedMaps>("dossier_map_plan")?
             && fingerprint(&geographic::ready_cards(store, &prepared.plan)?)?
                 == fingerprint(&publication.dossier.maps)?
@@ -743,10 +847,237 @@ pub fn export_with_checkpoint(
         )?;
         return Ok(manifest);
     }
-    store.write(|tx| tx.set("dossier_refresh_needed", "true"))?;
+    store.write(|tx| steps.save(tx))?;
     Ok(
         json!({"schema_version":SCHEMA_VERSION,"state":"refresh_needed","publication_id":store.get("dossier_latest")?,"reason":"Evidence changed during three bounded publication attempts"}),
     )
+}
+/// Saves one publication with its evidence rows, findings and evidence index,
+/// and makes it the latest.
+fn save(
+    tx: &crate::store::WriteSession<'_>,
+    index: &EvidenceIndex,
+    publication: &Publication,
+) -> Result<()> {
+    for row in index.evidence.values() {
+        persistence::immutable(tx, RecordKind::Evidence, &row.id, &row.id, row)?;
+    }
+    for p in &publication.dossier.predictions {
+        persistence::immutable(
+            tx,
+            RecordKind::Prediction,
+            &format!("{}@{}@{}", p.id, p.revision, fingerprint(p)?),
+            &p.revision,
+            p,
+        )?;
+    }
+    let index_id = format!("dossier-index-{}", fingerprint(index)?);
+    persistence::immutable(tx, RecordKind::Index, &index_id, &index.revision, index)?;
+    persistence::immutable(
+        tx,
+        RecordKind::Publication,
+        &publication.manifest.publication_id,
+        &publication.manifest.basis_hash,
+        publication,
+    )?;
+    tx.set("dossier_latest", &publication.manifest.publication_id)?;
+    prune(tx, index, publication, Some(&index_id))
+}
+/// Only the latest report is kept: every older publication, the evidence
+/// rows and findings only it held, and older evidence indexes are deleted in
+/// the transaction that saves (or confirms) the latest one, so a crash leaves
+/// either the old set or the new one. Their files are removed after commit.
+fn prune(
+    tx: &crate::store::WriteSession<'_>,
+    index: &EvidenceIndex,
+    publication: &Publication,
+    index_id: Option<&str>,
+) -> Result<()> {
+    let delete = |kind: RecordKind, keep: &BTreeSet<String>| -> Result<()> {
+        let ids = {
+            let mut rows = tx.prepare("SELECT id FROM derived_plans WHERE kind=?")?;
+            rows.query_map([kind.as_str()], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in ids.into_iter().filter(|id| !keep.contains(id)) {
+            tx.execute(
+                "DELETE FROM derived_plans WHERE kind=? AND id=?",
+                rusqlite::params![kind.as_str(), id],
+            )?;
+        }
+        Ok(())
+    };
+    delete(
+        RecordKind::Publication,
+        &BTreeSet::from([publication.manifest.publication_id.clone()]),
+    )?;
+    delete(
+        RecordKind::Evidence,
+        &index.evidence.keys().cloned().collect(),
+    )?;
+    let findings = publication
+        .dossier
+        .predictions
+        .iter()
+        .map(|p| Ok(format!("{}@{}@{}", p.id, p.revision, fingerprint(p)?)))
+        .collect::<Result<BTreeSet<_>>>()?;
+    delete(RecordKind::Prediction, &findings)?;
+    // Indexes are never read back. Without the current one's id (an
+    // unchanged report is not saved again), the newest saved index stays.
+    match index_id {
+        Some(id) => tx.execute(
+            "DELETE FROM derived_plans WHERE kind=?1 AND id<>?2",
+            rusqlite::params![RecordKind::Index.as_str(), id],
+        )?,
+        None => tx.execute(
+            "DELETE FROM derived_plans WHERE kind=?1 AND rowid<>(SELECT max(rowid) FROM derived_plans WHERE kind=?1)",
+            [RecordKind::Index.as_str()],
+        )?,
+    };
+    Ok(())
+}
+/// Times of the steps of one export, saved to runtime_ledger (phase
+/// `dossier-export`) in the transaction that saves the report.
+#[derive(Default)]
+struct Steps(Vec<(&'static str, i64, i64, bool)>);
+impl Steps {
+    fn time<T>(&mut self, step: &'static str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let (started, clock) = (now_ms(), std::time::Instant::now());
+        let result = f();
+        self.0.push((
+            step,
+            started,
+            clock.elapsed().as_millis() as i64,
+            result.is_ok(),
+        ));
+        result
+    }
+    fn save(&mut self, tx: &crate::store::WriteSession<'_>) -> Result<()> {
+        for (step, started, elapsed, ok) in self.0.drain(..) {
+            ledger_row(tx, "dossier-export", step, started, elapsed, ok)?;
+        }
+        Ok(())
+    }
+}
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+fn ledger_row(
+    tx: &crate::store::WriteSession<'_>,
+    phase: &str,
+    step: &str,
+    started: i64,
+    elapsed: i64,
+    ok: bool,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO runtime_ledger(phase,started_ms,elapsed_ms,status,detail) VALUES(?,?,?,?,?)",
+        rusqlite::params![
+            phase,
+            started,
+            elapsed,
+            if ok { "complete" } else { "failed" },
+            step
+        ],
+    )?;
+    Ok(())
+}
+/// Runs one reconcile or export step and records its time in runtime_ledger
+/// (`phase`, with the step as detail), so a run's ledger shows where the time
+/// outside the model went. The row is written after the step; a step run
+/// where no write is possible (inside a read snapshot) is simply not recorded.
+pub(crate) fn timed<T>(
+    store: &Store,
+    phase: &str,
+    step: &str,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let (started, clock) = (now_ms(), std::time::Instant::now());
+    let result = f();
+    let elapsed = clock.elapsed().as_millis() as i64;
+    let before = store.memo_token().ok().flatten();
+    if store
+        .write(|tx| ledger_row(tx, phase, step, started, elapsed, result.is_ok()))
+        .is_ok()
+    {
+        carry_memo(before, store.memo_token().ok().flatten());
+    }
+    result
+}
+/// Deletes dossier files (`dossier-<hash>.json` and `.md`) that no saved
+/// publication lists, such as those left by an attempt that was not
+/// committed. The readable alias `dossier.md` is not one of them.
+fn remove_unreferenced_files(store: &Store) -> Result<()> {
+    // Only the two file names of each saved report are needed; decoding every
+    // saved report (tens of MB each) to read them took seconds per save.
+    let mut wanted = BTreeSet::new();
+    {
+        let snapshot = store.snapshot()?;
+        let mut rows = snapshot.prepare(
+            "SELECT json_extract(body,'$.manifest.snapshot_file'),json_extract(body,'$.manifest.reader_file') FROM derived_plans WHERE kind=?",
+        )?;
+        let names = rows.query_map([RecordKind::Publication.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for names in names {
+            let (snapshot_file, reader_file) = names?;
+            wanted.insert(snapshot_file);
+            wanted.insert(reader_file);
+        }
+    }
+    for entry in std::fs::read_dir(&store.root)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let saved_copy = name.strip_prefix("dossier-").is_some_and(|rest| {
+            let hash = rest.trim_end_matches(".json").trim_end_matches(".md");
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if saved_copy && !wanted.contains(&name) {
+            std::fs::remove_file(store.root.join(&name))?;
+        }
+    }
+    Ok(())
+}
+/// Rule and reader versions of this build that every saved report records.
+fn build_versions() -> [(&'static str, &'static str); 8] {
+    [
+        ("schema", SCHEMA_VERSION),
+        ("candidate", policy::CANDIDATES),
+        ("ranker", policy::RANKER),
+        ("wording", policy::WORDING),
+        ("reader", reader::VERSION),
+        ("scope", scope::VERSION),
+        ("animal_dossier", animal_domain::VERSION),
+        ("effort", policy::EFFORT),
+    ]
+}
+/// The versions a saved report records (its schema under "schema"), read
+/// without decoding the report. None when no such report is saved.
+fn saved_versions(store: &Store, id: &str) -> Result<Option<BTreeMap<String, String>>> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(Option<String>, Option<String>)> = store
+        .snapshot()?
+        .query_row(
+            "SELECT json_extract(body,'$.manifest.schema_version'),json(json_extract(body,'$.manifest.policy_versions')) FROM derived_plans WHERE id=? AND kind=?",
+            rusqlite::params![id, RecordKind::Publication.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(schema, policies)| {
+        let mut versions: BTreeMap<String, String> = policies
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if let Some(schema) = schema {
+            versions.insert("schema".into(), schema);
+        }
+        versions
+    }))
+}
+fn current_build(versions: &BTreeMap<String, String>) -> bool {
+    build_versions()
+        .iter()
+        .all(|(key, value)| versions.get(*key).map(String::as_str) == Some(*value))
 }
 pub fn load(store: &Store, id: Option<&str>) -> Result<Publication> {
     let _snapshot = store.snapshot()?;
@@ -754,7 +1085,21 @@ pub fn load(store: &Store, id: Option<&str>) -> Result<Publication> {
         .map(str::to_owned)
         .or(store.get("dossier_latest")?)
         .context("No saved dossier publication")?;
-    let saved: Publication = persistence::read(store, RecordKind::Publication, &id)?
+    // Only the latest report is kept, and only one this build made is read:
+    // an older one is refused whole instead of read in part.
+    let versions = saved_versions(store, &id)?.context(
+        "missing_saved_artifact: publication (only the latest report is kept; reopen the report)",
+    )?;
+    let outdated = || {
+        anyhow::anyhow!(
+            "other_version: this report was made by another version of Library Atlas; start a new run"
+        )
+    };
+    if !current_build(&versions) {
+        return Err(outdated());
+    }
+    let saved: Publication = persistence::read(store, RecordKind::Publication, &id)
+        .map_err(|_| outdated())?
         .context("missing_saved_artifact: publication")?;
     ensure!(
         saved.manifest.schema_version == SCHEMA_VERSION,

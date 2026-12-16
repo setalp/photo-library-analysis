@@ -11,7 +11,7 @@ fn script(path: &Path, source: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 #[test]
-fn a_crashed_model_leaves_untouched_images_queued_and_preserves_retry_allowance() {
+fn a_crashed_model_is_replaced_in_place_and_the_retry_allowance_is_kept() {
     let root = tempfile::tempdir().unwrap();
     let archive = root.path().join("input.zip");
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
@@ -65,7 +65,9 @@ for line in sys.stdin:
     fs::write(model.join("config.json"), "{}").unwrap();
     fs::write(model.join("weights.safetensors"), "fictional").unwrap();
     let first = visual::enrich(&store, &native, &inference, &model, 600, true, |_| {}).unwrap();
-    assert_eq!(first["successful"], 0);
+    // The crashed batch of four fails; the worker is replaced in place, the
+    // fifth photo succeeds and the one allowed repair retries a failed photo.
+    assert_eq!(first["successful"], 2);
     let (attempts, queued): (i64, i64) = store
         .snapshot()
         .unwrap()
@@ -75,7 +77,7 @@ for line in sys.stdin:
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((attempts, queued), (4, 1));
+    assert_eq!((attempts, queued), (6, 0));
     let typed_failures: i64 = store
         .snapshot()
         .unwrap()
@@ -90,6 +92,7 @@ for line in sys.stdin:
         "batch transport failures lost their category"
     );
     let resumed = visual::enrich(&store, &native, &inference, &model, 600, true, |_| {}).unwrap();
+    // The repair allowance was spent; resuming does not refresh it.
     assert_eq!(resumed["successful"], 2);
     let attempts: i64 = store
         .snapshot()

@@ -42,17 +42,3 @@ separate sampling misses from extraction errors. Record failures and unresolved
 cases. Repeated images help measure recovery and timing, but do not add
 independent accuracy samples. Acceptance cases used to guide fixes become
 development data for the next evaluation.
-
-## Report latency
-
-Run the opt-in synthetic benchmark in release mode:
-
-```sh
-cargo test --offline --locked --release --test report_performance -- --ignored --nocapture
-```
-
-The default uses 10,000 fictional metadata records, 300 observed photos, and 12
-named people. Set `ATLAS_BENCH_ASSETS=50000` for a larger inventory. It measures
-profile derivation, a participant correction, and publication; it excludes import
-and inference. Record machine details and aggregate timings locally. These
-numbers are not representative-library acceptance results.

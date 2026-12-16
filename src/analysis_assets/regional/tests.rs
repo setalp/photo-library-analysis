@@ -3,7 +3,18 @@ use super::*;
 use crate::{maps::*, model::digest};
 
 fn pack(root: &Path, id: &str, coverage: GeoBounds) -> maps::InstalledPack {
-    let source = root.join(format!("source-{id}"));
+    pack_custom(root, id, id, coverage, |_, _| {})
+}
+
+/// `label` names the staging folder, so one region can have several packs.
+fn pack_custom(
+    root: &Path,
+    label: &str,
+    id: &str,
+    coverage: GeoBounds,
+    edit: impl FnOnce(&Path, &mut PackManifest),
+) -> maps::InstalledPack {
+    let source = root.join(format!("source-{label}"));
     fs::create_dir_all(&source).unwrap();
     let feature = MapFeature {
         id: format!("fictional-{id}"),
@@ -57,6 +68,8 @@ fn pack(root: &Path, id: &str, coverage: GeoBounds) -> maps::InstalledPack {
         files,
         font_postscript_name: "Fictional".into(),
     };
+    let mut manifest = manifest;
+    edit(&source, &mut manifest);
     fs::write(
         source.join("manifest.json"),
         serde_json::to_vec(&manifest).unwrap(),
@@ -128,6 +141,7 @@ fn prepare_cached(root: &Path, spec: &adapter::RegionSpec) -> (Cached, u64) {
             elapsed_ms: 1,
             warnings: vec![],
         },
+        content: Some(content_version()),
     };
     let directory = root.join("RegionalMaps/receipts");
     fs::create_dir_all(&directory).unwrap();
@@ -651,4 +665,239 @@ fn insufficient_space_defers_without_dispatch_and_preserves_safety_reserve() {
     );
     assert!(saved.tasks[0].attempt.is_none());
     assert_eq!(saved.installed_bytes, plan.installed_bytes);
+}
+
+/// A fictional pack shaped like the regional producer's output for `spec`.
+fn producer_pack(root: &Path, label: &str, spec: &adapter::RegionSpec) -> maps::InstalledPack {
+    pack_custom(root, label, &spec.id, spec.coverage, |source, manifest| {
+        let provenance = serde_json::to_vec(&json!({
+            "schema_version": "atlas-pmtiles-tile-manifest-v1",
+            "region_id": spec.id,
+            "source": spec.source,
+            "coverage": spec.coverage,
+            "zoom": spec.zoom,
+            "metadata_sha256": "b".repeat(64),
+            "tiles": [],
+        }))
+        .unwrap();
+        fs::write(source.join("source-provenance.json"), &provenance).unwrap();
+        // Distinct fictional feature bytes give each label its own generation.
+        fs::write(source.join("label.txt"), label).unwrap();
+        let provenance_sha = sha256_file(&source.join("source-provenance.json")).unwrap();
+        manifest.producer = adapter::PRODUCER.into();
+        manifest.revision = spec.revision.clone();
+        manifest.sources[0].release = spec.source.dataset_version.clone();
+        manifest.sources[0].sha256 = provenance_sha.clone();
+        manifest.sources[0].url =
+            format!("urn:atlas:pmtiles-tile-manifest:sha256:{provenance_sha}");
+        for (path, role) in [
+            ("source-provenance.json", "license"),
+            ("label.txt", "license"),
+        ] {
+            manifest.files.push(PackFile {
+                path: path.into(),
+                role: role.into(),
+                sha256: sha256_file(&source.join(path)).unwrap(),
+                bytes: fs::metadata(source.join(path)).unwrap().len(),
+            });
+        }
+    })
+}
+
+#[test]
+fn progress_counts_only_real_reuse_and_fresh_regions_are_not_reused() {
+    let (root, store, plan) = fixture();
+    save(&store, None, &plan).unwrap();
+    let mut reported = vec![];
+    let context = RunContext {
+        state: STATE,
+        origin: "regional_preparation",
+        base: store.get_json(REGIONAL_BASE).unwrap().unwrap(),
+    };
+    let result = run_context_with_space(
+        &store,
+        &context,
+        &AtomicBool::new(false),
+        |p| reported.push(p.reused),
+        |root, task, _, _, _, committed| {
+            let (cached, size) = prepare_cached(root, &task.spec);
+            *committed = size;
+            Ok((cached, size))
+        },
+        |_| Ok(u64::MAX),
+    )
+    .unwrap();
+    assert_eq!(result["completed_regions"], 1);
+    assert_eq!(result["reused_regions"], 0);
+    // The fresh region was announced before it ran, with nothing reused.
+    assert_eq!(reported, vec![0]);
+    let saved = decode_plan(&store.get(STATE).unwrap().unwrap()).unwrap();
+    assert!(!saved.tasks[0].reused);
+    drop(root);
+}
+
+#[test]
+fn a_second_run_reuses_the_shared_receipt_without_downloading() {
+    let (root, store, plan) = fixture();
+    prepare_cached(root.path(), &plan.tasks[0].spec);
+    save(&store, None, &plan).unwrap();
+    let result = run_with(&store, &AtomicBool::new(false), |_| {}, no_work).unwrap();
+    assert_eq!(result["reused_regions"], 1);
+    assert_eq!(result["charged_transfer_bytes"], 0);
+}
+
+#[test]
+fn receipts_survive_budget_policy_changes_but_not_content_changes() {
+    let (root, _store, plan) = fixture();
+    let spec = &plan.tasks[0].spec;
+    let (mut saved, _) = prepare_cached(root.path(), spec);
+    let path = receipt_path(root.path(), &identity(spec).unwrap());
+    let deadline = || Instant::now() + Duration::from_secs(30);
+    let no = AtomicBool::new(false);
+    // A receipt written under the earlier budget policy stays valid.
+    saved.policy = LEGACY_POLICY.into();
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(
+        cached(root.path(), spec, deadline(), &no)
+            .unwrap()
+            .is_some()
+    );
+    // An unmarked receipt from the build that had the current converter too.
+    saved.policy = UNMARKED_CURRENT_POLICY.into();
+    saved.content = None;
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(
+        cached(root.path(), spec, deadline(), &no)
+            .unwrap()
+            .is_some()
+    );
+    // A different converter revision means different pack bytes: rebuild.
+    saved.content = Some("fictional-older-converter".into());
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(cached(root.path(), spec, deadline(), &no).is_err());
+}
+
+#[test]
+fn an_installed_pack_without_receipt_is_adopted_once_verified() {
+    let (root, store, plan) = fixture();
+    let spec = plan.tasks[0].spec.clone();
+    let installed = producer_pack(root.path(), "springfield-a", &spec);
+    save(&store, None, &plan).unwrap();
+    let result = run_with(&store, &AtomicBool::new(false), |_| {}, no_work).unwrap();
+    assert_eq!(result["reused_regions"], 1, "{result}");
+    assert_eq!(result["charged_transfer_bytes"], 0);
+    let saved = decode_plan(&store.get(STATE).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        saved.tasks[0].generation.as_ref().unwrap().manifest_sha256,
+        installed.manifest_hash
+    );
+    // The adoption wrote a receipt, so the next run takes the fast path.
+    let receipt: Cached =
+        super::super::read_json(&receipt_path(root.path(), &identity(&spec).unwrap())).unwrap();
+    assert_eq!(receipt.generation.manifest_sha256, installed.manifest_hash);
+    assert!(receipt.current_content());
+}
+
+#[test]
+fn receiptless_packs_are_not_guessed_between_generations_or_other_inputs() {
+    let (root, _store, plan) = fixture();
+    let spec = plan.tasks[0].spec.clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let no = AtomicBool::new(false);
+    // A pack for the same region from another source release is not reused.
+    let mut other = spec.clone();
+    other.source.dataset_version = "fictional-other-release".into();
+    producer_pack(root.path(), "springfield-old-release", &other);
+    assert!(cached(root.path(), &spec, deadline, &no).unwrap().is_none());
+    // Two candidate generations for one region: nothing is guessed.
+    producer_pack(root.path(), "springfield-a", &spec);
+    producer_pack(root.path(), "springfield-b", &spec);
+    assert!(cached(root.path(), &spec, deadline, &no).unwrap().is_none());
+    assert!(!receipt_path(root.path(), &identity(&spec).unwrap()).exists());
+}
+
+#[test]
+fn only_unreferenced_superseded_regional_generations_are_pruned() {
+    let (root, _store, plan) = fixture();
+    let spec = plan.tasks[0].spec.clone();
+    let packs_root = root.path().join("MapPacks");
+    let base = installed_packs(&packs_root).unwrap().remove(0);
+    fs::write(
+        packs_root.join("defaults.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": "analysis-default-map-seeds-1",
+            "manifests": [base.manifest_hash],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let old = producer_pack(root.path(), "springfield-old", &spec);
+    let current = producer_pack(root.path(), "springfield-current", &spec);
+    // A lone unreferenced region (no referenced sibling) is kept.
+    let lone_spec = adapter::grid_region(1, 1).unwrap();
+    let lone = producer_pack(root.path(), "shelbyville", &lone_spec);
+    // An imported pack from another producer is never touched.
+    let imported = pack(
+        root.path(),
+        "imported-springfield",
+        GeoBounds {
+            west: 1.,
+            south: 1.,
+            east: 2.,
+            north: 2.,
+        },
+    );
+    // Nothing references the current generation yet: nothing is superseded.
+    assert!(prune_superseded_packs(root.path()).unwrap().is_empty());
+    // Once a receipt pins the current generation, the old one goes.
+    let receipt = Cached {
+        policy: POLICY.into(),
+        spec_hash: identity(&spec).unwrap(),
+        receipt: adapter::PreparationReceipt {
+            schema_version: "atlas-regional-preparation-v1".into(),
+            region_id: spec.id.clone(),
+            pack_directory: current.directory.clone(),
+            pack_manifest_sha256: current.manifest_hash.clone(),
+            source_receipt_sha256: digest(b"fictional"),
+            tile_count: 0,
+            feature_counts: BTreeMap::new(),
+            transferred_bytes: 0,
+            reused_bytes: 0,
+            elapsed_ms: 0,
+            warnings: vec![],
+        },
+        generation: selection::Generation {
+            manifest_sha256: current.manifest_hash.clone(),
+            index_sha256: current.index_sha256.clone(),
+        },
+        content: Some(content_version()),
+    };
+    fs::create_dir_all(root.path().join("RegionalMaps/receipts")).unwrap();
+    fs::write(
+        receipt_path(root.path(), &receipt.spec_hash),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    // A pack in use is skipped rather than removed.
+    let lease = old.lease().unwrap();
+    assert!(prune_superseded_packs(root.path()).unwrap().is_empty());
+    drop(lease);
+    assert_eq!(
+        prune_superseded_packs(root.path()).unwrap(),
+        vec![old.manifest_hash.clone()]
+    );
+    let left: std::collections::BTreeSet<_> = installed_packs(&packs_root)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.manifest_hash)
+        .collect();
+    for kept in [&base, &current, &lone, &imported] {
+        assert!(left.contains(&kept.manifest_hash));
+    }
+    assert!(!left.contains(&old.manifest_hash));
+    // An unreadable receipt stops the cleanup: a reference could be missed.
+    let again = producer_pack(root.path(), "springfield-again", &spec);
+    fs::write(root.path().join("RegionalMaps/receipts/broken.json"), b"{").unwrap();
+    assert!(prune_superseded_packs(root.path()).is_err());
+    assert!(again.directory.is_dir());
 }

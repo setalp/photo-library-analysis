@@ -23,10 +23,26 @@ pub fn run_confirming_fixture_review(
             archives: &[],
             ..options
         };
+        mark_owner(store);
         pipeline::run(store, resume, true, None, progress)
     } else {
         Ok(result)
     }
+}
+
+/// Continue needs exactly one person marked "This is me" when the review
+/// shows anyone: mark the largest group unless the test already chose someone.
+pub fn mark_owner(store: &Store) {
+    let people = library_atlas::scouting::people(store).unwrap();
+    if people.iter().any(|p| p.owner) {
+        return;
+    }
+    // With no people found there is no one to mark, and Continue allows that.
+    let Some(person) = people.first() else {
+        return;
+    };
+    library_atlas::scouting::feedback(store, "owner", serde_json::json!({"person":person.id}))
+        .unwrap();
 }
 
 pub fn fixture(
@@ -209,6 +225,9 @@ class _Multistage:
     self.pending=(request,list(request['stages']),{});continue
    return line
 _multistage=_Multistage()
+def _shows_person(request):
+ try:return int(open(request['path']).read().split()[-1]) in (1,3)
+ except Exception:return True
 def _print(*args,**kwargs):
  if args and isinstance(args[0],str):
   try:body=_j.loads(args[0])
@@ -219,7 +238,12 @@ def _print(*args,**kwargs):
    if _multistage.current is not None:
     stage=_multistage.current;_multistage.current=None
     if 'error' in body:_multistage.pending[2][stage]={'status':'failed','error':body['error'],**({'error_domain':body['error_domain']} if 'error_domain' in body else {})}
-    else:_multistage.pending[2][stage]={'status':'complete','schema_version':stage+'-1','payload':{stage:body.get(stage,[])}}
+    else:
+     found=body.get(stage,[])
+     # A few fixture images show one fictional person, so the review has someone
+     # to mark "This is me" without that person's photos filling the sample.
+     if stage=='faces' and not found and _shows_person(_multistage.pending[0]):found=[{'box':[0.4,0.1,0.2,0.3],'embedding':[1.0]+[0.0]*127,'thumbnail':'','detection_confidence':1.0}]
+     _multistage.pending[2][stage]={'status':'complete','schema_version':stage+'-1','payload':{stage:found}}
     return
  return _real_print(*args,**kwargs)
 _b.print=_print

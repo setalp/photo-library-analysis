@@ -49,7 +49,6 @@ pub fn subjects(feature: &EvidenceFeature) -> Vec<&SubjectRef> {
 }
 
 struct AnimalIdentity {
-    subject: SubjectRef,
     members: BTreeSet<String>,
 }
 #[derive(Default)]
@@ -74,12 +73,6 @@ fn named_animals(store: &Store, index: &EvidenceIndex) -> Result<NamedAnimals> {
             (
                 d.id.clone(),
                 AnimalIdentity {
-                    subject: SubjectRef {
-                        kind: SubjectKind::Animal,
-                        id: d.id.clone(),
-                        generation: d.generation.clone(),
-                        membership_revision: None,
-                    },
                     members: BTreeSet::from([d.id.clone()]),
                 },
             )
@@ -102,12 +95,6 @@ fn named_animals(store: &Store, index: &EvidenceIndex) -> Result<NamedAnimals> {
         catalog.insert(
             group.id.clone(),
             AnimalIdentity {
-                subject: SubjectRef {
-                    kind: SubjectKind::Animal,
-                    id: group.id.clone(),
-                    generation: group.generation.clone(),
-                    membership_revision: Some(group.membership_revision.clone()),
-                },
                 members: group.members.clone(),
             },
         );
@@ -154,29 +141,9 @@ fn named_animals(store: &Store, index: &EvidenceIndex) -> Result<NamedAnimals> {
                 .iter()
                 .flat_map(|group| group.members.iter().cloned()),
         );
-        catalog.insert(
-            id.clone(),
-            AnimalIdentity {
-                subject: SubjectRef {
-                    kind: SubjectKind::Animal,
-                    id: id.clone(),
-                    generation: generation.into(),
-                    membership_revision: None,
-                },
-                members,
-            },
-        );
+        catalog.insert(id.clone(), AnimalIdentity { members });
         if let Some(label) = edited.label {
             labels.insert(id, label);
-        }
-    }
-    for (subject, label) in review::declared_names(store)? {
-        if subject.kind == SubjectKind::Animal
-            && catalog
-                .get(&subject.id)
-                .is_some_and(|identity| identity.subject.semantic_key() == subject.semantic_key())
-        {
-            labels.insert(subject.id, label);
         }
     }
     labels.retain(|id, label| !label.trim().is_empty() && catalog.contains_key(id));
@@ -295,13 +262,7 @@ pub fn configure(store: &Store, index: &mut EvidenceIndex, _animals: &[AnimalCar
         .map(|e| e.subject.clone())
         .collect();
     let owner = (owners.len() == 1).then(|| owners[0].clone());
-    let mut named = review::named_entities(store, index)?;
-    named.retain(|id| {
-        index
-            .entities
-            .get(id)
-            .is_some_and(|e| e.subject.kind != SubjectKind::Animal)
-    });
+    let mut named = BTreeSet::new();
     let people = scouting::people(store)?;
     let mut names = BTreeSet::new();
     for person in &people {

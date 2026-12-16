@@ -87,8 +87,9 @@ python3 tests/native/check_release.py \
 
 The harness relocates the app, checks single/batch greedy token parity and cache
 mechanics, then exercises a fictional run with stop/resume. It covers unequal
-prompt lengths, early row completion, cache wraparound, separate decoding groups,
-and independent image prefills. For focused inference checks:
+prompt lengths, early row completion, cache wraparound, rows that finish before
+the next row's position, independent image prefills, and shared-prefix caching
+and grammar fast-forward against full prefill and one-token decoding. For focused inference checks:
 
 ```sh
 python3 tests/native/check_batching.py --worker .local/bin/AtlasInference --cache-only
@@ -109,7 +110,9 @@ The release harness requires a terminal `complete` state: a saved
 report with analysis gaps is recorded as a failed acceptance result. Use
 `--output PATH` to preserve its measurements and fictional job diagnostics.
 It exercises the desktop's people/pets checkpoint, including zero-GPS regional
-preparation and no source inference before Continue. Current
+preparation and no source inference before Continue. When the face scan finds
+no face (`pilot-status` reports `no_faces_found`), it continues with no owner
+and expects a report that says so. Current
 artifacts, measured checks and unmet empirical gates are recorded in
 [predictive release readiness](predictive-release-readiness.md).
 
@@ -137,8 +140,8 @@ analysis on a newer Apple Silicon Mac.
    appears before full image/text analysis. Name/merge people and pets, mark yourself,
    or leave groups unnamed; Continue once. Verify analysis then runs automatically,
    and open its saved dossier. Stop/resume and verify completed work is retained.
-   Check labeled early/measured image estimates and feedback waiting. Exercise later
-   optional corrections separately.
+   Check labeled early/measured image estimates and feedback waiting. Verify that
+   people and pet edits after Continue are refused.
    Test an external-volume ZIP when available.
 5. Disconnect the network after regional preparation and repeat analysis. Bundled
    workers and prepared resources must work without developer directories.

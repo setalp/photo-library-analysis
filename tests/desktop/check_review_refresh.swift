@@ -58,6 +58,9 @@ else:print('{}')
         try FileManager.default.setAttributes([.posixPermissions:0o755],ofItemAtPath:engine.path)
         let model=AtlasModel(resources:root,loadArguments:false)
         model.workspace=root
+        // People can be edited only while the run waits at the review.
+        precondition(!model.canReviewPeople)
+        model.pilotState = .awaitingFaceReview
         model.analysisActive=true
         model.busy=true
         var publications=0

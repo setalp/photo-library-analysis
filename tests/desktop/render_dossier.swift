@@ -71,8 +71,7 @@ private actor FixtureClient: EngineCalling {
         let view = NSHostingView(
             rootView: DossierReportWindow(
                 workspace: URL(fileURLWithPath: "/fictional/layout"), client: client,
-                resources: EngineResources(root: URL(fileURLWithPath: "/fictional/resources")),
-                modelDirectory: nil, analysisAssets: AnalysisAssetSetup(client: client)
+                resources: EngineResources(root: URL(fileURLWithPath: "/fictional/resources"))
             ).background(Color.white).environment(\.colorScheme, .light))
         window.contentView = view
         window.orderBack(nil)

@@ -54,10 +54,18 @@ struct Request: Decodable {
     let crop: [Double]?
     /// Optional outlined, labelled regions drawn on the image before any crop.
     let marks: [ImageMark]?
+    /// Optional instructions shared by many requests. They are placed before
+    /// the image and the request-specific prompt so their prefill is cached.
+    let prefix: String?
+    /// Evaluation switches; both default to on.
+    let prefixCache: Bool?
+    let fastForward: Bool?
     enum CodingKeys: String, CodingKey {
-        case id, prompt, image, schema, reasoning, crop, marks
+        case id, prompt, image, schema, reasoning, crop, marks, prefix
         case maxTokens = "max_tokens"
         case traceTokens = "trace_tokens"
+        case prefixCache = "prefix_cache"
+        case fastForward = "fast_forward"
     }
     var fullPrompt: String {
         // Fields are listed in `required` order: the grammar makes the model
@@ -195,6 +203,9 @@ func emit(_ object: [String: Any]) throws {
                     "reasoning_template_sha256": templateDigest,
                     "image_crop": true,
                     "image_marks": true,
+                    "prompt_prefix": true,
+                    "prefix_cache_entries": PrefixStore.maximumEntries,
+                    "grammar_fast_forward": true,
                 ])
                 while let line = readLine() {
                     var requestID = "unknown"

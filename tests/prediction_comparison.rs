@@ -71,7 +71,6 @@ fn index(rows: Vec<EvidenceRecord>) -> EvidenceIndex {
     EvidenceIndex {
         scope: None,
         appearances: Default::default(),
-        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: "fixture".into(),
         entities: BTreeMap::new(),
@@ -427,7 +426,7 @@ fn successful_worker_uses_current_model_caps_and_reuses_unchanged_success() {
 }
 
 #[test]
-fn partially_cached_refinement_dispatches_only_the_new_question_across_policies() {
+fn partially_cached_comparison_dispatches_only_the_new_question() {
     let h = Harness::new("success");
     let mut index = index(contested("existing"));
     let mut initial = predictions(&mut index, &h.model_pin);
@@ -451,46 +450,21 @@ fn partially_cached_refinement_dispatches_only_the_new_question_across_policies(
     index.evidence.insert(rival.id.clone(), rival);
     let mut current = predictions(&mut index, &h.model_pin);
     assert_eq!(current.len(), 2);
-    let version = format!("{}{}", jobs::COMPARISON_PASS_PREFIX, "e".repeat(64));
-    h.store
-        .write(|tx| jobs::freeze_comparison_pass(tx, &version, &BTreeSet::new()))
-        .unwrap();
-    let status = comparison::compare_under_policy_with_resolver(
-        &h.store,
-        &index,
-        &mut current,
-        &h.worker,
-        &h.model,
-        |_| {},
-        |_, dependency| Ok(Some(dependency.revision.clone())),
-        &version,
-    )
-    .unwrap();
+    let status = h.compare(&index, &mut current);
     assert_eq!(status.reused, 1);
     assert_eq!(status.completed, 1);
     assert_eq!(status.failed, 0);
     assert_eq!(status.fallback, 0);
-    assert_eq!(
-        h.jobs().len(),
-        2,
-        "No duplicate job under the new allowance"
-    );
+    assert_eq!(h.jobs().len(), 2, "No duplicate job for the saved question");
     assert_eq!(
         jobs::load(&h.store, &original_job.id).unwrap().unwrap(),
         original_job
     );
-    assert_eq!(jobs::ledger(&h.store).unwrap().unwrap(), original_ledger);
-    let named = jobs::ledger_for_policy(&h.store, &version)
-        .unwrap()
-        .unwrap();
-    assert_eq!(named.comparison_jobs.len(), 1);
-    let new_job = h
-        .jobs()
-        .into_iter()
-        .find(|job| job.input.policy_version == version)
-        .unwrap();
-    assert_eq!(named.text_charged_ms, new_job.attempts[0].charged_ms);
-    assert_eq!(named.followup_charged_ms, 0);
+    let ledger = jobs::ledger(&h.store).unwrap().unwrap();
+    assert_eq!(
+        ledger.comparison_jobs.len(),
+        original_ledger.comparison_jobs.len() + 1
+    );
     assert_eq!(
         h.logs()
             .iter()
@@ -504,27 +478,11 @@ fn partially_cached_refinement_dispatches_only_the_new_question_across_policies(
     );
 
     let logs = h.logs();
-    let again = comparison::compare_under_policy_with_resolver(
-        &h.store,
-        &index,
-        &mut current,
-        &h.worker,
-        &h.model,
-        |_| {},
-        |_, dependency| Ok(Some(dependency.revision.clone())),
-        &version,
-    )
-    .unwrap();
+    let again = h.compare(&index, &mut current);
     assert_eq!(again.reused, 2);
     assert_eq!(again.completed, 0);
     assert_eq!(h.logs(), logs);
-    assert_eq!(
-        jobs::ledger_for_policy(&h.store, &version)
-            .unwrap()
-            .unwrap(),
-        named
-    );
-    assert_eq!(jobs::ledger(&h.store).unwrap().unwrap(), original_ledger);
+    assert_eq!(jobs::ledger(&h.store).unwrap().unwrap(), ledger);
 }
 
 #[test]

@@ -354,6 +354,13 @@ impl Worker {
     }
 
     fn request_with_timeout(&mut self, value: &Value, timeout: Duration) -> Result<Value> {
+        let inlined;
+        let value = if self.prompt_prefix() {
+            value
+        } else {
+            inlined = inline_prefix(value);
+            &inlined
+        };
         self.validate_request_capabilities(value)?;
         let deadline = Deadline::new(timeout);
         let result = self
@@ -411,6 +418,11 @@ impl Worker {
             .any(|p| p == profile)
             .then(|| json!({"profile":profile,"max_tokens":max_tokens,"template_sha256":template}))
     }
+    /// Whether the worker places a request's shared `prefix` before its image
+    /// and caches that prefix's prefill across requests.
+    pub(crate) fn prompt_prefix(&self) -> bool {
+        self.ready["prompt_prefix"] == true
+    }
     pub fn is_alive(&mut self) -> Result<bool> {
         Ok(self.healthy && self.child.try_wait()?.is_none())
     }
@@ -432,6 +444,28 @@ impl Worker {
         self.transport.take();
         let _ = self.child.wait();
     }
+}
+
+/// For a worker without `prompt_prefix`, joins each request's shared `prefix`
+/// back onto its prompt: the same text, in the original image-first layout.
+fn inline_prefix(value: &Value) -> Value {
+    fn inline(request: &mut Value) {
+        if let Some(Value::String(prefix)) =
+            request.as_object_mut().and_then(|r| r.remove("prefix"))
+        {
+            let prompt = request["prompt"].as_str().unwrap_or_default();
+            request["prompt"] = Value::String(format!("{prefix}\n{prompt}"));
+        }
+    }
+    let mut value = value.clone();
+    for envelope in ["batch", "measure"] {
+        if let Some(rows) = value.get_mut(envelope).and_then(Value::as_array_mut) {
+            rows.iter_mut().for_each(inline);
+            return value;
+        }
+    }
+    inline(&mut value);
+    value
 }
 
 impl Drop for Worker {

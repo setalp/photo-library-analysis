@@ -30,3 +30,16 @@ impl FixtureStore for Store {
         Ok(changed)
     }
 }
+
+/// Marks a source excluded (or restores it), as a participant exclusion
+/// would: the engine reads exclusions but has no command that writes them.
+#[allow(dead_code)] // Not every integration binary excludes sources.
+pub fn exclude(store: &Store, asset: &str, active: bool) {
+    store
+        .seed(
+            "INSERT INTO exclusions(asset,active,reason) VALUES(?,?,'fixture') \
+             ON CONFLICT(asset) DO UPDATE SET active=excluded.active",
+            rusqlite::params![asset, active],
+        )
+        .unwrap();
+}

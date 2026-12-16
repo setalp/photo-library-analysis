@@ -79,7 +79,9 @@ pub fn run(
         store.write(|tx| tx.set("dossier_animal_preparation_error", &format!("{error:#}")))?;
     }
     let mut enrichment_status = if components.enrichment {
-        enrichment::run(store, inference, model, &mut progress)?
+        step(store, "enrichment", || {
+            enrichment::run(store, inference, model, &mut progress)
+        })?
     } else {
         Default::default()
     };
@@ -96,33 +98,45 @@ pub fn run(
     // A short left/right question on crops of the owner with each named person.
     // Its guesses lead the relationship rows; saved answers are reused.
     let pair_scenes = if components.comparison {
-        let index = publication::derive(store)?.0;
-        super::pair_scene::run(store, &index, inference, model, &mut progress)
+        let index = step(store, "derive", || publication::derive(store))?.0;
+        step(store, "pair-scenes", || {
+            Ok(super::pair_scene::run(
+                store,
+                &index,
+                inference,
+                model,
+                &mut progress,
+            ))
+        })?
     } else {
         json!({"state":"skipped"})
     };
     // Both results own full source metadata. End their scopes before another
     // derive/model operation; last use alone does not release their allocations.
     let mut comparisons = {
-        let (index, mut dossier) = publication::derive(store)?;
+        let (index, mut dossier) = step(store, "derive", || publication::derive(store))?;
         if components.comparison {
-            comparison::compare(
-                store,
-                &index,
-                &mut dossier.predictions,
-                inference,
-                model,
-                &mut progress,
-            )?
+            step(store, "comparison", || {
+                comparison::compare(
+                    store,
+                    &index,
+                    &mut dossier.predictions,
+                    inference,
+                    model,
+                    &mut progress,
+                )
+            })?
         } else {
             Default::default()
         }
     };
-    publication::export(store)?;
+    step(store, "export", || publication::export(store))?;
     let mut passes = vec![
         json!({"enrichment":enrichment_status,"relationship_scenes":relationship_scenes,"pair_scenes":pair_scenes,"comparison":comparisons}),
     ];
-    let initial_basis = publication::derive(store)?.1.basis_hash;
+    let initial_basis = step(store, "derive", || publication::derive(store))?
+        .1
+        .basis_hash;
     jobs::checkpoint(store, "initial-publication", &initial_basis, true, None)?;
     progress(Progress {
         stage: "Preparing saved dossier".into(),
@@ -142,19 +156,41 @@ pub fn run(
             break;
         }
         let selected = {
-            let (index, dossier) = publication::derive(store)?;
-            discovery::select(store, &index, &dossier.predictions)?
+            let (index, dossier) = step(store, "derive", || publication::derive(store))?;
+            step(store, "discovery-select", || {
+                discovery::select(store, &index, &dossier.predictions)
+            })?
         };
         let Some(mut tranche) = selected else {
             discovery_finished = true;
             break;
         };
-        if let Err(error) =
+        if let Err(error) = step(store, "discovery-photos", || {
             discovery::run_tranche(store, &mut tranche, native, inference, model, &mut progress)
-        {
+        }) {
             followup = ProviderState::Unavailable {
                 reason: format!("{error:#}"),
             };
+            break;
+        }
+        // A round that analysed no photo has nothing new to reconcile, and
+        // the next selection would face the same evidence: close the round
+        // and end discovery instead of repeating the text and photo passes.
+        if tranche
+            .tranche
+            .sources
+            .iter()
+            .all(|source| tranche.failures.contains_key(source))
+        {
+            let basis = step(store, "derive", || publication::derive(store))?
+                .1
+                .basis_hash;
+            jobs::checkpoint(store, &tranche.id, &basis, true, Some(false))?;
+            followup = ProviderState::Partial {
+                version: "question-discovery-v1".into(),
+                reason: "No follow-up photo could be analysed; discovery ended".into(),
+            };
+            discovery_finished = true;
             break;
         }
         if components.animal_identity
@@ -163,7 +199,9 @@ pub fn run(
             store.write(|tx| tx.set("dossier_animal_preparation_error", &format!("{error:#}")))?;
         }
         enrichment_status = if components.enrichment {
-            enrichment::run(store, inference, model, &mut progress)?
+            step(store, "enrichment", || {
+                enrichment::run(store, inference, model, &mut progress)
+            })?
         } else {
             Default::default()
         };
@@ -178,23 +216,27 @@ pub fn run(
             true,
             &mut progress,
         )?;
-        let (index, mut updated) = publication::derive(store)?;
+        let (index, mut updated) = step(store, "derive", || publication::derive(store))?;
         comparisons = if components.comparison {
-            comparison::compare(
-                store,
-                &index,
-                &mut updated.predictions,
-                inference,
-                model,
-                &mut progress,
-            )?
+            step(store, "comparison", || {
+                comparison::compare(
+                    store,
+                    &index,
+                    &mut updated.predictions,
+                    inference,
+                    model,
+                    &mut progress,
+                )
+            })?
         } else {
             Default::default()
         };
         drop(updated);
         passes.push(json!({"enrichment":enrichment_status,"relationship_scenes":relationship_scenes,"comparison":comparisons}));
-        publication::export(store)?;
-        let current_basis = publication::derive(store)?.1.basis_hash;
+        step(store, "export", || publication::export(store))?;
+        let current_basis = step(store, "derive", || publication::derive(store))?
+            .1
+            .basis_hash;
         let gain =
             !discovery::independent_signals(store, &index)?.is_subset(&tranche.independent_before);
         drop(index);
@@ -222,7 +264,9 @@ pub fn run(
     // text. An unavailable active tranche retains its reserve for restoration.
     if discovery_finished {
         enrichment_status = if components.enrichment {
-            enrichment::run(store, inference, model, &mut progress)?
+            step(store, "enrichment", || {
+                enrichment::run(store, inference, model, &mut progress)
+            })?
         } else {
             Default::default()
         };
@@ -236,16 +280,18 @@ pub fn run(
             true,
             &mut progress,
         )?;
-        let (index, mut dossier) = publication::derive(store)?;
+        let (index, mut dossier) = step(store, "derive", || publication::derive(store))?;
         comparisons = if components.comparison {
-            comparison::compare(
-                store,
-                &index,
-                &mut dossier.predictions,
-                inference,
-                model,
-                &mut progress,
-            )?
+            step(store, "comparison", || {
+                comparison::compare(
+                    store,
+                    &index,
+                    &mut dossier.predictions,
+                    inference,
+                    model,
+                    &mut progress,
+                )
+            })?
         } else {
             Default::default()
         };
@@ -279,27 +325,44 @@ pub fn run(
             failed: 0,
             elapsed_seconds: 0.0,
         });
-        let dossier = publication::derive(store)?.1;
-        super::narrative::run(store, &dossier, inference, model)
+        // The profile is written from lines that name places. Name them from
+        // the offline map first, as export would, so the saved profile still
+        // matches the report export writes. A failure is recorded by export.
+        let _ = step(store, "maps-plan", || plan_available_maps(store));
+        let dossier = step(store, "derive", || publication::derive(store))?.1;
+        step(store, "narrative", || {
+            Ok(super::narrative::run(store, &dossier, inference, model))
+        })?
     } else {
         json!({"state":"skipped"})
     };
+    let wrote_narrative = matches!(narrative["state"].as_str(), Some("written" | "reused"));
     // Reported on the final pass; never a pass of its own.
     if let Some(last) = passes.last_mut() {
         last["narrative"] = narrative;
     }
-    let mut publication = publication::export(store)?;
+    let mut publication = step(store, "export", || publication::export(store))?;
     // Map work has an independent cumulative allowance and can never block
     // publication of text conclusions. Its CLI writes publication checkpoints.
-    if let Err(error) = prepare_available_maps(store) {
+    if let Err(error) = step(store, "maps", || prepare_available_maps(store)) {
         store.write(|tx| tx.set("dossier_map_preparation_error", &format!("{error:#}")))?;
+    }
+    if wrote_narrative
+        && let Some(rewritten) = step(store, "narrative", || {
+            narrative_after_maps(store, inference, model)
+        })?
+    {
+        if let Some(last) = passes.last_mut() {
+            last["narrative_after_maps"] = rewritten;
+        }
+        publication = step(store, "export", || publication::export(store))?;
     }
     if let Some(id) = store.get("dossier_latest")? {
         publication["publication_id"] = json!(id);
     }
     let refresh_needed = publication["state"] == "refresh_needed";
     let (current_input_revision, current_basis_hash) = {
-        let current = publication::derive(store)?.1;
+        let current = step(store, "derive", || publication::derive(store))?.1;
         (current.input_revision, current.basis_hash)
     };
     let state = if comparisons.fallback > 0
@@ -357,6 +420,17 @@ pub fn run(
         json!({"state":state,"planned_packets":planned,"successful_packets":success,"stale":false,"plan":plan}),
     )
 }
+/// Runs one reconcile step and records its time in runtime_ledger (phase
+/// `dossier-reconcile`), so a run shows where the time outside the model went.
+fn step<T>(store: &Store, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    publication::timed(store, "dossier-reconcile", name, f)
+}
+/// Whether the focused relationship-photo observation runs. Measured on a
+/// real run, it added person descriptions but changed no role or row: pair
+/// scenes and library statistics decide roles. Off, it also stops spending
+/// the follow-up allowance and marking runs incomplete when its time ran out.
+const RELATIONSHIP_SCENES: bool = false;
+
 fn observe_relationship_scenes(
     store: &Store,
     inference: &Path,
@@ -365,7 +439,7 @@ fn observe_relationship_scenes(
     followup: bool,
     progress: &mut impl FnMut(Progress),
 ) -> Result<Value> {
-    if !enabled {
+    if !enabled || !RELATIONSHIP_SCENES {
         return Ok(Value::Null);
     }
     // Selection's full source index is dropped before dispatch; the observer
@@ -389,6 +463,33 @@ fn observe_relationship_scenes(
         progress,
     )?)?)
 }
+/// Place names can still change during map work (a pack prepared late, or
+/// "Retry map" after the report). A profile written for the old names is
+/// then written again for the renamed lines, not dropped. `None` when the
+/// saved profile still matches; otherwise the narrative step's outcome, and
+/// the caller exports the report again.
+pub fn narrative_after_maps(
+    store: &Store,
+    inference: &Path,
+    model: &Path,
+) -> Result<Option<Value>> {
+    let dossier = publication::derive(store)?.1;
+    if dossier.narrative.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(super::narrative::run(
+        store, &dossier, inference, model,
+    )))
+}
+/// Resolves place names from the offline map without rendering anything.
+fn plan_available_maps(store: &Store) -> Result<()> {
+    let renderer = publication::resolve_map_renderer(store, None, None)?;
+    let packs = crate::analysis_assets::selection::resolve_for_maps(store, None)?;
+    if packs.is_dir() {
+        publication::prepare_maps_plan(store, &packs, renderer.as_ref())?;
+    }
+    Ok(())
+}
 fn prepare_available_maps(store: &Store) -> Result<()> {
     use crate::maps::{self, cli::MapCommand};
     let renderer = publication::resolve_map_renderer(store, None, None)?
@@ -406,8 +507,12 @@ fn prepare_available_maps(store: &Store) -> Result<()> {
             packs: Some(packs),
             map_worker: Some(renderer.path),
             prepare_regions: false,
-            resume: false,
+            // The run itself is the request to draw maps: a queue paused when
+            // the report window closed during "Retry map" continues here.
+            resume: true,
             new_allowance: false,
+            inference_worker: None,
+            model: None,
         },
         |_, _, _| {
             let saved = publication::export_with_checkpoint(store, || Ok(()))?;

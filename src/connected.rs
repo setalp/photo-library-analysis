@@ -6,6 +6,7 @@ mod facts;
 mod literal_documents;
 pub(crate) mod occasions;
 mod types;
+pub mod world_labels;
 
 use crate::{model::digest, store::Store};
 use anyhow::Result;

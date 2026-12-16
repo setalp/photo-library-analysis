@@ -134,18 +134,78 @@ pub fn freeze(store: &Store) -> Result<VisualSample> {
             .filter(|asset| asset.kind == "still" && frame.contains(&asset.id))
             .count(),
     );
+    // The sample size the person chose; follow-up work is sized from it, not
+    // from the smaller focused sample analysed below.
+    let chosen = target;
     let basis = selection_basis(store, &inv, &plan, "original discovery at initial freeze")?;
-    let (mut selected, quota, cap_relaxed, mut allocation) =
-        allocate(&inv, &plan, &basis, target, &[], &reserve, &excluded)?;
-    // Personal documents are analysed in full, on top of the sampled share.
-    let documents = always_documents(store, &inv, &plan, &selected)?;
-    allocation["always_analysed_documents"] = json!(documents);
-    selected.extend(documents.into_iter().map(|asset| Selected {
-        asset,
-        reason: "document-always".into(),
-        coverage_tags: vec![],
-    }));
+    // Photos of the owner with named people come first: they carry most of
+    // the relationship evidence. Up to a third of the sample.
+    let frame_assets: Vec<_> = inv
+        .assets
+        .iter()
+        .filter(|a| a.kind == "still" && frame.contains(&a.id))
+        .collect();
+    let people = scouting::people(store)?;
+    let all_pairs = sampling::owner_pairs(
+        &frame_assets,
+        &people,
+        target / OWNER_PAIR_DIVISOR,
+        |_| usize::MAX,
+        &plan.seed,
+    );
+    // Measured on a real run, only these photos changed the dossier: the
+    // rest of a full-percentage sample (unnamed people, place periods,
+    // documents, reserve) fed no finding. Analyse the owner-with-named
+    // photos plus a small share for dated occasions, not the whole share.
+    // Documents are read by the separate text step from the text scan, so
+    // they are not sent to the photo model.
+    // A focused sample gives each named person their best few photos with
+    // the owner, by rank in photos shared with the owner: four for the first
+    // twelve, two for the next eighteen, one for everyone after. These are
+    // the photos the pair-photo guess asks about; in testing, the follow-up
+    // rounds that fetched more for open questions added nothing. People with fewer photos get all of theirs.
+    let focused_pairs = sampling::owner_pairs(
+        &frame_assets,
+        &people,
+        target / OWNER_PAIR_DIVISOR,
+        sampling::pair_quota,
+        &plan.seed,
+    );
+    // Focus as soon as anyone named shares photos with the owner; the
+    // focused size never drops under a third of the share (up to 84), so one
+    // named person cannot shrink the sample to a handful, and going from one
+    // percentage to the next never jumps from a focused to a full sample.
+    // A library where no one is named keeps the full share.
+    let focus = focused(focused_pairs.len(), target);
+    let pairs = if focus { focused_pairs } else { all_pairs };
+    let pairs: Vec<Selected> = pairs
+        .into_iter()
+        .map(|asset| Selected {
+            asset,
+            reason: "owner-with-named".into(),
+            coverage_tags: vec!["recurring-person".into()],
+        })
+        .collect();
+    let focused = if focus {
+        focused_size(pairs.len(), target)
+    } else {
+        target
+    };
+    let reserve_used: &[String] = if focus { &[] } else { &reserve };
+    let (selected, quota, cap_relaxed, mut allocation) = allocate(
+        &inv,
+        &plan,
+        &basis,
+        focused,
+        &pairs,
+        reserve_used,
+        &excluded,
+        focus,
+    )?;
+    allocation["owner_with_named"] = json!(pairs.len());
+    allocation["focused_target"] = json!(focused);
     let target = selected.len();
+    // The percentage share; a focused sample analyses fewer.
     allocation["requested_target"] = json!(plan.target);
     allocation["excluded_reserve"] = json!(
         plan.reserve
@@ -154,9 +214,9 @@ pub fn freeze(store: &Store) -> Result<VisualSample> {
             .collect::<Vec<_>>()
     );
     allocation["available_target"] = json!(target);
-    let sample = VisualSample {version:"atlas-visual-development-3".into(),snapshot:inv.snapshot,candidate_plan:store.get("candidates")?.context("Candidates must be frozen before the visual sample")?,evidence_revision:revision(store)?,target,selected,quota,cap_relaxed,allocation,
-        parent:None,percent:Some(plan.percent),reserve,selection_basis:basis,
-        validation:"Equal coverage weights, reserve credits and quota transfers are explicit development defaults. Pilot calibration and independent acceptance remain required.".into()};
+    let sample = VisualSample {version:"atlas-visual-development-4".into(),snapshot:inv.snapshot,candidate_plan:store.get("candidates")?.context("Candidates must be frozen before the visual sample")?,evidence_revision:revision(store)?,target,selected,quota,cap_relaxed,allocation,
+        parent:None,percent:Some(plan.percent),reserve:reserve_used.to_vec(),selection_basis:basis,
+        validation:"Weighted coverage, the owner-with-named focus, reserve credits and quota transfers are explicit development defaults. Pilot calibration and independent acceptance remain required.".into()};
     let (_, body) = save_rows(&tx, &sample)?;
     if crate::animals::enabled(store)? {
         let selected: BTreeSet<_> = sample.selected.iter().map(|s| s.asset.clone()).collect();
@@ -166,77 +226,15 @@ pub fn freeze(store: &Store) -> Result<VisualSample> {
             .filter(|s| !selected.contains(*s) && !excluded.contains(*s))
             .cloned()
             .collect();
-        crate::prediction::jobs::freeze(
-            &tx,
-            crate::prediction::policy::EffortPolicy::freeze(sample.target, eligible),
-        )?;
+        let policy = crate::prediction::policy::EffortPolicy::freeze(chosen, eligible);
+        // A focused first pass already holds each named person's best photos
+        // with the owner, so follow-ups only fill gaps it left.
+        let policy = if focus { policy.focused() } else { policy };
+        crate::prediction::jobs::freeze(&tx, policy)?;
     }
     tx.commit()?;
     atomic_write(&store.root.join("visual-sample.json"), body.as_bytes())?;
     Ok(sample)
-}
-
-/// Scouted photos that read as personal documents: named as one, or whose OCR
-/// text carries identity, education or employment wording. Bounded and ordered.
-fn always_documents(
-    store: &Store,
-    inv: &crate::model::Inventory,
-    plan: &sampling::CandidatePlan,
-    selected: &[Selected],
-) -> Result<Vec<String>> {
-    const MARKERS: [&str; 22] = [
-        "passport",
-        "date of birth",
-        "d.o.b",
-        "dob:",
-        "driving licen",
-        "aadhaar",
-        "permanent account number",
-        "identity card",
-        "government of",
-        "republic of",
-        "university",
-        "certificate",
-        "employee id",
-        "employee code",
-        "date of issue",
-        "date of expiry",
-        "nationality",
-        "roll no",
-        "registration no",
-        "date of joining",
-        "boarding pass",
-        "policy no",
-    ];
-    let chosen: BTreeSet<_> = selected.iter().map(|s| s.asset.as_str()).collect();
-    let frame: BTreeSet<_> = plan.eligible_assets.iter().collect();
-    let text = scouting::records(store, "ocr")?;
-    let mut out = vec![];
-    for asset in inv
-        .assets
-        .iter()
-        .filter(|a| a.kind == "still" && frame.contains(&a.id) && !chosen.contains(a.id.as_str()))
-    {
-        let Some(body) = text.get(&asset.id).filter(|_| plan.ocr.contains(&asset.id)) else {
-            continue;
-        };
-        let read = body["ocr"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|t| t["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .to_lowercase();
-        if read.len() >= 24
-            && (sampling::named_document(asset) || MARKERS.iter().any(|m| read.contains(m)))
-        {
-            out.push(asset.id.clone());
-        }
-    }
-    out.sort();
-    out.truncate(sampling::ALWAYS_READ_DOCUMENTS);
-    Ok(out)
 }
 
 pub(crate) fn selection_basis(
@@ -245,6 +243,10 @@ pub(crate) fn selection_basis(
     plan: &sampling::CandidatePlan,
     origin: &str,
 ) -> Result<Value> {
+    // Sets, not the plan's lists: a large library scans up to 20,000 faces.
+    let scanned_faces: BTreeSet<&String> = plan.faces.iter().collect();
+    let scanned_text: BTreeSet<&String> = plan.ocr.iter().collect();
+    let probed_animals: BTreeSet<&String> = plan.animals.iter().collect();
     let people = scouting::people(store)?;
     let text = scouting::records(store, "ocr")?;
     let face = scouting::records(store, "faces")?;
@@ -253,7 +255,7 @@ pub(crate) fn selection_basis(
         .filter(|p| {
             p.faces
                 .iter()
-                .filter(|f| plan.faces.contains(&f.asset))
+                .filter(|f| scanned_faces.contains(&f.asset))
                 .map(|f| &f.asset)
                 .collect::<BTreeSet<_>>()
                 .len()
@@ -262,14 +264,14 @@ pub(crate) fn selection_basis(
         .flat_map(|p| {
             p.faces
                 .iter()
-                .filter(|f| plan.faces.contains(&f.asset))
+                .filter(|f| scanned_faces.contains(&f.asset))
                 .map(|f| f.asset.clone())
         })
         .collect();
     let docs: BTreeSet<_> = text
         .iter()
         .filter(|(id, body)| {
-            plan.ocr.contains(id) && {
+            scanned_text.contains(id) && {
                 body["ocr"]
                     .as_array()
                     .into_iter()
@@ -282,10 +284,28 @@ pub(crate) fn selection_basis(
         })
         .map(|(id, _)| id.clone())
         .collect();
+    // Personal documents (identity cards, statements, certificates) are read
+    // by the text step only; they never fill a photo category.
+    let personal_docs: BTreeSet<&String> = text
+        .iter()
+        .filter(|(id, body)| {
+            docs.contains(*id) && {
+                let joined = body["ocr"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                crate::connected::document_policy::identity_card(&joined)
+            }
+        })
+        .map(|(id, _)| id)
+        .collect();
     let face_images: BTreeSet<_> = face
         .iter()
         .filter(|(id, body)| {
-            plan.faces.contains(id) && body["faces"].as_array().is_some_and(|v| !v.is_empty())
+            scanned_faces.contains(id) && body["faces"].as_array().is_some_and(|v| !v.is_empty())
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -304,7 +324,7 @@ pub(crate) fn selection_basis(
     };
     let animal_sources: BTreeSet<_> = animals
         .iter()
-        .filter(|d| plan.animals.contains(&d.source_id))
+        .filter(|d| probed_animals.contains(&d.source_id))
         .map(|d| d.source_id.as_str())
         .collect();
     let mut buckets = vec![Vec::new(); if automatic { 6 } else { 5 }];
@@ -321,6 +341,10 @@ pub(crate) fn selection_basis(
         .map(|a| &a.id)
         .collect();
     for asset in &assets {
+        if personal_docs.contains(&asset.id) {
+            buckets[3].push(*asset);
+            continue;
+        }
         if automatic && animal_sources.contains(asset.id.as_str()) {
             buckets[5].push(*asset);
         }
@@ -373,12 +397,102 @@ pub(crate) fn selection_basis(
                 3 => clues.contains_key(id),
                 _ => preview.get(id).is_some_and(|v| v["observation"]["medium"] == "photograph"),
             };
-            let (leading, other):(Vec<_>,Vec<_>) = ordered.into_iter().partition(priority);
-            ordered = sampling::interleave(vec![leading,other]);
+            // Recurring-person order already puts named people's best photos
+            // first; alternating it with others would dilute that.
+            if i != 0 {
+                let (leading, other):(Vec<_>,Vec<_>) = ordered.into_iter().partition(priority);
+                ordered = sampling::interleave(vec![leading,other]);
+            }
         }
         ordered
     }).collect::<Vec<_>>()});
     Ok(result)
+}
+
+/// Beyond the owner-with-named photos, a focused sample adds a twentieth of
+/// the share for dated occasions. Measured on a real run, place-period and
+/// animal photos added nothing a focused dossier showed: places come from
+/// GPS routines, and animal cards from detection and review.
+const FOCUS_OCCASION_DIVISOR: usize = 20;
+/// Owner-with-named photos fill at most this fraction of the share, and a
+/// focused sample is never smaller than it (up to 84 photos).
+const OWNER_PAIR_DIVISOR: usize = 3;
+
+/// Owner-with-named photos a focused sample is expected to hold before
+/// anyone is named: the most the pair tiers for the first thirty people take
+/// (84), so the estimate usually leans long: many people have fewer photos
+/// than their tier allows, and a photo with two named people side by side
+/// counts for both. Later people add one photo each.
+const PLANNED_PAIR_PHOTOS: usize = sampling::PAIR_PHOTOS;
+
+/// The focused sample size to expect before the sample is frozen, for time
+/// estimates: the expected owner-with-named photos (never more than a third
+/// of the share) plus the extra twentieth.
+pub fn planned_focused_size(target: usize) -> usize {
+    focused_size(
+        (target / OWNER_PAIR_DIVISOR).min(PLANNED_PAIR_PHOTOS),
+        target,
+    )
+}
+
+/// A focused sample: its owner-with-named photos plus a twentieth of the share
+/// for dated occasions, and at least a third of the share up to the most the
+/// pair tiers take (84), so a library with one named person is not cut to a
+/// handful while a large share keeps its focused size.
+fn focused_size(pairs: usize, target: usize) -> usize {
+    let floor = target.div_ceil(OWNER_PAIR_DIVISOR).min(PLANNED_PAIR_PHOTOS);
+    target.min((pairs + target.div_ceil(FOCUS_OCCASION_DIVISOR)).max(floor))
+}
+
+/// Whether the sample will be focused on owner-with-named photos: the same
+/// test the sample freeze makes, available before it for the preview.
+pub(crate) fn will_focus(store: &Store) -> Result<bool> {
+    let inv = store.inventory()?;
+    let plan = scouting::plan(store)?;
+    let excluded = crate::evidence::excluded(store)?;
+    let frame: BTreeSet<_> = plan.eligible_assets.iter().collect();
+    let frame_assets: Vec<_> = inv
+        .assets
+        .iter()
+        .filter(|a| a.kind == "still" && frame.contains(&a.id) && !excluded.contains(&a.id))
+        .collect();
+    let target = plan.target.min(frame_assets.len());
+    let people = scouting::people(store)?;
+    let pairs = sampling::owner_pairs(
+        &frame_assets,
+        &people,
+        target / OWNER_PAIR_DIVISOR,
+        sampling::pair_quota,
+        &plan.seed,
+    );
+    Ok(focused(pairs.len(), target))
+}
+
+/// Whether a sample is focused: anyone named shares photos with the owner.
+fn focused(pairs: usize, target: usize) -> bool {
+    target > 0 && pairs > 0
+}
+
+/// Share of the sample per coverage category. People photos lead; document
+/// and scene-only categories get no share, as they rarely support a finding
+/// from the photo model: documents are read by the text step, and home, work
+/// and trips come from GPS routines. Unused shares go to the weighted
+/// categories first; only when those run out do zero-weight pools and then
+/// the metadata fallback fill the target, so documents and scenes can still
+/// be picked in a library with few people photos.
+fn coverage_weights(reasons: &[&str], focus: bool) -> Vec<usize> {
+    reasons
+        .iter()
+        .map(|reason| match *reason {
+            "recurring-person" => 4,
+            "dated-occasion" => 2,
+            // A focused sample leaves these to GPS routines and animal review.
+            "place-period" if !focus => 2,
+            "animals" if !focus => 1,
+            // Documents are read by the text step, not the photo model.
+            _ => 0,
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,6 +504,7 @@ pub(crate) fn allocate(
     retained: &[Selected],
     reserve: &[String],
     excluded: &BTreeSet<String>,
+    focus: bool,
 ) -> Result<(Vec<Selected>, Vec<usize>, bool, Value)> {
     let automatic = basis["version"] == crate::animals::SELECTION;
     let mut reasons = vec![
@@ -454,7 +569,8 @@ pub(crate) fn allocate(
         "Retained choices and reserve exceed expansion target"
     );
     let fixed_ids: Vec<_> = selected.iter().map(|s| s.asset.clone()).collect();
-    let desired = crate::allocation::largest_remainders(target, &vec![1; bucket_count]);
+    let category_weights = coverage_weights(&reasons, focus);
+    let desired = crate::allocation::largest_remainders(target, &category_weights);
     let mut credits = vec![0usize; bucket_count];
     let mut credit_ledger = Vec::new();
     for id in &fixed_ids {
@@ -473,7 +589,7 @@ pub(crate) fn allocate(
         .map(|i| desired[i].saturating_sub(credits[i]))
         .collect();
     let weights = if deficits.iter().sum::<usize>() == 0 {
-        vec![1; bucket_count]
+        category_weights.clone()
     } else {
         deficits
     };
@@ -524,6 +640,8 @@ pub(crate) fn allocate(
     // Redistribute sparse quotas among discovered pools before falling back to
     // the full frame. Choose the largest coverage deficit, then fixed tie order.
     while selected.len() < target {
+        // Zero-weight categories have no deficit, so they sort last: they
+        // are drawn on only once the weighted pools run out.
         let mut choices: Vec<_> = (0..bucket_count).collect();
         choices.sort_by_key(|&i| {
             (
@@ -609,7 +727,7 @@ pub(crate) fn allocate(
         .filter(|s| !retained_ids.contains(&s.asset) && s.reason.starts_with("metadata-"))
         .map(|s| json!({"asset":s.asset,"reason":s.reason}))
         .collect();
-    let allocation = json!({"categories":reasons,"weights":vec![1;bucket_count],"total_coverage_targets":desired,"fixed_selection_credits":credits,"fixed_selection_credit_ledger":credit_ledger,"reserve_credits":if retained.is_empty(){json!(credits)}else{Value::Null},"reserve_credit_ledger":credit_ledger.iter().filter(|r|reserve.iter().any(|id|r["asset"]==*id)).collect::<Vec<_>>(),"retained_assets":retained_ids,"mandatory_selection_count":fixed_ids.len(),"non_reserve_quotas":quota,"initial_filled":initial_filled,"final_discovered_filled":filled,"transfers":transfers,"fallbacks":fallback,"occasion_cap":2,"rounding":"largest remainders; category order breaks ties","order":"month/source strata, then day/approximate-place strata, then seed/content digest; labels never participate","reserve_credit_rule":"one primary credit to the greatest matching coverage deficit, then allocate remaining slots in proportion to positive deficits"});
+    let allocation = json!({"categories":reasons,"weights":coverage_weights(&reasons, focus),"total_coverage_targets":desired,"fixed_selection_credits":credits,"fixed_selection_credit_ledger":credit_ledger,"reserve_credits":if retained.is_empty(){json!(credits)}else{Value::Null},"reserve_credit_ledger":credit_ledger.iter().filter(|r|reserve.iter().any(|id|r["asset"]==*id)).collect::<Vec<_>>(),"retained_assets":retained_ids,"mandatory_selection_count":fixed_ids.len(),"non_reserve_quotas":quota,"initial_filled":initial_filled,"final_discovered_filled":filled,"transfers":transfers,"fallbacks":fallback,"occasion_cap":2,"rounding":"largest remainders; category order breaks ties","order":"month/source strata, then day/approximate-place strata, then seed/content digest; names choose the owner-with-named and named-person photos, never their order","reserve_credit_rule":"one primary credit to the greatest matching coverage deficit, then allocate remaining slots in proportion to positive deficits"});
     Ok((selected, quota, cap_relaxed, allocation))
 }
 
@@ -622,4 +740,23 @@ pub(crate) fn save_rows(
     tx.insert_sample(&id, &sample.snapshot, &body)?;
     tx.set("visual_sample", &id)?;
     Ok((id, body))
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn one_much_photographed_person_does_not_shrink_the_sample() {
+        // One named person: four photos with the owner, yet a third of the
+        // share is analysed (a 4,800-photo library at 1%).
+        assert!(focused(sampling::pair_quota(1), 48));
+        assert_eq!(focused_size(sampling::pair_quota(1), 48), 16);
+        // Many named people: their photos plus the occasions' twentieth.
+        assert_eq!(focused_size(90, 300), 90 + 15);
+        // No jump from one percentage to the next in a large library.
+        assert!(focused_size(84, 1200) <= 2 * focused_size(84, 600));
+        assert!(!focused(0, 300));
+        assert!(!focused(0, 0));
+    }
 }

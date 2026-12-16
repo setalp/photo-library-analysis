@@ -31,7 +31,15 @@ import SwiftUI
                 thumbnails: ["", "", ""], members: ["sighting-\(index)"], predecessors: [])
         }
         groups[0].suggestedGroups = [
-            .init(id: groups[1].id, cosine: 0.7, basis: "appearance_ranking_not_identity")
+            .init(
+                id: groups[1].id, cosine: 0.3, basis: "appearance_ranking_not_identity",
+                hint: "mutual_best"),
+            .init(id: groups[2].id, cosine: 0.2, basis: "appearance_ranking_not_identity"),
+        ]
+        groups[1].suggestedGroups = [
+            .init(
+                id: groups[0].id, cosine: 0.3, basis: "appearance_ranking_not_identity",
+                hint: "mutual_best")
         ]
         groups[1].groupingBasis = "appearance_candidate"
         model.animalReview.snapshot = AnimalReviewSnapshot(
@@ -61,6 +69,12 @@ import SwiftUI
             FaceFeedbackWindow(model: model), "combined-feedback", width: 900, height: 720)
         try await render(
             FaceFeedbackWindow(model: model), "combined-feedback-compact", width: 700, height: 600)
+        try await render(
+            AnimalReviewCard(
+                group: groups[1], selected: false, enabled: true, showsCheckbox: false,
+                loadThumbnails: { _ in [] }, action: {}, likelyMatch: groups[0],
+                mergeLikely: {}
+            ).padding(), "animal-hint-card", width: 260, height: 240)
         try await render(
             AnimalReviewEditor(model: model, group: groups[0]), "animal-editor", width: 850,
             height: 690)

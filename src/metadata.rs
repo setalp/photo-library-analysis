@@ -1,5 +1,5 @@
 use crate::model::{Asset, Metadata};
-use chrono::{DateTime, NaiveDateTime, SecondsFormat};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Timelike};
 use serde_json::{Value, json};
 use std::{fs::File, io::BufReader, path::Path};
 
@@ -278,7 +278,10 @@ pub fn fine_gps_usable(asset: &Asset) -> bool {
         && !asset.gps_conflict
         && diameter(&gps_points(&asset.metadata)) <= FINE_GPS_RADIUS_KM
 }
-pub const DATE_POLICY: &str = "atlas-date-resolution-2";
+pub const DATE_POLICY: &str = "atlas-date-resolution-3";
+/// At least this many photos sharing one exact instant at midnight on
+/// 1 January carry a camera's reset default, not the moment they were taken.
+const PLACEHOLDER_SHARED: usize = 10;
 /// Widest gap a timezone can explain between a camera's local clock and a UTC
 /// instant: UTC-12 to UTC+14 plus a little slack.
 const TIMEZONE_GAP_SECONDS: i64 = 14 * 3600 + 1800;
@@ -340,7 +343,10 @@ pub fn library_offset_minutes<'a>(assets: impl IntoIterator<Item = &'a Asset>) -
 /// Offset for a photo with no local clock: the library's usual offset when it
 /// fits the photo's longitude (or there is no GPS), otherwise the longitude's
 /// own half-hour zone. Fitting wraps around the dateline (UTC+13 fits 175°W).
-fn assumed_offset(gps: Option<[f64; 2]>, library: Option<i32>) -> Option<(i32, &'static str)> {
+pub(crate) fn assumed_offset(
+    gps: Option<[f64; 2]>,
+    library: Option<i32>,
+) -> Option<(i32, &'static str)> {
     match (gps, library) {
         (Some(point), library) => {
             let solar = point[1] * 4.0;
@@ -363,6 +369,55 @@ fn assumed_offset(gps: Option<[f64; 2]>, library: Option<i32>) -> Option<(i32, &
         (None, Some(offset)) => Some((offset, "library camera offset")),
         (None, None) => None,
     }
+}
+
+/// Unix time zero, the unset value of many clocks and tools.
+fn epoch_zero(t: &DateTime<chrono::FixedOffset>) -> bool {
+    t.timestamp() == 0 && t.timestamp_subsec_nanos() == 0
+}
+
+/// Leaves undated the photos whose date is a camera's reset default: many
+/// photos sharing one exact instant that falls on a whole quarter hour in
+/// UTC (midnight in any timezone) on 1 January of their local day. A real
+/// New Year moment never puts this many photos on the very same second.
+/// Unix time zero (1970-01-01T00:00:00Z) is the unset value of many clocks
+/// and tools, so it is a placeholder on its own, whatever the local day (west
+/// of Greenwich it falls on 31 December 1969) and however few photos share it.
+/// Returns how many photos were left undated.
+pub fn clear_placeholder_dates<'a>(assets: impl IntoIterator<Item = &'a mut Asset>) -> usize {
+    let mut assets: Vec<&mut Asset> = assets.into_iter().collect();
+    let mut shared = std::collections::BTreeMap::<String, usize>::new();
+    for asset in &assets {
+        if let Some(instant) = &asset.capture_utc {
+            *shared.entry(instant.clone()).or_default() += 1;
+        }
+    }
+    let placeholder = |asset: &Asset| {
+        let (Some(instant), Some(day)) = (&asset.capture_utc, &asset.capture_day) else {
+            return false;
+        };
+        let parsed = DateTime::parse_from_rfc3339(instant).ok();
+        let whole_quarter = parsed.is_some_and(|t| t.second() == 0 && t.minute() % 15 == 0);
+        parsed.is_some_and(|t| epoch_zero(&t))
+            || (whole_quarter && day.ends_with("-01-01") && shared[instant] >= PLACEHOLDER_SHARED)
+    };
+    let mut cleared = 0;
+    for asset in assets.iter_mut().filter(|a| placeholder(a)) {
+        let instant = asset.capture_utc.as_deref().unwrap_or_default();
+        let warning = if DateTime::parse_from_rfc3339(instant).is_ok_and(|t| epoch_zero(&t)) {
+            format!("capture time {instant} is Unix time zero: a clock's unset value, left undated")
+        } else {
+            format!(
+                "capture time {instant} is shared by {} photos on 1 January: a camera default, left undated",
+                shared[instant]
+            )
+        };
+        asset.metadata.warnings.push(warning);
+        asset.capture_day = None;
+        asset.capture_utc = None;
+        cleared += 1;
+    }
+    cleared
 }
 
 /// Camera EXIF outranks Google's sidecar instant. Disagreement a timezone can
@@ -509,8 +564,8 @@ mod owner_context_tests {
     #[test]
     fn user_albums_are_kept_and_automatic_folders_are_not() {
         assert_eq!(
-            album("Takeout/Google Photos/Goa trip 2019/IMG_1.jpg").as_deref(),
-            Some("Goa trip 2019")
+            album("Takeout/Google Photos/Lisbon trip 2019/IMG_1.jpg").as_deref(),
+            Some("Lisbon trip 2019")
         );
         for member in [
             "Takeout/Google Photos/Photos from 2019/IMG_1.jpg",
@@ -525,7 +580,7 @@ mod owner_context_tests {
     #[test]
     fn sidecar_people_tags_and_albums_form_the_owner_context() {
         let mut metadata = sidecar(
-            &json!({"description":"Mum's 60th","people":[{"name":"Asha"},{"name":" "},{"name":"Ravi"}]}),
+            &json!({"description":"Mum's 60th","people":[{"name":"Alex"},{"name":" "},{"name":"Sam"}]}),
             "takeout:fixture",
         );
         metadata.add("takeout-path:fixture", "album", "Family 2020");
@@ -543,7 +598,52 @@ mod owner_context_tests {
         };
         assert_eq!(
             owner_context(&asset),
-            json!({"albums":["Family 2020"],"captions":["Mum's 60th"],"people_tags":["Asha","Ravi"]})
+            json!({"albums":["Family 2020"],"captions":["Mum's 60th"],"people_tags":["Alex","Sam"]})
         );
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+
+    fn dated(instant: &str, day: &str) -> Asset {
+        Asset {
+            id: format!("{instant}/{day}"),
+            kind: "still".into(),
+            copies: vec![],
+            metadata: Metadata::default(),
+            capture_day: Some(day.into()),
+            capture_utc: Some(instant.into()),
+            date_conflict: false,
+            gps: None,
+            gps_conflict: false,
+            origin: "unknown".into(),
+        }
+    }
+
+    #[test]
+    fn unix_time_zero_is_a_placeholder_whatever_the_local_day() {
+        // Unix time zero read in a UTC-05:00 zone falls on 31 December 1969;
+        // one photo alone is enough. A second later is a real instant.
+        let mut assets = [
+            dated("1970-01-01T00:00:00Z", "1969-12-31"),
+            dated("1970-01-01T00:00:00Z", "1970-01-01"),
+            dated("1970-01-01T00:00:01Z", "1969-12-31"),
+        ];
+        assert_eq!(clear_placeholder_dates(assets.iter_mut()), 2);
+        assert!(
+            assets[..2]
+                .iter()
+                .all(|a| a.capture_day.is_none() && a.capture_utc.is_none())
+        );
+        assert!(
+            assets[0]
+                .metadata
+                .warnings
+                .iter()
+                .any(|w| w.contains("Unix time zero"))
+        );
+        assert_eq!(assets[2].capture_day.as_deref(), Some("1969-12-31"));
     }
 }
