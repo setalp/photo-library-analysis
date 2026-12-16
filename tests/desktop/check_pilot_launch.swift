@@ -9,8 +9,8 @@ private actor InjectedEngine: EngineCalling {
     func shutdown() async {}
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void) async throws -> Data {
         requests.append((workspace, arguments))
-        if arguments == ["publication-status"] { return Data(#"{"legacy_available":true,"dossier_available":false}"#.utf8) }
-        if arguments == ["pilot-status"] {
+        if arguments == ["publication-status"] { return Data(#"{"publication_id":null,"dossier_available":false,"current_version":false}"#.utf8) }
+        if arguments.first == "pilot-status" {
             return Data(#"{"available":true,"plan":{"state":"awaiting_face_review","stage":"face_review","percent":2,"completed":["import","preview"]}}"#.utf8)
         }
         preconditionFailure("Unexpected engine request: \(arguments)")
@@ -49,6 +49,7 @@ private actor StatusEngine: EngineCalling {
     var reply: Reply = .data(Data())
     private var continuation: CheckedContinuation<Data, Error>?
     var waiting: Bool { continuation != nil }
+    var lastStatusArguments: [String] = []
     nonisolated func resetCancellation() {}
     nonisolated func cancel() {}
     func shutdown() async {}
@@ -63,8 +64,9 @@ private actor StatusEngine: EngineCalling {
         }
     }
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void) async throws -> Data {
-        if arguments == ["publication-status"] { return Data(#"{"legacy_available":true,"dossier_available":false}"#.utf8) }
-        precondition(arguments == ["pilot-status"])
+        if arguments == ["publication-status"] { return Data(#"{"publication_id":null,"dossier_available":false,"current_version":false}"#.utf8) }
+        precondition(arguments.first == "pilot-status")
+        lastStatusArguments = arguments
         switch reply {
         case .data(let data): return data
         case .failure(let error): throw error
@@ -80,8 +82,8 @@ private actor PreparedRunEngine: EngineCalling {
     func shutdown() async {}
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void) async throws -> Data {
         if arguments.first == "run-pilot" { starts += 1; return Data("{}".utf8) }
-        if arguments == ["publication-status"] { return Data(#"{"legacy_available":false,"dossier_available":true}"#.utf8) }
-        precondition(arguments == ["pilot-status"])
+        if arguments == ["publication-status"] { return Data(#"{"publication_id":"fictional","dossier_available":true,"current_version":true}"#.utf8) }
+        precondition(arguments.first == "pilot-status")
         return Data((starts == 0
             ? #"{"available":true,"resumable":true,"plan":{"state":"interrupted","stage":"observe","percent":1,"completed":["import"]}}"#
             : #"{"available":true,"resumable":false,"plan":{"state":"complete","stage":"finished","percent":1,"completed":["export"]}}"#).utf8)
@@ -152,6 +154,45 @@ private actor PreparedRunEngine: EngineCalling {
         await client.set(.data(valid))
         await model.refreshPipelineStatus()
         precondition(model.error == nil && model.pipelineResumable && model.pilotPhase == .observe)
+        precondition(model.pipelineBlockedReason == nil)
+        // A run started by another app version can never continue: the app
+        // shows the engine's reason instead of offering to resume it.
+        let blocked = Data(#"{"available":true,"resumable":false,"plan":{"state":"needs_attention","stage":"face_review","percent":2,"completed":["import"],"error":"This run was started by another version of Library Atlas or its model and cannot continue. Start a new run; the saved work is kept."}}"#.utf8)
+        await client.set(.data(blocked))
+        await model.refreshPipelineStatus()
+        precondition(!model.pipelineResumable
+                     && model.pipelineBlockedReason?.contains("Start a new run") == true)
+        await client.set(.data(valid))
+        await model.refreshPipelineStatus()
+        precondition(model.pipelineResumable && model.pipelineBlockedReason == nil)
+        // Status is read with the workers and model a resume would use, so
+        // the engine can report a mismatch before anyone works on the review.
+        model.modelDirectory = root
+        await model.refreshPipelineStatus()
+        let checked = await client.lastStatusArguments
+        precondition(checked.contains("--native-worker") && checked.contains("--inference-worker")
+                     && checked.last == root.path, "Status was read without the pins to compare")
+        // At the review, changed pins close it and show the reason; the
+        // matching version reopens it.
+        model.people = [Person(id: "me", label: nil, owner: true, distinctAssets: 1, faces: [], differentFrom: [])]
+        let review = Data(#"{"available":true,"identity_review_ready":true,"resumable":true,"pins_changed":false,"plan":{"state":"awaiting_face_review","stage":"face_review","percent":2,"completed":["import"]}}"#.utf8)
+        let changedPins = Data(#"{"available":true,"identity_review_ready":false,"resumable":false,"pins_changed":true,"plan":{"state":"awaiting_face_review","stage":"face_review","percent":2,"completed":["import"],"error":"This run was started by another version of Library Atlas or its model and cannot continue. Start a new run; the saved work is kept."}}"#.utf8)
+        await client.set(.data(review))
+        await model.refreshPipelineStatus()
+        precondition(model.pipelineBlockedReason == nil && model.canReviewPeople && model.canFinishFaceReview)
+        await client.set(.data(changedPins))
+        await model.refreshPipelineStatus()
+        precondition(model.pipelineBlockedReason?.contains("Start a new run") == true
+                     && !model.canReviewPeople && !model.canFinishFaceReview && !model.pipelineResumable,
+                     "A review that can never continue stayed open")
+        await client.set(.data(review))
+        await model.refreshPipelineStatus()
+        precondition(model.pipelineBlockedReason == nil && model.canReviewPeople && model.canFinishFaceReview,
+                     "The matching version did not reopen the review")
+        model.people = []
+        model.modelDirectory = nil
+        await client.set(.data(valid))
+        await model.refreshPipelineStatus()
         await client.set(.failure(failed))
         await model.refreshPipelineStatus()
         precondition(model.error?.contains("Synthetic status read failure") == true)
@@ -274,7 +315,7 @@ work=pathlib.Path(sys.argv[2]);command=sys.argv[3]
 if command=='analysis-assets-status':
  print(json.dumps({'schema_version':'analysis-assets-1','ready':True,'animal':{'state':'ready_experimental','reason':'Fictional shared model','model_id':'fixture','generation':'fixture'},'maps':{'state':'ready','count':1,'regions':[{'id':'fixture','coverage':{'west':0,'south':0,'east':1,'north':1}}],'reason':None}}));sys.exit(0)
 if command=='publication-status':
- print(json.dumps({'legacy_available':False,'dossier_available':(work/'dossier.md').exists()}));sys.exit(0)
+ print(json.dumps({'dossier_available':(work/'dossier.md').exists(),'current_version':True}));sys.exit(0)
 if command=='pilot-status':
  print((work/'status.json').read_text() if (work/'status.json').exists() else '{}')
 elif command=='run-pilot':
@@ -374,6 +415,9 @@ else:print('{}')
         precondition(!fromLaunch.canFinishFaceReview && !fromLaunch.finishFaceReview(), "Completion discarded an open face editor")
         precondition(fromLaunch.personToEdit?.id == draft.id && !fromLaunch.busy)
         fromLaunch.personToEdit = nil // Explicit save/discard closes the editor.
+        fromLaunch.people = [draft]
+        precondition(!fromLaunch.canFinishFaceReview, "Continue needs one person marked ‘This is me’")
+        fromLaunch.people = [Person(id: "me", label: nil, owner: true, distinctAssets: 1, faces: [], differentFrom: [])]
         precondition(fromLaunch.canFinishFaceReview)
         fromLaunch.finishFaceReview()
         try await waitForIdle(fromLaunch)

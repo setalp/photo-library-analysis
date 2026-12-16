@@ -10,6 +10,8 @@ const EVENT_GAP_SECONDS: i64 = 90 * 60;
 const EVENT_RADIUS_KM: f64 = 2.0;
 const MIN_MOMENT_GAP_SECONDS: u64 = 5 * 60;
 pub(super) const FACE_DAY_LIMIT: usize = 4;
+/// New animal probes per date that already had an animal sighting.
+pub(super) const ANIMAL_DAY_LIMIT: usize = 6;
 
 #[derive(Default)]
 struct Session {
@@ -402,6 +404,90 @@ impl<'a> Events<'a> {
     }
 }
 
+impl Events<'_> {
+    /// Unprobed photos from dates where the first tranche saw an animal, so
+    /// one animal gets several sightings for appearance review. The same
+    /// events come first, then the rest of each date; near-duplicates of a
+    /// probed or chosen photo are skipped. Dates take turns, at most
+    /// `ANIMAL_DAY_LIMIT` new photos each, `allowance` in all.
+    pub(super) fn animal_days(
+        &self,
+        ranked: &[String],
+        probed: &[String],
+        sightings: &BTreeSet<String>,
+        allowance: usize,
+    ) -> Vec<String> {
+        if allowance == 0 || sightings.is_empty() {
+            return vec![];
+        }
+        let probed: BTreeSet<_> = probed.iter().map(String::as_str).collect();
+        // Date -> (first sighting rank, events with sightings, probed photos)
+        let mut days = BTreeMap::<&str, (usize, BTreeSet<usize>, Vec<&str>)>::new();
+        for (rank, id) in ranked.iter().enumerate() {
+            let Some(photo) = self.by_asset.get(id.as_str()) else {
+                continue;
+            };
+            let Some(day) = photo.day else { continue };
+            if sightings.contains(id) {
+                let entry = days.entry(day).or_insert((rank, BTreeSet::new(), vec![]));
+                entry.1.insert(photo.event);
+            }
+        }
+        for id in &probed {
+            if let Some(photo) = self.by_asset.get(id)
+                && let Some(entry) = photo.day.and_then(|day| days.get_mut(day))
+            {
+                entry.2.push(id);
+            }
+        }
+        let mut candidates = BTreeMap::<&str, (Vec<&str>, Vec<&str>)>::new();
+        for id in ranked {
+            let Some(photo) = self.by_asset.get(id.as_str()) else {
+                continue;
+            };
+            let Some((_, events, _)) = photo.day.and_then(|day| days.get(day)) else {
+                continue;
+            };
+            if probed.contains(id.as_str()) || likely_text(photo.asset) {
+                continue;
+            }
+            let lists = candidates.entry(photo.day.unwrap()).or_default();
+            if events.contains(&photo.event) {
+                lists.0.push(id.as_str());
+            } else {
+                lists.1.push(id.as_str());
+            }
+        }
+        let mut order: Vec<_> = days.iter().map(|(day, (rank, ..))| (*rank, *day)).collect();
+        order.sort_unstable();
+        let mut pools = Vec::new();
+        for (_, day) in order {
+            let Some((same_event, rest)) = candidates.remove(day) else {
+                continue;
+            };
+            let mut seen = days[day].2.clone();
+            let mut chosen = Vec::new();
+            for id in same_event.into_iter().chain(rest) {
+                if chosen.len() >= ANIMAL_DAY_LIMIT {
+                    break;
+                }
+                let photo = &self.by_asset[id];
+                if seen
+                    .iter()
+                    .all(|prior| !photo.same_moment(&self.by_asset[prior]))
+                {
+                    seen.push(id);
+                    chosen.push(id.to_owned());
+                }
+            }
+            pools.push(chosen);
+        }
+        let mut picks = interleave(pools);
+        picks.truncate(allowance);
+        picks
+    }
+}
+
 fn trusted_day(asset: &Asset) -> Option<&str> {
     asset
         .capture_day
@@ -411,6 +497,118 @@ fn trusted_day(asset: &Asset) -> Option<&str> {
 
 /// Extra named documents read by OCR beyond the percentage-based pool.
 pub(crate) const ALWAYS_READ_DOCUMENTS: usize = 300;
+
+/// Document words in file, caption and album names in other languages.
+const WORLD_DOCUMENT_WORDS: &[&str] = &[
+    // Spanish / Portuguese
+    "documento",
+    "documentos",
+    "pasaporte",
+    "passaporte",
+    "dni",
+    "cédula",
+    "cedula",
+    "certificado",
+    "título",
+    "titulo",
+    "diploma",
+    "recibo",
+    "factura",
+    "nota",
+    "receta",
+    "receita",
+    "licencia",
+    "carteira",
+    "identidade",
+    "identidad",
+    "rg",
+    "cnh",
+    "cpf",
+    // French / Italian / Dutch / German
+    "passeport",
+    "carte",
+    "attestation",
+    "certificat",
+    "diplôme",
+    "facture",
+    "reçu",
+    "ordonnance",
+    "documenti",
+    "passaporto",
+    "certificato",
+    "ricevuta",
+    "fattura",
+    "paspoort",
+    "rijbewijs",
+    "diploma",
+    "bewijs",
+    "factuur",
+    "ausweis",
+    "personalausweis",
+    "reisepass",
+    "führerschein",
+    "zeugnis",
+    "urkunde",
+    "bescheinigung",
+    "rechnung",
+    "quittung",
+    "rezept",
+    "dokument",
+    "dokumente",
+    // Turkish / Indonesian / Russian / Arabic
+    "kimlik",
+    "pasaport",
+    "belge",
+    "diploma",
+    "fatura",
+    "makbuz",
+    "ehliyet",
+    "ijazah",
+    "paspor",
+    "dokumen",
+    "kwitansi",
+    "паспорт",
+    "документ",
+    "документы",
+    "справка",
+    "диплом",
+    "свидетельство",
+    "чек",
+    "квитанция",
+    "جواز",
+    "هوية",
+    "شهادة",
+    "وثيقة",
+    "فاتورة",
+    "إيصال",
+    "إقامة",
+];
+
+/// Words in scripts written without spaces: matched anywhere in a name.
+const WORLD_DOCUMENT_STEMS: &[&str] = &[
+    "身份证",
+    "护照",
+    "证书",
+    "发票",
+    "收据",
+    "驾驶证",
+    "毕业证",
+    "パスポート",
+    "免許証",
+    "マイナンバー",
+    "保険証",
+    "在留カード",
+    "証明書",
+    "領収書",
+    "卒業証書",
+    "診断書",
+    "여권",
+    "주민등록증",
+    "운전면허",
+    "증명서",
+    "영수증",
+    "졸업장",
+];
 
 /// A file, caption or album name that says this photo is a personal document.
 pub(crate) fn named_document(asset: &Asset) -> bool {
@@ -454,7 +652,8 @@ pub(crate) fn named_document(asset: &Asset) -> bool {
             ]
             .iter()
             .any(|hint| word.eq_ignore_ascii_case(hint))
-        })
+                || WORLD_DOCUMENT_WORDS.contains(&word.to_lowercase().as_str())
+        }) || WORLD_DOCUMENT_STEMS.iter().any(|stem| value.contains(stem))
     };
     asset
         .copies
@@ -499,4 +698,51 @@ fn likely_text(asset: &Asset) -> bool {
             matches!(value.field.as_str(), "title" | "description" | "software")
                 && value.value.as_str().is_some_and(has_hint)
         })
+}
+
+#[cfg(test)]
+mod document_name_tests {
+    use super::*;
+    use crate::model::{Metadata, Occurrence};
+
+    fn named(member: &str) -> Asset {
+        Asset {
+            id: member.into(),
+            kind: "still".into(),
+            copies: vec![Occurrence {
+                archive: "fixture".into(),
+                member: format!("Takeout/Photos/{member}"),
+                index: 0,
+                bytes: 1,
+            }],
+            metadata: Metadata::default(),
+            capture_day: None,
+            capture_utc: None,
+            date_conflict: false,
+            gps: None,
+            gps_conflict: false,
+            origin: "camera".into(),
+        }
+    }
+
+    #[test]
+    fn document_file_names_are_recognised_in_many_languages() {
+        for member in [
+            "Reisepass_2020.jpg",
+            "personalausweis vorne.jpg",
+            "Passeport.png",
+            "carteira de identidade.jpg",
+            "Паспорт.jpg",
+            "جواز.jpg",
+            "パスポート写真.jpg",
+            "身份证正面.jpg",
+            "여권 사본.jpg",
+            "Passport scan.jpg",
+        ] {
+            assert!(named_document(&named(member)), "{member}");
+        }
+        for member in ["IMG_2041.jpg", "Strand 2020.jpg", "生日快乐.jpg"] {
+            assert!(!named_document(&named(member)), "{member}");
+        }
+    }
 }

@@ -8,7 +8,6 @@ pub(super) struct Supplement {
     pub revision: String,
     pub cannot_links: BTreeSet<(String, String)>,
     pub observations: usize,
-    pub names: names::Names,
 }
 
 pub(super) fn view(
@@ -31,7 +30,6 @@ pub(super) fn view(
     let model = models
         .iter()
         .find(|m| saved.generation.as_ref().is_none_or(|g| g == &m.generation));
-    let names = names::load(store, saved, detections, model)?;
     let covered: BTreeSet<_> = saved.groups.iter().flat_map(|g| &g.members).collect();
     let mut remaining: BTreeSet<_> = detections
         .keys()
@@ -90,17 +88,9 @@ pub(super) fn view(
         .collect();
     Ok(Supplement {
         groups,
-        revision: crate::prediction::fingerprint(&(
-            VERSION,
-            base,
-            current,
-            duplicate_iou,
-            guards,
-            &names.revision,
-        ))?,
+        revision: crate::prediction::fingerprint(&(VERSION, base, current, duplicate_iou, guards))?,
         cannot_links,
         observations,
-        names,
     })
 }
 
@@ -116,6 +106,5 @@ fn make_group(
         predecessors: BTreeSet::new(),
         identity_assertion: None,
         label_assertion: None,
-        superseded_dossier_names: BTreeSet::new(),
     })
 }

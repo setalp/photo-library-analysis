@@ -17,113 +17,54 @@ private actor SavedClient: EngineCalling {
     }
 }
 
-private actor RefreshClient: EngineCalling {
+private actor StatusClient: EngineCalling {
     var calls: [[String]] = []
-    var publication = "saved-old"
-    var revision: String? = "edit-1"
-    var dirty = true
-    var failures = 0
-    var held = false
-    var continuation: CheckedContinuation<Void, Never>?
-    nonisolated func resetCancellation() { preconditionFailure("Refresh must not resume analysis") }
+    let status: [String: Any]
+    init(_ status: [String: Any]) { self.status = status }
+    nonisolated func resetCancellation() { preconditionFailure("Status must not resume analysis") }
     nonisolated func cancel() {}
     func shutdown() async {}
-    func configure(
-        revision: String?, dirty: Bool, failures: Int = 0, held: Bool = false,
-        publication: String = "saved-old"
-    ) {
-        self.revision = revision
-        self.dirty = dirty
-        self.failures = failures
-        self.held = held
-        self.publication = publication
-    }
-    var exports: Int { calls.filter { $0 == ["export-dossier"] }.count }
-    func release() {
-        continuation?.resume()
-        continuation = nil
-    }
     func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void)
         async throws -> Data
     {
         calls.append(arguments)
-        switch arguments {
-        case ["publication-status"]:
-            return try JSONSerialization.data(withJSONObject: [
-                "publication_id": publication, "refresh_needed": dirty,
-                "refresh_revision": revision as Any? ?? NSNull(),
-            ])
-        case ["export-dossier"]:
-            if held { await withCheckedContinuation { continuation = $0 } }
-            if failures > 0 {
-                failures -= 1
-                throw NSError(
-                    domain: "fixture", code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "Active pipeline owns the writer lock"])
-            }
-            dirty = false
-            publication = "saved-new-\(exports)"
-            return Data("{}".utf8)
-        default:
-            preconditionFailure(
-                "Refresh dispatched inference, preparation, or a report replacement")
-        }
+        precondition(
+            arguments == ["publication-status"], "Following the latest report started other work")
+        return try JSONSerialization.data(withJSONObject: status)
     }
 }
 
 @main struct CheckDossierProjection {
-    @MainActor static func checkSavedRefresh() async throws {
-        let workspace = URL(fileURLWithPath: "/fictional/refresh")
-        let client = RefreshClient()
-        let refresh = DossierRefresh()
-        await client.configure(revision: "edit-1", dirty: true, held: true)
-        let first = Task { try await refresh.check(workspace: workspace, client: client) }
-        let deadline = Date().addingTimeInterval(5)
-        while await client.exports == 0 {
-            precondition(Date() < deadline)
-            await Task.yield()
-        }
-        // Both another poll and another window must leave one export in flight.
-        let overlapping = try await refresh.check(workspace: workspace, client: client, retry: true)
-        let otherWindow = try await DossierRefresh().check(workspace: workspace, client: client)
-        precondition(overlapping == nil && otherWindow == nil)
-        let pendingCalls = await client.calls
-        precondition(pendingCalls == [["publication-status"], ["export-dossier"]])
-        await client.release()
-        let result = try await first.value
-        precondition(result?.publicationID == "saved-new-1" && result?.message == nil)
-        _ = try await refresh.check(workspace: workspace, client: client)
-        var count = await client.exports
-        precondition(count == 1, "Clean status must not start more work")
-
-        await client.configure(revision: "edit-2", dirty: true, failures: 1)
-        let failed = try await refresh.check(workspace: workspace, client: client)
-        precondition(failed?.publicationID == "saved-old")
-        precondition(failed?.message?.contains("writer lock") == true)
-        for _ in 0..<3 { _ = try await refresh.check(workspace: workspace, client: client) }
-        await client.configure(revision: "edit-2", dirty: true, publication: "other-saved")
-        _ = try await refresh.check(workspace: workspace, client: client)
-        count = await client.exports
-        precondition(count == 2, "Polling/pointer changes must not retry the same failed edit")
-        let retried = try await refresh.check(workspace: workspace, client: client, retry: true)
-        precondition(retried?.publicationID == "saved-new-3" && retried?.message == nil)
-
-        await client.configure(revision: "edit-3", dirty: true, failures: 1)
-        _ = try await refresh.check(workspace: workspace, client: client)
-        await client.configure(revision: "edit-4", dirty: true)
-        let newerEdit = try await refresh.check(workspace: workspace, client: client)
-        precondition(newerEdit?.publicationID == "saved-new-5")
-
-        await client.configure(revision: nil, dirty: true, failures: 1)
-        _ = try await refresh.check(workspace: workspace, client: client)
-        _ = try await refresh.check(workspace: workspace, client: client)
-        count = await client.exports
-        precondition(count == 6, "Legacy status without an edit token must also stop retry loops")
-        _ = try await refresh.check(workspace: workspace, client: client, retry: true)
-        count = await client.exports
-        precondition(count == 7)
-        let calls = await client.calls
-        precondition(calls.allSatisfy { $0 == ["publication-status"] || $0 == ["export-dossier"] })
+    /// The report window only reads which report is latest; it never
+    /// rebuilds a report, and one from another app version asks for a new run.
+    @MainActor static func checkLatestStatus() async throws {
+        let workspace = URL(fileURLWithPath: "/fictional/latest")
+        let current = StatusClient([
+            "schema_version": "publication-status-v2", "publication_id": "saved-latest",
+            "dossier_available": true, "current_version": true,
+        ])
+        let status = try await DossierPublicationStatus.load(workspace: workspace, client: current)
+        precondition(status.publicationId == "saved-latest" && status.currentVersion)
+        let other = StatusClient([
+            "schema_version": "publication-status-v2", "publication_id": "saved-other",
+            "dossier_available": true, "current_version": false,
+        ])
+        let older = try await DossierPublicationStatus.load(workspace: workspace, client: other)
+        precondition(older.publicationId == "saved-other" && !older.currentVersion)
+        let calls = await current.calls + other.calls
+        precondition(calls == [["publication-status"], ["publication-status"]])
+        let refusal = NSError(
+            domain: "fixture", code: 1,
+            userInfo: [
+                NSLocalizedDescriptionKey:
+                    "other_version: this report was made by another version of Library Atlas; start a new run"
+            ])
+        precondition(DossierPublicationStatus.isOtherVersion(refusal))
+        precondition(
+            !DossierPublicationStatus.isOtherVersion(
+                NSError(
+                    domain: "fixture", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "missing_saved_artifact: publication"])))
     }
     static func checkAnimalOccurrenceCompatibility() throws {
         let legacy: [String: Any] = [
@@ -265,7 +206,7 @@ private actor RefreshClient: EngineCalling {
         let baseCandidate = (base["candidates"] as! [[String: Any]])[0]
         func finding(
             _ id: String, predicate: String, tier: Int, units: Int,
-            assessment: String = "supported", confirmed: Bool = false,
+            assessment: String = "supported",
             leading: Bool = true, person: String = "p1"
         ) -> [String: Any] {
             var row = base
@@ -276,7 +217,7 @@ private actor RefreshClient: EngineCalling {
             candidate["subject"] = subject
             candidate["object"] = NSNull()
             candidate["assessment"] = assessment
-            candidate["assessment_method"] = confirmed ? "participant_confirmed" : "rules_fallback"
+            candidate["assessment_method"] = "rules_fallback"
             candidate["evidence_tier"] = tier
             candidate["net_independent_support"] = units
             candidate["leading"] = leading
@@ -305,12 +246,11 @@ private actor RefreshClient: EngineCalling {
                 "n-plausible", predicate: "friend_of", tier: 2, units: 4, assessment: "plausible"),
             finding("z-parent", predicate: "parent_of", tier: 3, units: 3),
             finding("m-tie-a", predicate: "friend_of", tier: 2, units: 4),
-            finding("c-confirmed", predicate: "visits", tier: 1, units: 1, confirmed: true),
+            finding("c-weak-visit", predicate: "visits", tier: 1, units: 1),
             finding(
                 "ignored-alternative", predicate: "parent_of", tier: 9, units: 99, leading: false),
             finding(
-                "other-person", predicate: "parent_of", tier: 3, units: 9, confirmed: true,
-                person: "p3"),
+                "other-person", predicate: "parent_of", tier: 3, units: 9, person: "p3"),
         ]
         var rankedSnapshot = snapshot
         rankedSnapshot["predictions"] = rows
@@ -319,7 +259,7 @@ private actor RefreshClient: EngineCalling {
                 as [String: Any]
         }
         summaries.append([
-            "text": "Two cited saved conclusions", "prediction_ids": ["m-tie-b", "z-parent"],
+            "text": "Two cited saved conclusions", "prediction_ids": ["m-tie-b", "x-weak"],
             "subjects": rows[0]["subjects"]!,
         ])
         rankedSnapshot["summary"] = summaries
@@ -331,8 +271,9 @@ private actor RefreshClient: EngineCalling {
         }
         let publication = try decode(rankedSnapshot)
         let expected = [
-            "c-confirmed", "z-parent", "m-more-support", "m-tie-a", "m-tie-b", "n-plausible",
-            "x-weak", "a-observed-travel", "b-visit", "a-generic", "ignored-alternative",
+            "z-parent", "m-more-support", "m-tie-a", "m-tie-b", "n-plausible",
+            "x-weak", "a-observed-travel", "b-visit", "c-weak-visit", "a-generic",
+            "ignored-alternative",
         ]
         let focused = publication.findings(for: "p1")
         precondition(
@@ -349,7 +290,7 @@ private actor RefreshClient: EngineCalling {
             "A restored other-person focus must still show only the owner")
         precondition(
             publication.findings(for: "p1", domain: "places").map(\.id) == [
-                "c-confirmed", "b-visit",
+                "b-visit", "c-weak-visit",
             ])
         let original = Dictionary(
             uniqueKeysWithValues: publication.dossier.predictions.map { ($0.id, $0) })
@@ -364,13 +305,10 @@ private actor RefreshClient: EngineCalling {
             publication.dossier.predictions.map(\.id) == rows.map { $0["id"] as! String },
             "Saved prediction order must remain immutable")
         precondition(publication.reader == "Unchanged saved reader")
+        // A response without an owner scope (only an older build wrote one)
+        // shows no report text, never a projection of its findings.
         precondition(!publication.ownerReport.contains("other-person"))
-        for finding in focused {
-            precondition(publication.ownerReport.contains(finding.detail))
-            precondition(publication.ownerReport.contains("Prediction `\(finding.id)`"))
-            precondition(
-                finding.sourceExamples.allSatisfy { publication.ownerReport.contains("`\($0)`") })
-        }
+        precondition(publication.ownerReport != publication.reader)
         for focus in [nil, "p1", "p3"] as [String?] {
             let findings = publication.findings(for: focus)
             let positions = Dictionary(
@@ -388,7 +326,7 @@ private actor RefreshClient: EngineCalling {
         }
         precondition(
             publication.overviewSummary(for: "p1").contains {
-                $0.predictionIds == ["m-tie-b", "z-parent"]
+                $0.predictionIds == ["m-tie-b", "x-weak"]
             }, "Multi-finding citations must stay intact")
         rankedSnapshot["predictions"] = Array(rows.reversed())
         let reversed = try decode(rankedSnapshot)
@@ -596,7 +534,7 @@ private actor RefreshClient: EngineCalling {
             .write(to: URL(fileURLWithPath: output))
     }
     static func main() async throws {
-        try await checkSavedRefresh()
+        try await checkLatestStatus()
         try checkAnimalOccurrenceCompatibility()
         let contract =
             try JSONSerialization.jsonObject(

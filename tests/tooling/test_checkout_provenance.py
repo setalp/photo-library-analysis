@@ -82,6 +82,17 @@ class CheckoutProvenanceTests(unittest.TestCase):
             checkout_provenance.verify(self.root)
         checkout_provenance.verify(self.root, allow_unpatched=True)
 
+    def test_superseded_patch_revision_passes_only_before_repatching(self):
+        older = self.patched + b'let older = true\n'
+        (self.gemma / checkout_provenance.GEMMA_SOURCE).write_bytes(older)
+        manifest = self.root / 'patches/gemma4-final-prompt-logits.json'
+        pin = json.loads(manifest.read_text())
+        pin['superseded_patched_source_sha256'] = [hashlib.sha256(older).hexdigest()]
+        manifest.write_text(json.dumps(pin))
+        with self.assertRaisesRegex(ValueError, 'Gemma source differs'):
+            checkout_provenance.verify(self.root)
+        checkout_provenance.verify(self.root, allow_unpatched=True)
+
     def test_other_patch_and_wrong_patch_base_fail(self):
         source = self.gemma / checkout_provenance.GEMMA_SOURCE
         source.write_bytes(self.patched + b'let extra = true\n')

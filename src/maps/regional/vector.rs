@@ -402,6 +402,12 @@ pub fn decode(
             {
                 names.insert("name".into(), number.into());
             }
+            // Unnamed building outlines are most of a city's map data and serve
+            // no lookup (only a named building can name a place). Leaving them
+            // out lets several times more regions fit the install limit.
+            if feature_kind == FeatureKind::Building && names.is_empty() {
+                continue;
+            }
             // Provider tile IDs identify tile fragments, never Atlas physical sites.
             let geometries = geometry(
                 &commands,

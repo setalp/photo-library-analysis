@@ -1,6 +1,7 @@
 #![cfg(unix)]
 #[path = "support/pipeline.rs"]
 mod pipeline_fixture;
+mod support;
 use pipeline_fixture::run_confirming_fixture_review;
 
 use library_atlas::{
@@ -49,6 +50,10 @@ for line in sys.stdin:
     body={'faces':[{'box':[0.1+j*0.3,0.1,0.2,0.3],'detection_confidence':1.0,'embedding':[float(k==j) for k in range(128)],'thumbnail':''} for j in range(2)]}
    else:body={'ocr':[]}
   if r.get('faces') and Path(__file__).with_suffix('.facefail').exists(): body={'error':'Controlled native face failure'}
+  if r.get('faces') and Path(__file__).with_suffix('.facefail-some').exists():
+   body={'error':'Controlled native face failure'} if index(r)%4==1 else {'faces':[{'box':[0.4,0.1,0.2,0.3],'detection_confidence':1.0,'embedding':[1.0]+[0.0]*127,'thumbnail':''}],'ocr':[]}
+  if r.get('faces') and Path(__file__).with_suffix('.facefail-faceless').exists():
+   body={'error':'Controlled native face failure'} if index(r)%4==1 else {'faces':[],'ocr':[]}
  elif 'measure' in r:body={'measurements':[{'id':q['id'],'input_tokens':100} for q in r['measure']]}
  elif 'batch' in r:
   if log.with_suffix('.fail').exists():
@@ -59,6 +64,8 @@ for line in sys.stdin:
  else:
   schema=json.loads(r['schema'])
   if 'facts' in schema.get('properties',{}): out={'facts':[]}
+  elif 'mentions' in schema.get('properties',{}):
+   out={'mentions':[],'statements':[],'dates':[],'normalizations':[]}
   elif set(schema['properties'])=={'basis'}:
    evidence=json.loads(r['prompt'].rsplit('\n',1)[1])['evidence'][0]
    out={'basis':[evidence['id']]}
@@ -66,7 +73,7 @@ for line in sys.stdin:
    allowed=schema['properties']['findings']['items']['properties']['source_ids']['items']['enum']
    description=schema['properties']['findings']['items']['properties']['description'].get('enum',['A tree is visible in the supplied source.'])[0]
    out={'findings':[{'description':description,'status':'source_description','source_ids':allowed[:1],'conflicting_source_ids':[],'alternatives':[]}],'limitations':['Fictional integration fixture.']}
-  body={'id':r['id'],'body':out}
+  body={'id':r['id'],'body':out,'output_tokens':20}
  print(json.dumps(body),flush=True)
 "#,
     )
@@ -102,8 +109,7 @@ fn selected_native_failures_cannot_pass_completion_and_exclusions_are_explicit()
         );
         if excluded {
             for row in late {
-                library_atlas::evidence::exclude(&store, &row.asset, true, "Excluded fixture")
-                    .unwrap();
+                support::exclude(&store, &row.asset, true);
             }
         }
         fs::write(worker.with_extension("facefail"), "controlled failure").unwrap();
@@ -148,7 +154,9 @@ fn excluding_failed_initial_sources_settles_active_coverage_without_retrying_the
     let root = tempfile::tempdir().unwrap();
     let (archive, worker, model) = fixture(root.path());
     let assets = pipeline_fixture::analysis_assets(root.path());
-    fs::write(worker.with_extension("facefail"), "controlled failure").unwrap();
+    // Some face scans fail, so the review still finds someone to mark as
+    // "This is me": a scan that failed everywhere cannot continue without one.
+    fs::write(worker.with_extension("facefail-some"), "controlled failure").unwrap();
     let mut store = Store::open(&root.path().join("run")).unwrap();
     let opts = |stop| Options {
         archives: std::slice::from_ref(&archive),
@@ -168,13 +176,66 @@ fn excluding_failed_initial_sources_settles_active_coverage_without_retrying_the
             > 0
     );
     for source in library_atlas::scouting::plan(&store).unwrap().faces {
-        library_atlas::evidence::exclude(&store, &source, true, "Excluded failed fixture").unwrap();
+        support::exclude(&store, &source, true);
     }
-    fs::remove_file(worker.with_extension("facefail")).unwrap();
+    fs::remove_file(worker.with_extension("facefail-some")).unwrap();
     let done = run_confirming_fixture_review(&mut store, opts(None), &assets, |_| {}).unwrap();
     assert_eq!(done["plan"]["state"], "complete", "{done}");
     assert_eq!(
         done["plan"]["outcomes"]["completion_audit"]["complete"],
         true
+    );
+}
+
+#[test]
+fn a_faceless_library_with_unreadable_photos_continues_without_an_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let (archive, worker, model) = fixture(root.path());
+    let assets = pipeline_fixture::analysis_assets(root.path());
+    // No photo shows a face and some photos cannot be scanned at all.
+    fs::write(
+        worker.with_extension("facefail-faceless"),
+        "controlled failure",
+    )
+    .unwrap();
+    let mut store = Store::open(&root.path().join("run")).unwrap();
+    let opts = |archives| Options {
+        archives,
+        native: &worker,
+        inference: &worker,
+        model: &model,
+        percent: 1.,
+        max_seconds: None,
+        stop_after: None,
+    };
+    let waiting = pipeline::run(
+        &mut store,
+        opts(std::slice::from_ref(&archive)),
+        false,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        waiting["plan"]["state"], "awaiting_face_review",
+        "{waiting}"
+    );
+    assert!(
+        waiting["plan"]["outcomes"]["scout_final"]["failed"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{waiting}"
+    );
+    assert!(library_atlas::scouting::people(&store).unwrap().is_empty());
+    assert_eq!(waiting["no_faces_found"], true, "{waiting}");
+    let finished = pipeline::run(&mut store, opts(&[]), true, Some(&assets), |_| {}).unwrap();
+    assert_ne!(
+        finished["plan"]["state"], "awaiting_face_review",
+        "{finished}"
+    );
+    assert_eq!(
+        finished["plan"]["outcomes"]["face_review"]["outcome"], "user_confirmed",
+        "{finished}"
     );
 }

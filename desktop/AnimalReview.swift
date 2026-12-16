@@ -12,10 +12,6 @@ struct AnimalReviewSnapshot: Decodable, Equatable, Sendable {
     let embedded: Int
     let total: Int
     let groups: [AnimalReviewGroup]
-    var publicationRefresh: AnimalPublicationRefresh? = nil
-}
-struct AnimalPublicationRefresh: Decodable, Equatable, Sendable {
-    let state: String?
 }
 struct AnimalThumbnailSource: Codable, Hashable, Sendable {
     let sourceId: String
@@ -40,6 +36,8 @@ struct AnimalReviewSuggestion: Decodable, Equatable, Sendable {
     let id: String
     let cosine: Double
     let basis: String
+    /// Rank-based hint (`mutual_best`, `best`, `ranked_best_by_other`); never identity.
+    var hint: String? = nil
 }
 
 enum AnimalReviewMatches {
@@ -58,6 +56,31 @@ enum AnimalReviewMatches {
             if first.sightings != second.sightings { return first.sightings > second.sightings }
             return first.id < second.id
         }
+    }
+    static func isStrong(_ candidate: AnimalReviewGroup, for primary: AnimalReviewGroup) -> Bool {
+        primary.suggestedGroups?.contains { $0.id == candidate.id && $0.hint != nil } == true
+    }
+    /// The one proactive hint for an unnamed group: its own nearest match first.
+    static func likely(for group: AnimalReviewGroup, in groups: [AnimalReviewGroup])
+        -> AnimalReviewGroup?
+    {
+        guard group.label == nil, let suggestions = group.suggestedGroups else { return nil }
+        let preferred =
+            suggestions.first { $0.hint == "mutual_best" || $0.hint == "best" }
+            ?? suggestions.first { $0.hint != nil }
+        guard let preferred else { return nil }
+        return groups.first { $0.id == preferred.id && $0.species == group.species }
+    }
+    /// Keeps the named (or larger) group and its name; the other group is merged into it.
+    static func mergePlan(_ first: AnimalReviewGroup, _ second: AnimalReviewGroup)
+        -> (keep: AnimalReviewGroup, merging: AnimalReviewGroup, name: String)
+    {
+        let ordered = [first, second].sorted {
+            if ($0.label != nil) != ($1.label != nil) { return $0.label != nil }
+            if $0.sightings != $1.sightings { return $0.sightings > $1.sightings }
+            return $0.id < $1.id
+        }
+        return (ordered[0], ordered[1], ordered[0].label ?? ordered[1].label ?? "")
     }
 }
 struct AnimalNameDraft {
@@ -154,36 +177,83 @@ struct AnimalReviewCard: View, Equatable {
     var showsCheckbox = true
     let loadThumbnails: ([AnimalThumbnailSource]) async -> [String]
     let action: () -> Void
+    /// Proactive, user-confirmed hint; merging is undoable from the Undo menu.
+    var likelyMatch: AnimalReviewGroup? = nil
+    var mergeLikely: (() -> Void)? = nil
 
     static func == (left: Self, right: Self) -> Bool {
         left.group == right.group && left.selected == right.selected
             && left.enabled == right.enabled && left.showsCheckbox == right.showsCheckbox
+            && left.likelyMatch == right.likelyMatch
+            && (left.mergeLikely == nil) == (right.mergeLikely == nil)
     }
+    private var showsHint: Bool { !showsCheckbox && likelyMatch != nil && mergeLikely != nil }
     var body: some View {
-        Button(action: action) {
-            AnimalGroupPreview(group: group, loadThumbnails: loadThumbnails).padding(12).padding(
-                .top, 15
-            )
-            .frame(maxWidth: .infinity)
-            .background(
-                selected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07),
-                in: RoundedRectangle(cornerRadius: 12)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12).strokeBorder(
-                    selected ? Color.accentColor : Color.secondary.opacity(0.12),
-                    lineWidth: selected ? 2 : 1)
-            )
-            .overlay(alignment: .topTrailing) {
-                if showsCheckbox {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                        .padding(8).accessibilityHidden(true)
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: action) {
+                AnimalGroupPreview(group: group, loadThumbnails: loadThumbnails).padding(12)
+                    .padding(.top, showsHint ? 3 : 15)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(showsCheckbox ? "Select group" : "Review animal")
+            if showsHint, let likelyMatch, let mergeLikely {
+                AnimalLikelyMatchHint(
+                    match: likelyMatch, loadThumbnails: loadThumbnails, merge: mergeLikely
+                )
+                .padding(.horizontal, 12).padding(.bottom, 10)
             }
-        }.buttonStyle(.plain).disabled(!enabled)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .help(showsCheckbox ? "Select group" : "Review animal")
+        }
+        .disabled(!enabled)
+        .background(
+            selected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07),
+            in: RoundedRectangle(cornerRadius: 12)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12).strokeBorder(
+                selected ? Color.accentColor : Color.secondary.opacity(0.12),
+                lineWidth: selected ? 2 : 1)
+        )
+        .overlay(alignment: .topTrailing) {
+            if showsCheckbox {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .padding(8).accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+private struct AnimalLikelyMatchHint: View {
+    let match: AnimalReviewGroup
+    let loadThumbnails: ([AnimalThumbnailSource]) async -> [String]
+    let merge: () -> Void
+    @State private var fetched: [String] = []
+    private var thumbnail: String { match.thumbnails.first ?? fetched.first ?? "" }
+    var body: some View {
+        HStack(spacing: 6) {
+            AnimalThumbnail(groupId: match.id, index: 0, thumbnail: thumbnail, size: 24)
+            Text(match.label.map { "Same as \($0)?" } ?? "Possible match")
+                .font(.caption).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            Button("Merge", action: merge).controlSize(.small)
+                .help(
+                    "Possibly the same animal as \(match.displayName). Merge these groups; you can undo this from the Undo menu."
+                )
+        }
+        .padding(.horizontal, 6).padding(.vertical, 4)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .task(id: match.thumbnailSources) {
+            fetched = []
+            guard match.thumbnails.isEmpty, let sources = match.thumbnailSources,
+                !sources.isEmpty
+            else { return }
+            let loaded = await loadThumbnails(Array(sources.prefix(1)))
+            guard !Task.isCancelled else { return }
+            fetched = loaded
+        }
     }
 }
 
@@ -253,9 +323,9 @@ struct AnimalReviewEditor: View {
                         TextField("Search animals", text: $query).textFieldStyle(.roundedBorder)
                             .frame(width: 220)
                     }
-                    if primary.suggestedGroups?.isEmpty == false {
+                    if primary.suggestedGroups?.contains(where: { $0.hint != nil }) == true {
                         Text(
-                            "Similar-looking groups appear first. Select only those showing the same animal."
+                            "Possible matches appear first, then other groups by similar appearance. Select only those showing the same animal."
                         )
                         .font(.callout).foregroundStyle(.secondary)
                     }
@@ -273,10 +343,8 @@ struct AnimalReviewEditor: View {
                                         AnimalGroupPreview(
                                             group: candidate,
                                             loadThumbnails: model.loadAnimalThumbnails)
-                                        if primary.suggestedGroups?.contains(where: {
-                                            $0.id == candidate.id
-                                        }) == true {
-                                            Text("Suggested match").font(.caption).foregroundStyle(
+                                        if AnimalReviewMatches.isStrong(candidate, for: primary) {
+                                            Text("Possible match").font(.caption).foregroundStyle(
                                                 .tint)
                                         }
                                     }

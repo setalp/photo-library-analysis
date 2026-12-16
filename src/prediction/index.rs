@@ -23,11 +23,6 @@ pub struct EvidenceIndex {
     /// transport for library statistics; never saved or fingerprinted.
     #[serde(skip)]
     pub appearances: BTreeMap<String, BTreeSet<String>>,
-    /// Document holders the user assigned to a person, or whose "probably your
-    /// documents" guess the user rejected. The owner guess leaves them alone.
-    /// Rebuilt from the review history on every derivation.
-    #[serde(skip)]
-    pub settled_holders: BTreeSet<String>,
 }
 pub fn capture_date(asset: &Asset) -> Option<DateValue> {
     if asset.date_conflict {
@@ -71,8 +66,66 @@ fn source_period(asset: &Asset) -> Period {
 
 impl EvidenceIndex {
     pub fn analytical_revision(&self) -> Result<String> {
-        // Display labels, thumbnail choices and provider queue state are absent.
-        let basis = fingerprint(&(
+        // One derivation asks for this about ten times, mostly over unchanged
+        // inputs (providers are not part of it), and each answer canonicalizes
+        // every library photo's metadata. A plain digest of the same inputs,
+        // written straight to the hasher, finds the repeats; the canonical
+        // fingerprint itself is unchanged.
+        use sha2::{Digest, Sha256};
+        use std::cell::RefCell;
+        thread_local! {
+            static LAST: RefCell<Option<(Vec<u8>, String)>> = const { RefCell::new(None) };
+        }
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let inputs = self.revision_inputs();
+        let mut writer = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut writer, &(&inputs, &self.scope))?;
+        let key = writer.0.finalize().to_vec();
+        if let Some(saved) = LAST.with(|last| {
+            last.borrow()
+                .as_ref()
+                .filter(|(saved, _)| *saved == key)
+                .map(|(_, revision)| revision.clone())
+        }) {
+            return Ok(saved);
+        }
+        let basis = fingerprint(&inputs)?;
+        drop(inputs);
+        let revision = match &self.scope {
+            Some(scope) => fingerprint(&(&basis, scope))?,
+            None => basis,
+        };
+        LAST.with(|last| *last.borrow_mut() = Some((key, revision.clone())));
+        Ok(revision)
+    }
+    /// What the analytical revision covers. Display labels, thumbnail choices
+    /// and provider queue state are absent.
+    #[allow(clippy::type_complexity)]
+    fn revision_inputs(
+        &self,
+    ) -> (
+        Vec<&String>,
+        Vec<(&SubjectRef, &String, &Vec<Alias>, &BTreeSet<Dependency>)>,
+        Vec<(
+            &String,
+            &Option<String>,
+            &Option<String>,
+            bool,
+            &Option<[f64; 2]>,
+            bool,
+            &crate::model::Metadata,
+        )>,
+    ) {
+        (
             self.evidence.keys().collect::<Vec<_>>(),
             self.entities
                 .values()
@@ -99,11 +152,7 @@ impl EvidenceIndex {
                     )
                 })
                 .collect::<Vec<_>>(),
-        ))?;
-        match &self.scope {
-            Some(scope) => fingerprint(&(&basis, scope)),
-            None => Ok(basis),
-        }
+        )
     }
     pub fn insert(&mut self, mut row: EvidenceRecord) -> Result<String> {
         row.id = row.content_id()?;
@@ -240,6 +289,12 @@ fn visible_description(visible: &crate::grounding::Visible) -> Option<String> {
         (false, false) => Some(format!("{subject}: {detail}")),
     }
 }
+
+/// Producer of "pictured together" rows read from reviewed face matches alone.
+pub const FACE_COPRESENCE: &str = "face-copresence-v1";
+/// More reviewed people than this in one unobserved photo is a group shot:
+/// it says little about any one pair.
+const FACE_COPRESENCE_MAX: usize = 4;
 
 fn person_appearances(
     asset: &Asset,
@@ -381,6 +436,56 @@ fn person_appearances(
         .collect()
 }
 
+/// Links the owner to each member of a recurring group of named people, one
+/// row per member photo inside the group's years. The owner holds the camera,
+/// so these people are rarely pictured with the owner; without this row a
+/// colleague or classmate never reaches the relationship guess.
+fn library_circles(
+    index: &mut EvidenceIndex,
+    reviewed: &BTreeSet<String>,
+    units: &evidence_units::EvidenceUnits,
+) -> Result<()> {
+    let Some(owner) = index
+        .entities
+        .values()
+        .find(|e| e.owner)
+        .map(|e| e.subject.clone())
+    else {
+        return Ok(());
+    };
+    let named: BTreeSet<_> = reviewed
+        .iter()
+        .filter(|id| **id != owner.id)
+        .cloned()
+        .collect();
+    let circles = super::circles::find(&index.appearances, &index.sources, &named);
+    let circles = super::circles::with_owner(circles, &index.appearances, &owner.id);
+    for circle in circles {
+        for (member, photos) in &circle.photos {
+            let Some(subject) = index.entities.get(member).map(|e| e.subject.clone()) else {
+                continue;
+            };
+            for photo in photos {
+                let Some(asset) = index.sources.get(photo).cloned() else {
+                    continue;
+                };
+                index.insert(row(
+                    &asset,
+                    EvidenceFeature::Context {
+                        feature: ContextFeature::LibraryCircle,
+                        subjects: vec![owner.clone(), subject.clone()],
+                        polarity: Polarity::Positive,
+                    },
+                    super::circles::VERSION,
+                    units,
+                    BindingReliability::SourceBound,
+                ))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn build(store: &Store) -> Result<EvidenceIndex> {
     let _snapshot = store.snapshot()?;
     let inventory = evidence::active_inventory(store)?;
@@ -399,12 +504,13 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
         providers: BTreeMap::new(),
         scope: None,
         appearances: BTreeMap::new(),
-        settled_holders: BTreeSet::new(),
     };
     let generation = store
         .get("scout_version")?
         .unwrap_or_else(|| "native-unavailable".into());
     let mut by_source = BTreeMap::<String, Vec<(SubjectRef, String)>>::new();
+    // The owner and the people the owner named at review.
+    let mut reviewed = BTreeSet::<String>::new();
     for person in scouting::people(store)? {
         let faces: Vec<_> = person
             .faces
@@ -413,6 +519,14 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
             .collect();
         if faces.is_empty() {
             continue;
+        }
+        if person.owner
+            || person
+                .label
+                .as_deref()
+                .is_some_and(|l| !l.trim().is_empty())
+        {
+            reviewed.insert(person.id.clone());
         }
         let membership = fingerprint(&faces.iter().map(|f| &f.id).collect::<BTreeSet<_>>())?;
         let subject = SubjectRef {
@@ -497,6 +611,30 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
             .get(&asset.id)
             .and_then(|v| serde_json::from_value::<Grounded>(v.clone()).ok())
         else {
+            // The owner holds the camera, so photos of the two of them are
+            // rare and few of them are ever observed. A face match the owner
+            // reviewed still shows who was there; without it a person in a
+            // hundred photos never reaches the relationship guess.
+            let together: BTreeSet<_> = by_source
+                .get(&asset.id)
+                .into_iter()
+                .flatten()
+                .filter(|(s, _)| reviewed.contains(&s.id))
+                .map(|(s, _)| s.clone())
+                .collect();
+            if together.len() > 1 && together.len() <= FACE_COPRESENCE_MAX {
+                index.insert(row(
+                    asset,
+                    EvidenceFeature::Context {
+                        feature: ContextFeature::Copresence,
+                        subjects: together.into_iter().collect(),
+                        polarity: Polarity::Positive,
+                    },
+                    FACE_COPRESENCE,
+                    &units,
+                    BindingReliability::SourceBound,
+                ))?;
+            }
             continue;
         };
         let members: Vec<_> = by_source
@@ -619,6 +757,7 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
             }
         }
     }
+    library_circles(&mut index, &reviewed, &units)?;
     let mut ocr = crate::verification::records(store)?;
     ocr.retain(|s, _| index.sources.contains_key(s));
     for (source, record) in &ocr {
@@ -658,6 +797,8 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
             index.insert(record)?;
         }
     }
+    // The library's usual date order, worked out once for all facts.
+    let date_order = super::domains::DateOrder::default();
     for fact in connected::document_facts(store, &ocr)? {
         let Some(asset) = index.sources.get(&fact.source).cloned() else {
             continue;
@@ -711,7 +852,10 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
                 let mut date = row(
                     &asset,
                     EvidenceFeature::Date {
-                        value: super::domains::parse_date_literal(&fact.document_date),
+                        value: super::domains::parse_date_in(
+                            &fact.document_date,
+                            date_order.month_first(&index.sources, Some(&asset.id)),
+                        ),
                         subject: Some(holder.clone()),
                         role: "document_date".into(),
                     },

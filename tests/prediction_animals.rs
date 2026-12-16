@@ -38,7 +38,6 @@ fn fixture() -> (
     let mut index = EvidenceIndex {
         scope: None,
         appearances: Default::default(),
-        settled_holders: Default::default(),
         schema_version: "dossier-evidence-index-v1".into(),
         revision: String::new(),
         entities: BTreeMap::new(),
@@ -216,7 +215,6 @@ fn snapshot(
         identity_lineage: vec![],
         maps: vec![],
         animals: output.cards.clone(),
-        edits: vec![],
         geography: geographic::GeographicProjection {
             schema_version: geographic::VERSION.into(),
             revision: "fixture".into(),
@@ -900,7 +898,6 @@ fn explicit_display_merge_keeps_unknown_and_unembedded_sightings_without_new_sup
         &snapshot.identity_lineage,
         &snapshot.maps,
         &original_old_wire["cards"],
-        &snapshot.edits,
         &snapshot.geography,
     ))
     .unwrap();
@@ -963,8 +960,10 @@ fn display_merge_cannot_override_rejected_physical_identity_or_changed_generatio
 }
 
 #[test]
-fn explicit_unknown_display_group_is_optional_and_names_alone_never_merge() {
-    for explicit in [false, true] {
+fn a_merged_or_named_display_group_is_one_card_and_an_untouched_one_is_not() {
+    // (merged, named): naming a group of several sightings links them as one
+    // animal just as merging does; a group left alone links nothing.
+    for (explicit, named) in [(false, false), (false, true), (true, true)] {
         let directory = tempfile::tempdir().unwrap();
         let store = library_atlas::store::Store::open(directory.path()).unwrap();
         let (mut index, detections, _, _) = fixture();
@@ -974,12 +973,22 @@ fn explicit_unknown_display_group_is_optional_and_names_alone_never_merge() {
             None,
             explicit,
         );
+        if !named {
+            let mut state: serde_json::Value =
+                serde_json::from_str(&store.get("animal-review-state-1").unwrap().unwrap())
+                    .unwrap();
+            state["groups"][0]["label"] = serde_json::Value::Null;
+            state["groups"][0]["label_assertion"] = serde_json::Value::Null;
+            store
+                .write(|tx| tx.set("animal-review-state-1", &state.to_string()))
+                .unwrap();
+        }
         let mut output =
             animal_domain::project(&detections, None, &[], &[], &BTreeMap::new(), &mut index)
                 .unwrap();
         let evidence = serde_json::to_value(&index.evidence).unwrap();
         animal_domain::apply_display_feedback(&store, &mut output, &mut index).unwrap();
-        assert_eq!(output.cards.len(), if explicit { 1 } else { 2 });
+        assert_eq!(output.cards.len(), if explicit || named { 1 } else { 2 });
         assert!(output.predictions.is_empty());
         assert!(output.cards.iter().all(|c| {
             c.subject.membership_revision.is_none()

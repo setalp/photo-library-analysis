@@ -142,6 +142,16 @@ pub fn independent_signals(store: &Store, index: &EvidenceIndex) -> Result<BTree
     }
     let mut out = BTreeSet::new();
     for row in index.evidence.values() {
+        // Group membership is a library count, not something seen in a photo.
+        if matches!(
+            row.feature,
+            EvidenceFeature::Context {
+                feature: ContextFeature::LibraryCircle,
+                ..
+            }
+        ) {
+            continue;
+        }
         if !row
             .root_sources
             .iter()
@@ -360,6 +370,28 @@ pub fn select(
                 .insert(person.id.clone());
         }
     }
+    let owner = index
+        .scope
+        .as_ref()
+        .and_then(|s| s.owner.as_ref())
+        .map(|s| s.id.as_str());
+    // With no broad reserve (a focused sample), the first pass already holds
+    // each named person's best photos with the owner. A follow-up then only
+    // fetches photos of the owner with a named person in an open relationship
+    // question who still has fewer analysed photos with the owner than the
+    // first pass gives each person (some failed, were excluded, or the share
+    // ran out); otherwise discovery ends without a round.
+    let gaps: Option<BTreeSet<String>> = (budget.policy.broad_reserve == 0).then(|| {
+        owner.map_or_else(BTreeSet::new, |owner| {
+            pair_gaps(
+                &questions,
+                observed.keys(),
+                &people,
+                owner,
+                &pair_ranks(index, owner),
+            )
+        })
+    });
     let represented: BTreeSet<_> = observed
         .keys()
         .filter_map(|s| units.source_units.get(s).map(|u| u.episode_id.clone()))
@@ -375,6 +407,11 @@ pub fn select(
             && scope::allows_source(index, &a.id)
             && !budget.visual_sources.contains(&a.id)
             && !observed.contains_key(&a.id)
+            && gaps.as_ref().is_none_or(|gaps| {
+                people.get(&a.id).is_some_and(|present| {
+                    owner.is_some_and(|o| present.contains(o)) && !present.is_disjoint(gaps)
+                })
+            })
     }) {
         let mut reasons = Vec::new();
         let episode = units
@@ -386,11 +423,6 @@ pub fn select(
         if uncovered {
             reasons.push("Uncovered episode or period; competing/broad coverage".into());
         }
-        let owner = index
-            .scope
-            .as_ref()
-            .and_then(|s| s.owner.as_ref())
-            .map(|s| s.id.as_str());
         let matched: usize = questions
             .iter()
             .map(|q| question_match(q, people.get(&asset.id), owner))
@@ -491,6 +523,63 @@ pub fn select(
     jobs::authorize_tranche(store, tranche)?;
     Ok(Some(plan))
 }
+/// Named people by photos shared with the owner across the scanned library,
+/// most first: the order the first pass and the pair-photo guess use.
+fn pair_ranks(index: &EvidenceIndex, owner: &str) -> Vec<String> {
+    let empty = BTreeSet::new();
+    let own = index.appearances.get(owner).unwrap_or(&empty);
+    let mut ranked: Vec<_> = index
+        .scope
+        .iter()
+        .flat_map(|scope| &scope.named_subject_ids)
+        .filter(|id| id.as_str() != owner)
+        .map(|id| {
+            let shared = index
+                .appearances
+                .get(id)
+                .map_or(0, |photos| photos.intersection(own).count());
+            (std::cmp::Reverse(shared), id.clone())
+        })
+        .collect();
+    ranked.sort();
+    ranked.into_iter().map(|(_, id)| id).collect()
+}
+/// Named people in an open relationship question with the owner who have
+/// fewer analysed photos with the owner than a focused first pass gives
+/// someone of their rank (`ranks`, most photographed first): the only people
+/// a focused sample's follow-up fetches photos of.
+fn pair_gaps<'a>(
+    questions: &[Question],
+    observed: impl Iterator<Item = &'a String>,
+    people: &BTreeMap<String, BTreeSet<String>>,
+    owner: &str,
+    ranks: &[String],
+) -> BTreeSet<String> {
+    let mut analysed = BTreeMap::<&str, usize>::new();
+    for present in observed
+        .filter_map(|source| people.get(source))
+        .filter(|present| present.contains(owner))
+    {
+        for id in present {
+            *analysed.entry(id.as_str()).or_default() += 1;
+        }
+    }
+    let quota = |id: &str| {
+        ranks
+            .iter()
+            .position(|r| r == id)
+            .map_or(crate::sampling::PAIR_TAIL, crate::sampling::pair_quota)
+    };
+    questions
+        .iter()
+        .filter(|q| q.domain == "relationships" && q.subjects.contains(owner))
+        .flat_map(|q| &q.subjects)
+        .filter(|id| {
+            id.as_str() != owner && analysed.get(id.as_str()).copied().unwrap_or(0) < quota(id)
+        })
+        .cloned()
+        .collect()
+}
 /// Retrieval only: a native membership is not evidence of a relationship or
 /// physical presence. Owner-only photos must not match every named connection.
 fn question_match(
@@ -539,14 +628,16 @@ fn source_current(
     if source.is_none() || expected_scope.is_none() {
         return Ok(source);
     }
+    Ok((identity(store)?.as_deref() == expected_scope).then_some(dependency.id.clone()))
+}
+/// The owner and named people now. Selection picked each source from the
+/// complete evidence under this identity, so an unchanged identity keeps the
+/// selection valid; re-deriving relevance from a partial index here would
+/// reject sources that only the complete evidence connects to a named person.
+fn identity(store: &Store) -> Result<Option<String>> {
     let mut current = index::build(store)?;
-    review::apply_bindings(store, &mut current)?;
     scope::configure(store, &mut current, &[])?;
-    Ok(
-        (scope::identity_revision(&current)?.as_deref() == expected_scope
-            && scope::allows_source(&current, &dependency.id))
-        .then_some(dependency.id.clone()),
-    )
+    scope::identity_revision(&current)
 }
 fn require_scope(store: &Store, source: &str, expected_scope: Option<&str>) -> Result<()> {
     if expected_scope.is_some() {
@@ -689,7 +780,14 @@ fn observe(
                         .min(Duration::from_millis(policy::STARTUP_DEADLINE_MS)),
                 )?);
             }
-            let request = json!({"id":id,"image":original.path(),"prompt":prompt,"schema":crate::worker::schema_text(&schema),"max_tokens":config.max_tokens});
+            // Same text as the job's frozen prompt, with shared instructions first.
+            let request = crate::visual::observation_request(
+                &id,
+                original.path(),
+                &context,
+                &schema,
+                config.max_tokens,
+            )?;
             if job.prepared.is_none() {
                 let measurement = worker.as_mut().unwrap().request_bounded(
                     &json!({"measure":[request.clone()]}),
@@ -788,20 +886,13 @@ pub fn run_tranche(
         if plan.completed_sources.contains(&source) {
             continue;
         }
-        if plan.scope_revision.is_some() {
-            let mut current = index::build(store)?;
-            review::apply_bindings(store, &mut current)?;
-            scope::configure(store, &mut current, &[])?;
-            if scope::identity_revision(&current)? != plan.scope_revision
-                || !scope::allows_source(&current, &source)
-            {
-                plan.failures.insert(
-                    source.clone(),
-                    "Dossier selection changed; source was not dispatched".into(),
-                );
-                plan.completed_sources.insert(source);
-                continue;
-            }
+        if plan.scope_revision.is_some() && identity(store)? != plan.scope_revision {
+            plan.failures.insert(
+                source.clone(),
+                "Dossier selection changed; source was not dispatched".into(),
+            );
+            plan.completed_sources.insert(source);
+            continue;
         }
         if evidence::excluded(store)?.contains(&source) {
             plan.failures

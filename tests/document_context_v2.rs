@@ -265,7 +265,7 @@ fn bounded_document_pass_finishes_with_honest_gaps_and_resume_adds_no_attempts()
         plan["packets"][0]["source"].as_str().unwrap(),
         plan["deferred_sources"][0].as_str().unwrap(),
     ] {
-        library_atlas::evidence::exclude(&s, source, true, "test exclusion").unwrap();
+        support::exclude(&s, source, true);
     }
     let active = extraction::status(&s).unwrap();
     assert_eq!(active["attempts"], 60);

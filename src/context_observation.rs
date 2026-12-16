@@ -37,12 +37,7 @@ pub fn contract() -> String {
     )
 }
 pub fn prompt(context: &Value) -> Result<String> {
-    let base = grounding::prompt(context)?.replacen(
-        "occupation, building function, exact venue",
-        "occupation, exact venue",
-        1,
-    );
-    Ok(format!("{base}\n{PROMPT}"))
+    Ok(format!("{}\n{PROMPT}", grounding::prompt(context)?))
 }
 pub fn schema(context: &Value) -> Result<Value> {
     let mut schema = grounding::schema(context)?;

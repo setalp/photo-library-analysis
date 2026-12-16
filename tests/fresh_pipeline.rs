@@ -66,6 +66,8 @@ for line in sys.stdin:
   schema=json.loads(r['schema'])
   if 'facts' in schema.get('properties',{}):
    out={'facts':[{'kind':'event','label':'Event','value':'Birthday party','quote':'Event: Birthday party on 2026-06-10','regions':['T1'],'subject':'','subject_quote':'','document_date':'2026-06-10','relationship':None}]} if log.with_suffix('.reviewed').exists() else {'facts':[]}
+  elif 'mentions' in schema.get('properties',{}):
+   out={'mentions':[],'statements':[],'dates':[],'normalizations':[]}
   elif set(schema['properties'])=={'basis'}:
    evidence=json.loads(r['prompt'].rsplit('\n',1)[1])['evidence'][0]
    out={'basis':[evidence['id']]}
@@ -74,7 +76,7 @@ for line in sys.stdin:
    desc='The birthday event date is explicitly printed.' if log.with_suffix('.reviewed').exists() else 'A tree is visible in the supplied source.'
    alternatives=['S1','It could be a different celebration.'] if log.with_suffix('.reviewed').exists() else []
    out={'findings':[{'description':desc,'status':'source_description','source_ids':allowed[:1],'conflicting_source_ids':[],'alternatives':alternatives}],'limitations':['Fictional integration fixture.']}
-  body={'id':r['id'],'body':out}
+  body={'id':r['id'],'body':out,'output_tokens':20}
  print(json.dumps(body),flush=True)
 "#,
     )
@@ -150,21 +152,61 @@ fn combined_feedback_waits_before_source_inference_then_publishes_without_names(
         fs::read_to_string(worker.with_extension("requests")).unwrap(),
         before
     );
-    // No labels, owner selection or merge is required for Continue.
+    // Continue needs exactly one person marked "This is me"; names and
+    // merges stay optional. A refused Continue changes nothing.
+    let refused = pipeline::run(&mut store, opts(&[], Some("freeze")), true, None, |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("This is me"), "{refused}");
+    assert_eq!(pipeline::status(&store).unwrap()["plan"], waiting["plan"]);
+    pipeline_fixture::mark_owner(&store);
     let continued =
         pipeline::run(&mut store, opts(&[], Some("freeze")), true, None, |_| {}).unwrap();
     assert_eq!(
         continued["plan"]["outcomes"]["face_review"]["outcome"],
         "user_confirmed"
     );
+    assert_eq!(continued["identity_review_ready"], false);
+    // After Continue, people and pets can no longer be changed.
+    let person = library_atlas::scouting::people(&store).unwrap()[0]
+        .id
+        .clone();
+    for (action, body) in [
+        (
+            "name",
+            serde_json::json!({"person":person,"label":"Sam Morgan"}),
+        ),
+        ("owner", serde_json::json!({"person":null})),
+    ] {
+        let error = library_atlas::scouting::feedback(&store, action, body)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("review_closed:"), "{error}");
+    }
+    let error = library_atlas::scouting::undo_last(&store)
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with("review_closed:"), "{error}");
+    let animals = library_atlas::animals::feedback::review(&store).unwrap();
+    let error = library_atlas::animals::feedback::apply(
+        &store,
+        &library_atlas::animals::feedback::Feedback::Undo {
+            expected_revision: animals.revision,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with("review_closed:"), "{error}");
     let completed = continued["plan"]["completed"].as_array().unwrap();
     let at = |stage: &str| completed.iter().position(|v| v == stage).unwrap();
     assert!(at("face_review") < at("early_documents") && at("face_review") < at("preview"));
-    assert!(
-        library_atlas::prediction::jobs::ledger(&store)
-            .unwrap()
-            .is_some()
-    );
+    // Follow-up work is sized from the sample size the person chose, not
+    // from the smaller focused sample.
+    let ledger = library_atlas::prediction::jobs::ledger(&store)
+        .unwrap()
+        .unwrap();
+    let chosen = library_atlas::scouting::plan(&store).unwrap().target;
+    assert_eq!(ledger.policy.main_target, chosen);
     // Confirmation is durable: later resumes do not introduce a second checkpoint.
     let finished = pipeline::run(&mut store, opts(&[], None), false, None, |_| {}).unwrap();
     assert_eq!(finished["plan"]["stage"], "finished");
@@ -197,6 +239,22 @@ fn combined_feedback_interruption_must_finish_preparation_before_continue() {
         max_seconds: Some(900),
         stop_after,
     };
+    // Before the on-device scan, its photos are part of the estimate.
+    let before_scan = pipeline::run(
+        &mut store,
+        opts(std::slice::from_ref(&archive), Some("candidates")),
+        false,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(before_scan["remaining_estimate_kind"], "scan_and_images");
+    assert!(
+        before_scan["estimate_basis"]
+            .as_str()
+            .unwrap()
+            .starts_with("On-device scan estimate")
+    );
     let interrupted = pipeline::run(
         &mut store,
         opts(std::slice::from_ref(&archive), Some("scout_final")),
@@ -218,14 +276,53 @@ fn combined_feedback_interruption_must_finish_preparation_before_continue() {
     );
     let waiting = pipeline::run(&mut store, opts(&[], None), false, None, |_| {}).unwrap();
     assert_eq!(waiting["plan"]["state"], "awaiting_face_review");
-    // Frozen workers remain enforced when analysis starts after the checkpoint.
-    fs::write(model.join("weights.safetensors"), "changed fixture").unwrap();
+    pipeline_fixture::mark_owner(&store);
+    // An app update while the run waits at the review changes the pinned
+    // model. The app reads only status at launch: status must close the
+    // review with the reason, without a run call and without saving it.
+    let weights = model.join("weights.safetensors");
+    let original = fs::read(&weights).unwrap();
+    let pins = pipeline::Pins {
+        native: Some(&worker),
+        inference: Some(&worker),
+        model: Some(&model),
+    };
+    let matching = pipeline::status_with_pins(&store, pins).unwrap();
+    assert_eq!(matching["pins_changed"], false, "{matching}");
+    assert_eq!(matching["identity_review_ready"], true, "{matching}");
+    fs::write(&weights, "changed fixture").unwrap();
+    let status = pipeline::status_with_pins(&store, pins).unwrap();
+    assert_eq!(status["pins_changed"], true, "{status}");
+    assert_eq!(status["resumable"], false, "{status}");
+    assert_eq!(status["identity_review_ready"], false);
+    assert_eq!(status["plan"]["state"], "awaiting_face_review");
+    assert_eq!(status["plan"]["error"], pipeline::PINS_CHANGED);
+    // Neither reopening nor Continue may save anything for such a run.
+    let reopened = pipeline::run(&mut store, opts(&[], None), false, None, |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(reopened.contains("Start a new run"), "{reopened}");
+    let continued = pipeline::run(&mut store, opts(&[], None), true, None, |_| {});
     assert!(
-        pipeline::run(&mut store, opts(&[], None), true, None, |_| {})
+        continued
             .unwrap_err()
             .to_string()
-            .contains("Pinned workers/model changed")
+            .contains("started by another version")
     );
+    let status = pipeline::status_with_pins(&store, pins).unwrap();
+    assert_eq!(status["resumable"], false, "{status}");
+    assert!(
+        status["plan"]["outcomes"].get("face_review").is_none(),
+        "{status}"
+    );
+    // Going back to the matching version reopens the same review.
+    fs::write(&weights, &original).unwrap();
+    let restored = pipeline::status_with_pins(&store, pins).unwrap();
+    assert_eq!(restored["pins_changed"], false, "{restored}");
+    assert_eq!(restored["identity_review_ready"], true, "{restored}");
+    assert!(restored["plan"]["error"].is_null(), "{restored}");
+    let waiting = pipeline::run(&mut store, opts(&[], None), false, None, |_| {}).unwrap();
+    assert_eq!(waiting["plan"]["state"], "awaiting_face_review");
 }
 
 #[test]
@@ -351,6 +448,7 @@ fn combined_feedback_cli_selector_and_continue_alias_are_routed() {
         assert_eq!(saved, store.get("fresh_pipeline").unwrap());
         assert!(store.get("dossier_latest").unwrap().is_none());
     }
+    pipeline_fixture::mark_owner(&Store::open(&work).unwrap());
     let continued = invoke(&[
         std::ffi::OsStr::new("--finish-identity-review"),
         std::ffi::OsStr::new("--stop-after"),
@@ -392,6 +490,7 @@ fn reviewed_photo_retry_requests_only_the_failed_section() {
     )
     .unwrap();
     assert_eq!(review["plan"]["state"], "awaiting_face_review");
+    pipeline_fixture::mark_owner(&store);
     // Preview runs after confirmation; inject the fault for the main observation.
     pipeline::run(
         &mut store,
@@ -455,6 +554,7 @@ fn reviewed_run_finishes_with_unreadable_input_ocr_outage_and_bad_measurement() 
     );
     let mut through_preview = options(&[]);
     through_preview.stop_after = Some("preview");
+    pipeline_fixture::mark_owner(&store);
     pipeline::run(&mut store, through_preview, true, None, |_| {}).unwrap();
     fs::write(worker.with_extension("measurement-fault"), "").unwrap();
     let finished = pipeline::run(&mut store, options(&[]), false, None, |_| {}).unwrap();
@@ -543,6 +643,7 @@ fn reviewed_run_publishes_available_evidence_when_gemma_stops_after_preflight() 
     )
     .unwrap();
     assert_eq!(review["plan"]["state"], "awaiting_face_review");
+    pipeline_fixture::mark_owner(&store);
     let result = pipeline::run(&mut store, options(&[]), true, None, |_| {}).unwrap();
     assert!(result["plan"]["outcomes"]["automatic_gaps"]["preview"].is_object());
     assert_eq!(result["plan"]["stage"], "finished");
@@ -579,6 +680,7 @@ fn fresh_pilot_reaches_photo_analysis_during_a_crop_backend_outage() {
         |_| {},
     )
     .unwrap();
+    pipeline_fixture::mark_owner(&store);
     let result = pipeline::run(
         &mut store,
         options(&[], Some("observe")),
@@ -664,6 +766,7 @@ fn reviewed_pilot_waits_for_explicit_confirmation_and_publishes_focused_findings
         *grouping
     );
     assert_eq!(fs::read(worker.with_extension("requests")).unwrap(), before);
+    pipeline_fixture::mark_owner(&store);
     let final_status = pipeline::run(&mut store, opts(false), true, Some(&assets), |_| {}).unwrap();
     assert_eq!(final_status["plan"]["stage"], "finished", "{final_status}");
     assert_eq!(final_status["plan"]["state"], "complete", "{final_status}");
@@ -826,7 +929,7 @@ fn preflight_failure_keeps_selected_archives_and_pins_resume() {
         )
         .unwrap_err()
         .to_string()
-        .contains("Pinned workers/model changed")
+        .contains("started by another version")
     );
 }
 
@@ -858,7 +961,13 @@ fn worker_death_recovers_automatically_without_refreshing_allowances() {
     )
     .unwrap();
     assert_eq!(stopped["plan"]["state"], "complete");
-    assert_eq!(stopped["plan"]["recoveries"].as_array().unwrap().len(), 1);
+    // The observation loop replaces the dead worker itself; the stage is not
+    // re-entered, so no pipeline recovery is recorded.
+    assert_eq!(
+        stopped["plan"]["recoveries"].as_array().unwrap().len(),
+        0,
+        "{stopped}"
+    );
     let config = store.get("visual_config").unwrap();
     let finished = run_confirming_fixture_review(
         &mut store,
@@ -886,20 +995,33 @@ fn worker_death_recovers_automatically_without_refreshing_allowances() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(retried, 1);
+    // The worker died during a four-photo batch: all four are retried and
+    // the rest of the run halves its width.
+    assert_eq!(retried, 4);
+    assert_eq!(
+        store.get("visual_batch_width_limit").unwrap().as_deref(),
+        Some("2")
+    );
     let log = fs::read_to_string(worker.with_extension("requests")).unwrap();
     let batches: Vec<serde_json::Value> = log
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .filter(|r: &serde_json::Value| r.get("batch").is_some())
         .collect();
+    // After a restart each photo is asked again with exactly its original
+    // request, even though the narrower width regroups the batch.
+    let rows = |batch: &serde_json::Value| batch["batch"].as_array().unwrap().clone();
     assert!(
-        batches
-            .iter()
-            .enumerate()
-            .any(|(i, batch)| batches[..i].contains(batch)),
-        "A transport restart must repeat the exact original request"
+        batches.iter().enumerate().any(|(i, batch)| {
+            rows(batch).iter().any(|row| {
+                batches[..i]
+                    .iter()
+                    .any(|earlier| rows(earlier).contains(row))
+            })
+        }),
+        "A transport restart must repeat each photo's original request"
     );
+    assert!(batches.iter().all(|b| rows(b).len() <= 4));
 }
 
 #[test]
@@ -1023,4 +1145,223 @@ fn forecast_exhaustion_does_not_abandon_healthy_work_in_new_default_policy() {
     .unwrap();
     assert_eq!(done["plan"]["state"], "complete");
     assert_eq!(done["plan"]["outcomes"]["observe"]["successful"], 1);
+}
+
+/// Rewrites the fixture archive so no photo shows a person: the native
+/// prelude finds a face only on images numbered 1 or 3.
+fn faceless_archive(archive: &Path) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(fs::File::create(archive).unwrap());
+    for i in 0..100 {
+        zip.start_file(
+            format!("photo-{i}.jpg"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(format!("fictional image {}", i + 4).as_bytes())
+            .unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn review_options<'a>(archives: &'a [PathBuf], worker: &'a Path, model: &'a Path) -> Options<'a> {
+    Options {
+        archives,
+        native: worker,
+        inference: worker,
+        model,
+        percent: 1.,
+        max_seconds: None,
+        stop_after: None,
+    }
+}
+
+#[test]
+fn hiding_everyone_found_does_not_allow_continue_without_an_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let (archive, worker, model) = fixture(root.path());
+    let assets = pipeline_fixture::analysis_assets(root.path());
+    let mut store = Store::open(&root.path().join("run")).unwrap();
+    let archives = [archive];
+    let waiting = pipeline::run(
+        &mut store,
+        review_options(&archives, &worker, &model),
+        false,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(waiting["plan"]["state"], "awaiting_face_review");
+    assert_eq!(waiting["no_faces_found"], false);
+    let people: Vec<_> = library_atlas::scouting::people(&store)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(!people.is_empty());
+    library_atlas::scouting::feedback(&store, "hide", serde_json::json!({"people":people}))
+        .unwrap();
+    assert!(library_atlas::scouting::people(&store).unwrap().is_empty());
+    assert_eq!(pipeline::status(&store).unwrap()["no_faces_found"], false);
+    let refused = pipeline::run(
+        &mut store,
+        review_options(&[], &worker, &model),
+        true,
+        None,
+        |_| {},
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("This is me"), "{refused}");
+}
+
+#[test]
+fn a_run_whose_scan_found_no_face_finishes_without_an_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let (archive, worker, model) = fixture(root.path());
+    faceless_archive(&archive);
+    let assets = pipeline_fixture::analysis_assets(root.path());
+    let work = root.path().join("run");
+    let mut store = Store::open(&work).unwrap();
+    let archives = [archive];
+    let waiting = pipeline::run(
+        &mut store,
+        review_options(&archives, &worker, &model),
+        false,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        waiting["plan"]["state"], "awaiting_face_review",
+        "{waiting}"
+    );
+    assert_eq!(waiting["no_faces_found"], true, "{waiting}");
+    assert!(library_atlas::scouting::faces(&store).unwrap().is_empty());
+    let finished = pipeline::run(
+        &mut store,
+        review_options(&[], &worker, &model),
+        true,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(finished["plan"]["state"], "complete", "{finished}");
+    let report = fs::read_to_string(work.join("dossier.md")).unwrap();
+    assert!(report.contains("has no owner"), "{report}");
+    assert!(report.contains("start a new run"), "{report}");
+    assert!(!report.contains("Mark yourself"), "{report}");
+}
+
+#[test]
+fn a_run_stopped_right_after_continue_resumes_to_the_end() {
+    let root = tempfile::tempdir().unwrap();
+    let (archive, worker, model) = fixture(root.path());
+    let assets = pipeline_fixture::analysis_assets(root.path());
+    let work = root.path().join("run");
+    let mut store = Store::open(&work).unwrap();
+    let archives = [archive];
+    let waiting = pipeline::run(
+        &mut store,
+        review_options(&archives, &worker, &model),
+        false,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(waiting["plan"]["state"], "awaiting_face_review");
+    pipeline_fixture::mark_owner(&store);
+    // Continue is saved, then the process stops before the run's next save
+    // (a quit, a crash, an app update). Preflight is redone here only so its
+    // progress report marks that point; the stop is a panic there.
+    store
+        .write(|tx| Ok(tx.execute("DELETE FROM state WHERE key='fresh_preflight'", [])?))
+        .unwrap();
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pipeline::run(
+            &mut store,
+            review_options(&[], &worker, &model),
+            true,
+            None,
+            |progress| {
+                if progress.stage.starts_with("Preflight") {
+                    panic!("fictional stop right after Continue");
+                }
+            },
+        )
+    }));
+    assert!(stopped.is_err());
+    // The review is closed and the app offers to resume, not a dead end.
+    let status = pipeline::status(&store).unwrap();
+    assert_eq!(status["resumable"], true, "{status}");
+    assert_eq!(status["identity_review_ready"], false, "{status}");
+    drop(store);
+    // A plain resume (not a second Continue) runs to the end.
+    let mut store = Store::open(&work).unwrap();
+    let finished = pipeline::run(
+        &mut store,
+        review_options(&[], &worker, &model),
+        false,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(finished["plan"]["state"], "complete", "{finished}");
+    assert_eq!(
+        finished["plan"]["outcomes"]["face_review"]["outcome"],
+        "user_confirmed"
+    );
+    assert!(work.join("dossier.md").is_file());
+}
+
+#[test]
+fn a_hidden_person_is_absent_from_the_published_report() {
+    let root = tempfile::tempdir().unwrap();
+    let (archive, worker, model) = fixture(root.path());
+    fs::write(worker.with_extension("people"), "").unwrap();
+    let assets = pipeline_fixture::analysis_assets(root.path());
+    let work = root.path().join("run");
+    let mut store = Store::open(&work).unwrap();
+    let archives = [archive];
+    let waiting = pipeline::run(
+        &mut store,
+        review_options(&archives, &worker, &model),
+        false,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(waiting["plan"]["state"], "awaiting_face_review");
+    let people = library_atlas::scouting::people(&store).unwrap();
+    assert!(people.len() >= 2, "{}", people.len());
+    let (owner, hidden) = (people[0].id.clone(), people[1].id.clone());
+    for (action, body) in [
+        ("owner", serde_json::json!({"person":owner})),
+        (
+            "name",
+            serde_json::json!({"person":owner,"label":"Alex Morgan"}),
+        ),
+        (
+            "name",
+            serde_json::json!({"person":hidden,"label":"Jordan Lee"}),
+        ),
+        ("hide", serde_json::json!({"people":[hidden]})),
+    ] {
+        library_atlas::scouting::feedback(&store, action, body).unwrap();
+    }
+    let finished = pipeline::run(
+        &mut store,
+        review_options(&[], &worker, &model),
+        true,
+        Some(&assets),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(finished["plan"]["state"], "complete", "{finished}");
+    let report = fs::read_to_string(work.join("dossier.md")).unwrap();
+    assert!(report.contains("Alex Morgan"), "{report}");
+    assert!(!report.contains("Jordan Lee"), "{report}");
+    let publication = library_atlas::prediction::publication::load(&store, None).unwrap();
+    let dossier = serde_json::to_string(&publication.dossier).unwrap();
+    assert!(!dossier.contains("Jordan Lee"));
 }

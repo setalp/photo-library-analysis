@@ -112,8 +112,8 @@ pixels, inference ledgers, latest pointers and publication IDs are excluded.
 
 Call planning before staging a publication. `map_cards` provides current queue
 readiness for a new immutable snapshot; copy those values and verified PNG bytes
-into that publication's manifest/artifact directory. Historical reports read
-their saved cards and snapshots, never this changing queue projection. Call
+into that publication's manifest/artifact directory. The saved report reads
+its saved cards and snapshots, never this changing queue projection. Call
 `record_map_publication` only after the parent commits a replacement revision.
 Queue target bindings for an existing publication ID cannot change. When packs
 become available, plan a replacement ID; never rewrite the old missing-pack card.

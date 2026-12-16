@@ -31,9 +31,13 @@ private struct DecodeRow {
     var cache: [KVCache]
     var position: Int
     var tokens: [Int] = []
-    var next: Int?
+    /// Tokens the grammar has accepted but the model has not yet read. One
+    /// sampled token, followed by any grammar-forced tokens. Empty when done.
+    var queue: [Int] = []
     var error: String?
     var whitespace = WhitespaceGuard()
+    var forcedTokens = 0
+    var active: Bool { !queue.isEmpty }
 }
 
 /// One outlined, labelled region drawn on the image before the model sees it,
@@ -179,9 +183,28 @@ func prepareAtlasInput(_ request: Request, context: ModelContext) async throws -
             images.append(.ciImage(image))
         }
     }
-    let input = UserInput(
-        chat: [.user(request.fullPrompt, images: images)], processing: .init(resize: nil),
-        additionalContext: ["enable_thinking": request.reasoning != nil])
+    let thinking: [String: any Sendable] = ["enable_thinking": request.reasoning != nil]
+    var input: UserInput
+    if let prefix = request.prefix, !prefix.isEmpty {
+        // Shared instructions first, then the image, then request-specific text.
+        // The template trims and joins parts, so text-only prompts keep one part.
+        var content: [[String: String]] = []
+        if images.isEmpty {
+            content.append(["type": "text", "text": prefix + "\n" + request.fullPrompt])
+        } else {
+            content.append(["type": "text", "text": prefix])
+            content.append(contentsOf: images.map { _ in ["type": "image"] })
+            content.append(["type": "text", "text": request.fullPrompt])
+        }
+        input = UserInput(
+            messages: [["role": "user", "content": content]], images: images,
+            additionalContext: thinking)
+        input.processing = .init(resize: nil)
+    } else {
+        input = UserInput(
+            chat: [.user(request.fullPrompt, images: images)], processing: .init(resize: nil),
+            additionalContext: thinking)
+    }
     var prepared = try await context.processor.prepare(input: input)
     if let reasoning = request.reasoning {
         // The pinned Gemma template leaves an unprimed model turn when thinking
@@ -222,6 +245,149 @@ enum AtlasErrorCode {
         }
         return inputTooLong
     }
+}
+
+/// Keeps the KV caches of a few shared prompt prefixes in this process. Entries
+/// are keyed by exact token IDs, so any change of instructions or template is a
+/// miss, never a wrong reuse. Only text before the first image is cached.
+final class PrefixStore {
+    static let maximumEntries = 2
+    static let minimumTokens = 256
+    static let maximumBytes = 1_536 * 1024 * 1024
+    struct Entry {
+        let tokens: [Int32]
+        let cache: [KVCache]
+        let bytes: Int
+        var used: Int
+    }
+    var entries: [Entry] = []
+    /// Token lists of recent text-only prompts, to discover shared prefixes
+    /// of requests that do not mark one explicitly.
+    var recent: [[Int32]] = []
+    var clock = 0
+
+    func lookup(_ tokens: ArraySlice<Int32>) -> Int? {
+        let index = entries.indices.filter { tokens.starts(with: entries[$0].tokens) }
+            .max { entries[$0].tokens.count < entries[$1].tokens.count }
+        if let index {
+            clock += 1
+            entries[index].used = clock
+        }
+        return index
+    }
+
+    func insert(_ tokens: [Int32], cache: [KVCache]) {
+        let bytes = cache.flatMap { $0.state }.reduce(0) { $0 + $1.nbytes }
+        clock += 1
+        entries.append(Entry(tokens: tokens, cache: cache, bytes: bytes, used: clock))
+        while entries.count > Self.maximumEntries
+            || (entries.count > 1 && entries.reduce(0, { $0 + $1.bytes }) > Self.maximumBytes)
+        {
+            let oldest = entries.indices.min { entries[$0].used < entries[$1].used }!
+            entries.remove(at: oldest)
+        }
+    }
+
+    func remember(_ tokens: [Int32]) {
+        recent.removeAll { $0 == tokens }
+        recent.append(tokens)
+        if recent.count > 4 { recent.removeFirst() }
+    }
+}
+nonisolated(unsafe) let prefixStore = PrefixStore()
+
+private func commonPrefix(_ a: ArraySlice<Int32>, _ b: [Int32]) -> Int {
+    var count = 0
+    for (x, y) in zip(a, b) {
+        if x != y { break }
+        count += 1
+    }
+    return count
+}
+
+struct Prefilled {
+    let logits: MLXArray
+    let cache: [KVCache]
+    /// "hit", "stored" or "none", with the reused or stored prefix length.
+    let prefixState: String
+    let prefixTokens: Int
+}
+
+/// Prefills one request. A shared text prefix is computed once and copied for
+/// later requests; only the remaining tokens (including any image) are run.
+func prefillPrompt(
+    _ prepared: LMInput, request: Request, context: ModelContext, parameters: GenerateParameters
+) throws -> Prefilled {
+    func run(_ input: LMInput, _ cache: [KVCache]) throws -> MLXArray {
+        switch try context.model.prepare(
+            input, cache: cache, state: nil, prefill: parameters.prefill)
+        {
+        case .logits(let output): return output.logits
+        case .tokens(let remaining):
+            return context.model(remaining.tokens.reshaped([1, -1]), cache: cache)
+        }
+    }
+    func full() throws -> Prefilled {
+        let cache = try context.model.newCache(parameters: parameters)
+        let logits = try run(prepared, cache)
+        return Prefilled(logits: logits, cache: cache, prefixState: "none", prefixTokens: 0)
+    }
+    let tokens = prepared.text.tokens.reshaped([-1]).asType(.int32).asArray(Int32.self)
+    let hasMedia = prepared.image != nil || prepared.video != nil || prepared.audio != nil
+    // Text after the first image belongs to that request; the image block
+    // itself starts with its begin-of-image token.
+    var limit = tokens.count - 1
+    if hasMedia {
+        guard let unified = context.model as? Gemma4Unified,
+            let start = tokens.firstIndex(where: {
+                Int($0) == unified.config.boiTokenId || Int($0) == unified.config.imageTokenId
+            })
+        else { return try full() }
+        limit = start
+    }
+    guard request.prefixCache != false, context.model is Gemma4Unified,
+        limit >= PrefixStore.minimumTokens
+    else { return try full() }
+    let head = tokens[..<limit]
+    var length = 0
+    var state = "hit"
+    if let index = prefixStore.lookup(head) {
+        length = prefixStore.entries[index].tokens.count
+    } else {
+        // Images mark their boundary; text-only prompts share what recent
+        // prompts or stored prefixes have in common with this one.
+        length =
+            hasMedia && request.prefix != nil
+            ? limit
+            : (prefixStore.recent + prefixStore.entries.map(\.tokens)).map {
+                commonPrefix(head, $0)
+            }.max() ?? 0
+        state = "stored"
+    }
+    if !hasMedia { prefixStore.remember(tokens) }
+    guard length >= PrefixStore.minimumTokens else { return try full() }
+    if state == "stored" {
+        let cache = try context.model.newCache(parameters: parameters)
+        let prefixTokens = MLXArray(Array(tokens[..<length])).reshaped([1, -1])
+        _ = try run(LMInput(text: .init(tokens: prefixTokens)), cache)
+        eval(cache.flatMap { $0.state })
+        // Sliding layers need only their window for any continuation.
+        try normalizeWindows(cache)
+        eval(cache.flatMap { $0.state })
+        prefixStore.insert(Array(tokens[..<length]), cache: cache)
+    }
+    guard
+        let entry = prefixStore.entries.first(where: {
+            $0.tokens.count == length && head.starts(with: $0.tokens)
+        })
+    else { return try full() }
+    let cache = entry.cache.map { $0.copy() }
+    let rest = MLXArray(Array(tokens[length...])).reshaped([1, -1])
+    let suffix = LMInput(
+        text: .init(tokens: rest), image: prepared.image, video: prepared.video,
+        audio: prepared.audio)
+    let logits = try run(suffix, cache)
+    return Prefilled(logits: logits, cache: cache, prefixState: state, prefixTokens: length)
 }
 
 // One synchronous cache from prefill through natural thought-channel closure
@@ -287,15 +453,12 @@ func observeReasoned(_ request: Request, context: ModelContext, tokenizer: Gramm
         response["reasoning_sampler"] =
             sampled ? "temperature-1-top-p-0.95-top-k-64-seed-0" : "greedy"
         parameters.prefill.stepSize = 128
-        let cache = try context.model.newCache(parameters: parameters)
-        var logits: MLXArray
-        switch try context.model.prepare(
-            prepared, cache: cache, state: nil, prefill: parameters.prefill)
-        {
-        case .logits(let output): logits = output.logits
-        case .tokens(let remaining):
-            logits = context.model(remaining.tokens.reshaped([1, -1]), cache: cache)
-        }
+        let prefilled = try prefillPrompt(
+            prepared, request: request, context: context, parameters: parameters)
+        let cache = prefilled.cache
+        var logits = prefilled.logits
+        response["prefix_cache"] = prefilled.prefixState
+        response["prefix_tokens"] = prefilled.prefixTokens
         eval([logits] + cache.flatMap { $0.state })
         prefillSeconds = ProcessInfo.processInfo.systemUptime - started
         guard let close = context.tokenizer.convertTokenToId("<channel|>"),
@@ -358,24 +521,32 @@ func observeReasoned(_ request: Request, context: ModelContext, tokenizer: Gramm
         }
         let grammar = try GrammarConstraint(
             tokenizer: tokenizer, jsonSchema: request.schema,
-            fastForward: false, hostTokenizer: context.tokenizer)
+            fastForward: request.fastForward != false, hostTokenizer: context.tokenizer)
         var whitespace = WhitespaceGuard()
+        var forced = 0
         while answer.count < request.maxTokens {
             let finished = try autoreleasepool {
                 guard
-                    let token = try constrainedToken(
+                    let choice = try constrainedToken(
                         logits[0..., -1, 0...], grammar: grammar,
                         vocabularySize: tokenizer.vocabSize,
-                        blockWhitespace: whitespace.latched), !stops.contains(token)
+                        blockWhitespace: whitespace.latched), !stops.contains(choice.token)
                 else { return true }
-                answer.append(token)
-                whitespace.record(token)
-                logits = context.model(MLXArray([Int32(token)]).reshaped([1, 1]), cache: cache)
+                // Grammar-forced tokens are read in the same forward pass.
+                let fed = Array(
+                    ([choice.token] + choice.forced).prefix(
+                        request.maxTokens - answer.count))
+                answer += fed
+                forced += fed.count - 1
+                for token in fed { whitespace.record(token) }
+                logits = context.model(
+                    MLXArray(fed.map(Int32.init)).reshaped([1, fed.count]), cache: cache)
                 eval([logits] + cache.flatMap { $0.state })
                 return false
             }
             if finished { break }
         }
+        response["forced_tokens"] = forced
         guard answer.count < request.maxTokens else {
             throw NSError(
                 domain: "AtlasReasoning", code: 7,
@@ -411,10 +582,16 @@ func observeReasoned(_ request: Request, context: ModelContext, tokenizer: Gramm
     return response
 }
 
+/// A greedy grammar-valid token and the tokens the grammar then forces.
+private struct Choice {
+    let token: Int
+    let forced: [Int]
+}
+
 private func constrainedToken(
     _ logits: MLXArray, grammar: GrammarConstraint, vocabularySize: Int,
     blockWhitespace: Bool = false
-) throws -> Int? {
+) throws -> Choice? {
     let mask = try grammar.computeMask()
     if mask.isTerminated { return nil }
     let width = logits.dim(-1)
@@ -433,23 +610,49 @@ private func constrainedToken(
     let token = (logits.reshaped([width]) + MLXArray(bias)).argMax()
     eval(token)
     let id = token.item(Int.self)
-    _ = try grammar.commitToken(Int32(id))
-    return id
+    // With fast-forward on, the grammar has already accepted the forced tokens.
+    let commit = try grammar.commitToken(Int32(id))
+    return Choice(token: id, forced: commit.tokens.map(Int.init))
 }
 
-private func accept(_ token: Int?, row: inout DecodeRow, stops: Set<Int>) {
-    guard let token, !stops.contains(token) else {
-        row.next = nil
+private func accept(_ choice: Choice?, row: inout DecodeRow, stops: Set<Int>) {
+    guard let choice, !stops.contains(choice.token) else {
+        row.queue = []
         return
     }
-    row.tokens.append(token)
-    row.whitespace.record(token)
-    if row.tokens.count >= row.request.maxTokens {
-        row.next = nil
-        row.error = "Output token budget exhausted"
-    } else {
-        row.next = token
+    for (index, token) in ([choice.token] + choice.forced).enumerated() {
+        row.tokens.append(token)
+        row.whitespace.record(token)
+        row.queue.append(token)
+        if index > 0 { row.forcedTokens += 1 }
+        if row.tokens.count >= row.request.maxTokens {
+            row.queue = []
+            row.error = "Output token budget exhausted"
+            return
+        }
     }
+}
+
+/// Feeds up to `limit` queued tokens of a lone row in one forward pass and
+/// chooses its next token from the last position.
+private func soloStep(
+    _ row: inout DecodeRow, cache: [KVCache], limit: Int, context: ModelContext,
+    tokenizer: GrammarTokenizer, stops: Set<Int>
+) throws {
+    let count = min(row.queue.count, max(1, limit))
+    let fed = Array(row.queue.prefix(count))
+    row.queue.removeFirst(count)
+    let logits = context.model(MLXArray(fed.map(Int32.init)).reshaped([1, count]), cache: cache)
+    row.position += count
+    guard row.queue.isEmpty else {
+        eval(cache.flatMap { $0.state })
+        return
+    }
+    accept(
+        try constrainedToken(
+            logits[0..., -1, 0...], grammar: row.grammar, vocabularySize: tokenizer.vocabSize,
+            blockWhitespace: row.whitespace.latched),
+        row: &row, stops: stops)
 }
 
 // Prefill can leave a sliding window oversized, while a decoded row is already
@@ -508,7 +711,8 @@ private func mergeCaches(_ rows: [[KVCache]], into cache: inout [KVCache]) throw
             sources.allSatisfy({
                 $0.offset == sources[0].offset && $0.metaState == sources[0].metaState
                     && $0.state.count == 2
-                    && $0.state.map(\.shape) == sources[0].state.map(\.shape)
+                    && $0.state.map({ Array($0.shape.dropFirst()) })
+                        == sources[0].state.map({ Array($0.shape.dropFirst()) })
             })
         else {
             throw NSError(
@@ -687,6 +891,8 @@ func observeBatch(_ requests: [Request], context: ModelContext, tokenizer: Gramm
     var rows: [DecodeRow] = []
     var inputCounts = [Int](repeating: 0, count: requests.count)
     var outputRows = [[String: Any]?](repeating: nil, count: requests.count)
+    var prefixStates = [String](repeating: "none", count: requests.count)
+    var prefixCounts = [Int](repeating: 0, count: requests.count)
     var stops = context.configuration.eosTokenIds
     if let eos = context.tokenizer.eosTokenId { stops.insert(eos) }
     stops.formUnion(
@@ -701,28 +907,28 @@ func observeBatch(_ requests: [Request], context: ModelContext, tokenizer: Gramm
                     domain: "AtlasBatch", code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "Input exceeds 8192 tokens"])
             }
-            let cache = try context.model.newCache(parameters: parameters)
-            let logits: MLXArray
-            switch try context.model.prepare(
-                prepared, cache: cache, state: nil, prefill: parameters.prefill)
-            {
-            case .logits(let output): logits = output.logits
-            case .tokens(let remaining):
-                logits = context.model(remaining.tokens.reshaped([1, -1]), cache: cache)
-            }
+            let prefilled = try prefillPrompt(
+                prepared, request: request, context: context, parameters: parameters)
             let grammar = try GrammarConstraint(
-                tokenizer: tokenizer, jsonSchema: request.schema, fastForward: false,
-                hostTokenizer: context.tokenizer)
+                tokenizer: tokenizer, jsonSchema: request.schema,
+                fastForward: request.fastForward != false, hostTokenizer: context.tokenizer)
             var row = DecodeRow(
-                request: request, inputIndex: index, grammar: grammar, cache: cache,
+                request: request, inputIndex: index, grammar: grammar, cache: prefilled.cache,
                 position: prepared.text.tokens.size)
             accept(
                 try constrainedToken(
-                    logits[0..., -1, 0...], grammar: grammar, vocabularySize: tokenizer.vocabSize),
+                    prefilled.logits[0..., -1, 0...], grammar: grammar,
+                    vocabularySize: tokenizer.vocabSize),
                 row: &row, stops: stops)
-            eval(cache.flatMap { $0.state })
+            eval(row.cache.flatMap { $0.state })
+            // Waiting rows keep only their live windows, which bounds memory
+            // and is the layout merging needs anyway.
+            try normalizeWindows(row.cache)
+            eval(row.cache.flatMap { $0.state })
             rows.append(row)
             inputCounts[index] = prepared.text.tokens.size
+            prefixStates[index] = prefilled.prefixState
+            prefixCounts[index] = prefilled.prefixTokens
         } catch {
             outputRows[index] = [
                 "id": request.id, "error": error.localizedDescription, "phase": "prefill",
@@ -731,85 +937,112 @@ func observeBatch(_ requests: [Request], context: ModelContext, tokenizer: Gramm
     }
     let prefillSeconds = ProcessInfo.processInfo.systemUptime - started
     fputs("Atlas prefills complete in \(prefillSeconds) seconds\n", stderr)
-    // Do not decode whole responses just to equalize long OCR contexts.
-    // Nearby positions can be aligned with at most 32 generated tokens per row.
-    // Wider gaps form separate independent decoding groups with the same model.
-    var groups: [[Int]] = []
-    for index in rows.indices.sorted(by: { rows[$0].position < rows[$1].position }) {
-        if let first = groups.last?.first, rows[index].position - rows[first].position <= 32 {
-            groups[groups.count - 1].append(index)
-        } else {
-            groups.append([index])
-        }
+    // Rows join one decoding batch in order of position. The lowest rows
+    // decode alone (or together) until they reach the next row's position,
+    // then that row's cache is merged in. Tokens decoded while catching up are
+    // ordinary output tokens, so no work is spent only on alignment.
+    var waiting = rows.indices.filter { rows[$0].active }.sorted {
+        rows[$0].position < rows[$1].position
     }
     var rowRemovals = 0
     var wrappedRowRemovals = 0
     var alignedTokens = 0
     var maxActiveWidth = 0
-    for group in groups {
+    var mergeWidths: [Int] = []
+    var batchedSteps = 0
+    var soloPasses = 0
+    var active: [Int] = []
+    var cache: [KVCache] = []
+    func fail(_ indices: [Int], _ error: Error) {
+        for index in indices where rows[index].active {
+            rows[index].error = error.localizedDescription
+            rows[index].queue = []
+            rows[index].cache = []
+        }
+    }
+    while !active.isEmpty || !waiting.isEmpty {
         do {
-            let position = group.map { rows[$0].position }.max() ?? 0
-            for index in group {
-                while rows[index].position < position, let token = rows[index].next {
-                    let logits = context.model(
-                        MLXArray([Int32(token)]).reshaped([1, 1]), cache: rows[index].cache)
-                    let next = try constrainedToken(
-                        logits[0..., -1, 0...], grammar: rows[index].grammar,
-                        vocabularySize: tokenizer.vocabSize,
-                        blockWhitespace: rows[index].whitespace.latched)
-                    alignedTokens += 1
-                    rows[index].position += 1
-                    accept(next, row: &rows[index], stops: stops)
-                }
+            if active.isEmpty {
+                let first = waiting.removeFirst()
+                active = [first]
+                cache = rows[first].cache
+                rows[first].cache = []
             }
-            var active = group.filter { rows[$0].next != nil }
+            let position = rows[active[0]].position
+            let joining = waiting.filter { rows[$0].position == position }
+            if !joining.isEmpty {
+                waiting.removeAll { joining.contains($0) }
+                active += joining
+                try normalizeWindows(cache)
+                var merged = try context.model.newCache(parameters: parameters)
+                try mergeCaches([cache] + joining.map { rows[$0].cache }, into: &merged)
+                for index in joining { rows[index].cache = [] }
+                cache = merged
+                mergeWidths.append(active.count)
+            }
             maxActiveWidth = max(maxActiveWidth, active.count)
-            fputs("Atlas alignment complete: \(active.count) active rows\n", stderr)
-            if !active.isEmpty {
-                for index in active { try normalizeWindows(rows[index].cache) }
-                var cache = try context.model.newCache(parameters: parameters)
-                try mergeCaches(active.map { rows[$0].cache }, into: &cache)
-                for i in group { rows[i].cache = [] }
-                while !active.isEmpty {
-                    let input = MLXArray(active.map { Int32(rows[$0].next!) }).reshaped([
-                        active.count, 1,
-                    ])
-                    let logits = context.model(input, cache: cache)
-                    eval([logits] + cache.flatMap { $0.state })
-                    for (local, index) in active.enumerated() {
-                        do {
-                            let next = try constrainedToken(
-                                logits[local..<(local + 1), -1, 0...], grammar: rows[index].grammar,
-                                vocabularySize: tokenizer.vocabSize,
-                                blockWhitespace: rows[index].whitespace.latched)
-                            accept(next, row: &rows[index], stops: stops)
-                        } catch {
-                            rows[index].next = nil
-                            rows[index].error = error.localizedDescription
-                        }
+            let target = waiting.first.map { rows[$0].position }
+            while !active.isEmpty, target.map({ rows[active[0]].position < $0 }) ?? true {
+                if active.count == 1 {
+                    let index = active[0]
+                    let limit = target.map { $0 - rows[index].position } ?? Int.max
+                    do {
+                        try soloStep(
+                            &rows[index], cache: cache, limit: limit, context: context,
+                            tokenizer: tokenizer, stops: stops)
+                    } catch {
+                        rows[index].queue = []
+                        rows[index].error = error.localizedDescription
                     }
-                    let survivors = active.indices.filter { rows[active[$0]].next != nil }
-                    if !survivors.isEmpty && survivors.count != active.count {
-                        let removed = active.count - survivors.count
-                        if hasWrappedCache(cache) { wrappedRowRemovals += removed }
-                        retainCacheRows(&cache, survivors: survivors)
-                        rowRemovals += removed
-                    }
-                    active = survivors.map { active[$0] }
+                    soloPasses += 1
+                    if target != nil { alignedTokens += 1 }
+                    if !rows[index].active { active = [] }
+                    continue
                 }
+                let input = MLXArray(active.map { Int32(rows[$0].queue[0]) }).reshaped([
+                    active.count, 1,
+                ])
+                let logits = context.model(input, cache: cache)
+                eval([logits] + cache.flatMap { $0.state })
+                batchedSteps += 1
+                for (local, index) in active.enumerated() {
+                    rows[index].queue.removeFirst()
+                    rows[index].position += 1
+                    // Grammar-forced tokens are already chosen; feed them next.
+                    guard rows[index].queue.isEmpty else { continue }
+                    do {
+                        let next = try constrainedToken(
+                            logits[local..<(local + 1), -1, 0...], grammar: rows[index].grammar,
+                            vocabularySize: tokenizer.vocabSize,
+                            blockWhitespace: rows[index].whitespace.latched)
+                        accept(next, row: &rows[index], stops: stops)
+                    } catch {
+                        rows[index].queue = []
+                        rows[index].error = error.localizedDescription
+                    }
+                }
+                let survivors = active.indices.filter { rows[active[$0]].active }
+                if !survivors.isEmpty && survivors.count != active.count {
+                    let removed = active.count - survivors.count
+                    if hasWrappedCache(cache) { wrappedRowRemovals += removed }
+                    retainCacheRows(&cache, survivors: survivors)
+                    rowRemovals += removed
+                }
+                active = survivors.map { active[$0] }
             }
+            if active.isEmpty { cache = [] }
         } catch {
-            for index in group where rows[index].next != nil {
-                rows[index].error = error.localizedDescription
-                rows[index].next = nil
-                rows[index].cache = []
-            }
+            fail(active, error)
+            active = []
+            cache = []
         }
     }
     for row in rows {
         var result: [String: Any] = [
             "id": row.request.id, "input_tokens": inputCounts[row.inputIndex],
-            "output_tokens": row.tokens.count,
+            "output_tokens": row.tokens.count, "forced_tokens": row.forcedTokens,
+            "prefix_cache": prefixStates[row.inputIndex],
+            "prefix_tokens": prefixCounts[row.inputIndex],
         ]
         if let error = row.error {
             result["error"] = error
@@ -831,8 +1064,9 @@ func observeBatch(_ requests: [Request], context: ModelContext, tokenizer: Gramm
     return [
         "results": results, "seconds": ProcessInfo.processInfo.systemUptime - started,
         "prefill_seconds": prefillSeconds, "peak_mlx_bytes": Memory.peakMemory,
-        "batch_width": requests.count, "decode_group_widths": groups.map(\.count),
+        "batch_width": requests.count, "decode_group_widths": mergeWidths,
         "row_removals": rowRemovals, "alignment_tokens": alignedTokens,
         "max_active_width": maxActiveWidth, "wrapped_row_removals": wrappedRowRemovals,
+        "batched_steps": batchedSteps, "solo_passes": soloPasses,
     ]
 }

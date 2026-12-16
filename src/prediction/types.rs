@@ -353,6 +353,9 @@ pub enum ContextFeature {
     AnimalInteraction,
     GeographicRecurrence,
     CelebrantAction,
+    /// The person belongs to a recurring group of named people photographed
+    /// together in a compact period of the owner's library (see `circles`).
+    LibraryCircle,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -843,17 +846,23 @@ pub(crate) fn supports_candidate(
                             | P::RelativeOf
                             | P::FriendOf
                             | P::ColleagueOf
+                            | P::SchoolConnection
                     )
                     || match candidate.predicate {
                     P::UnresolvedConnection => polarity == Polarity::Positive,
-                    P::ColleagueOf => *feature == F::ProfessionalInteraction,
-                    P::SchoolConnection => *feature == F::EducationalInteraction,
+                    P::ColleagueOf => {
+                        matches!(feature, F::ProfessionalInteraction | F::LibraryCircle)
+                    }
+                    P::SchoolConnection => {
+                        matches!(feature, F::EducationalInteraction | F::LibraryCircle)
+                    }
                     P::FriendOf => matches!(
                         feature,
                         F::SocialInteraction
                             | F::DomesticRoutine
                             | F::PairedTravel
                             | F::Celebration
+                            | F::LibraryCircle
                     ),
                     P::PartnerOf | P::RelativeOf | P::HouseholdConnection => matches!(
                         feature,

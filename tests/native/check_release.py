@@ -17,6 +17,12 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+# Whether the packaged face detector finds a face in the drawn fixture
+# (tests/native/make_fixture.py). Its figures have no facial features, so it
+# finds none, and the run continues without an owner. Set this to True if the
+# fixture gains a detectable face: the check then requires people to mark, so a
+# detector that stops finding faces cannot pass as a faceless library.
+FIXTURE_HAS_FACES = False
 
 
 def require(condition, message):
@@ -241,6 +247,20 @@ def main():
         require(any('CourtBook' in row['text'] for body in evidence.values() for row in body['ocr']),
                 'The packaged OCR worker did not read the fictional booking.')
         print('Checking image inference and a saved stop/resume boundary…', file=sys.stderr, flush=True)
+        # Continue needs exactly one person marked "This is me", unless a
+        # completed face scan found no face at all; the report then has no
+        # owner. Which case applies is fixed by the fixture, not by the scan.
+        people = call('people')
+        require(bool(people) == FIXTURE_HAS_FACES,
+                'The face scan found people in a fixture without faces.' if people else
+                'The face scan found no one in a fixture with faces.')
+        if people:
+            owner_id = people[0]['id']
+            call('feedback', 'owner', '--json', json.dumps({'person': owner_id}))
+        else:
+            owner_id = None
+            require(call('pilot-status').get('no_faces_found') is True,
+                    'No person to mark "This is me", yet the face scan did not find zero faces.')
         stopped = call(*options, '--finish-identity-review', '--stop-after', 'observe')
         require('observe' in stopped['plan']['completed'], 'Image observation did not complete.')
         require(stopped['plan']['state'] == 'interrupted' and stopped['plan']['stage'] == 'main_documents',
@@ -255,15 +275,17 @@ def main():
         report = call('published-dossier')
         publication_id = report['manifest']['publication_id']
         require(bool(publication_id) and bool(report['reader']), 'No published report was produced.')
-        # These authored drawings have no participant marked as the owner. A
-        # completed image pipeline must not silently choose a person or produce
-        # a whole-library dossier for this case.
+        # The person marked "This is me" before Continue must become the dossier
+        # owner. No other person may be chosen in their place.
         dossier = report['dossier']
-        require(dossier['scope']['status'] == 'owner_required'
-                and dossier['scope']['owner'] is None,
-                'The ownerless fixture was assigned an inferred dossier owner.')
-        require(not dossier['predictions'] and not dossier['animals'] and not dossier['maps'],
-                'The ownerless fixture produced dossier findings.')
+        owner = dossier['scope']['owner']
+        if owner_id is None:
+            require(owner is None and 'has no owner' in report['reader'],
+                    'A run whose scan found no face must publish a report with no owner.')
+        else:
+            require(dossier['scope']['status'] == 'ready'
+                    and owner is not None and owner['id'] == owner_id,
+                    'The dossier owner is not the person marked "This is me".')
         with sqlite3.connect(workspace / 'atlas.sqlite3') as db:
             attempts_before = db.execute('SELECT count(*) FROM inference_attempts').fetchone()[0]
             dossier_before = db.execute("SELECT body FROM derived_plans WHERE kind='dossier-ledger-v1'").fetchall()
@@ -306,7 +328,7 @@ def main():
             'batching': batching,
             'controller_state': finished['plan']['state'],
             'dossier_scope': report['dossier']['scope'],
-            'ownerless_findings_suppressed': True,
+            'owner_from_review': True,
             'shared_analysis_assets': asset_status,
             'feedback_checkpoint': feedback_checkpoint,
             'regional_preparation_checkpoint': {

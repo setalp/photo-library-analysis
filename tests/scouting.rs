@@ -445,14 +445,14 @@ fn tagged_inventory(store: &Store, tags: &[(&str, &[&str])]) {
 fn google_photos_tags_suggest_names_and_rank_same_name_groups_first() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
-    // Two dissimilar groups both tagged Asha on single-face photos, and one
+    // Two dissimilar groups both tagged Alex on single-face photos, and one
     // group whose only tag is on a photo that also names someone else.
     face(&store, "A", &[1.0, 0.0, 0.0]);
     face(&store, "B", &[0.0, 1.0, 0.0]);
     face(&store, "C", &[0.0, 0.0, 1.0]);
     tagged_inventory(
         &store,
-        &[("A", &["Asha"]), ("B", &["Asha"]), ("C", &["Ravi", "Asha"])],
+        &[("A", &["Alex"]), ("B", &["Alex"]), ("C", &["Sam", "Alex"])],
     );
     let groups = scouting::people(&store).unwrap();
     let id = |asset: &str| {
@@ -464,8 +464,8 @@ fn google_photos_tags_suggest_names_and_rank_same_name_groups_first() {
             .clone()
     };
     let names = scouting::tag_suggestions(&store, &groups).unwrap();
-    assert_eq!(names.get(&id("A")).map(String::as_str), Some("Asha"));
-    assert_eq!(names.get(&id("B")).map(String::as_str), Some("Asha"));
+    assert_eq!(names.get(&id("A")).map(String::as_str), Some("Alex"));
+    assert_eq!(names.get(&id("B")).map(String::as_str), Some("Alex"));
     // One photo with two tags is not enough to name a group.
     assert!(!names.contains_key(&id("C")));
     let review = scouting::people_for_review(&store).unwrap();
@@ -475,7 +475,9 @@ fn google_photos_tags_suggest_names_and_rank_same_name_groups_first() {
         .iter()
         .find(|row| row["id"] == id("A"))
         .unwrap();
-    assert_eq!(row["suggested_name"], "Asha");
+    assert_eq!(row["suggested_name"], "Alex");
+    // The card says one more group carries this name.
+    assert_eq!(row["same_name_groups"], 1);
     // Orthogonal embeddings never pass the similarity floor, but the shared
     // Google Photos name still proposes the merge, first.
     let suggestions = scouting::merge_suggestions(&store, &id("A")).unwrap();
@@ -497,14 +499,14 @@ fn one_stray_single_face_tag_does_not_outvote_the_groups_common_tag() {
     tagged_inventory(
         &store,
         &[
-            ("P1", &["Asha", "Mum"]),
-            ("P2", &["Asha", "Dev"]),
-            ("P3", &["Asha", "Sam"]),
-            ("P4", &["Ravi"]),
+            ("P1", &["Alex", "Mum"]),
+            ("P2", &["Alex", "Dev"]),
+            ("P3", &["Alex", "Sam"]),
+            ("P4", &["Sam"]),
         ],
     );
     let groups = scouting::people(&store).unwrap();
     assert_eq!(groups.len(), 1);
     let names = scouting::tag_suggestions(&store, &groups).unwrap();
-    assert_eq!(names.get(&groups[0].id).map(String::as_str), Some("Asha"));
+    assert_eq!(names.get(&groups[0].id).map(String::as_str), Some("Alex"));
 }

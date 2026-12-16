@@ -6,7 +6,22 @@ use anyhow::Result;
 use serde_json::json;
 use std::{collections::BTreeMap, fmt::Write, path::Path};
 
+/// The full report: summary plus one JSON line of source evidence per asset.
+/// For a large library this is over 100 MB, so only the explicit `report`
+/// command writes it.
 pub fn render(inventory: &Inventory) -> String {
+    let mut out = render_summary(inventory);
+    out.push_str("\n## Source evidence\n\nOriginal source values remain distinct. Conflicting capture times or positions are not silently resolved. Source paths stay in the local database.\n\n```jsonl\n");
+    for a in &inventory.assets {
+        let values:Vec<_>=a.metadata.values.iter().map(|v|json!({"source":if v.source.starts_with("takeout:"){"takeout"}else{&v.source},"field":v.field,"value":v.value})).collect();
+        writeln!(out,"{}",json!({"id":a.id,"kind":a.kind,"copies":a.copies.len(),"capture_day":a.capture_day,"capture_utc":a.capture_utc,"gps":a.gps,"date_conflict":a.date_conflict,"gps_conflict":a.gps_conflict,"origin":a.origin,"metadata":values,"warning_count":a.metadata.warnings.len()})).unwrap();
+    }
+    out.push_str("```\n");
+    out
+}
+
+/// Coverage and capture timeline only: small whatever the library size.
+pub fn render_summary(inventory: &Inventory) -> String {
     let mut out = String::from("# Library Atlas — metadata inventory\n\n");
     let c = &inventory.coverage;
     writeln!(
@@ -41,17 +56,20 @@ pub fn render(inventory: &Inventory) -> String {
     for (month, (stills, videos, gps)) in months {
         writeln!(out, "| {month} | {stills} | {videos} | {gps} |").unwrap();
     }
-    out.push_str("\n## Source evidence\n\nOriginal source values remain distinct. Conflicting capture times or positions are not silently resolved. Source paths stay in the local database.\n\n```jsonl\n");
-    for a in &inventory.assets {
-        let values:Vec<_>=a.metadata.values.iter().map(|v|json!({"source":if v.source.starts_with("takeout:"){"takeout"}else{&v.source},"field":v.field,"value":v.value})).collect();
-        writeln!(out,"{}",json!({"id":a.id,"kind":a.kind,"copies":a.copies.len(),"capture_day":a.capture_day,"capture_utc":a.capture_utc,"gps":a.gps,"date_conflict":a.date_conflict,"gps_conflict":a.gps_conflict,"origin":a.origin,"metadata":values,"warning_count":a.metadata.warnings.len()})).unwrap();
-    }
-    out.push_str("```\n");
     out
 }
 
+/// Written at every import. Nothing in the run reads it, so it carries only
+/// the summary; `atlas report` writes the per-asset listing on request.
 pub fn export(store: &Store, path: &Path) -> Result<()> {
     let inventory = store.inventory()?;
-    let bytes = render(&inventory);
-    atomic_write(path, bytes.as_bytes())
+    let mut text = render_summary(&inventory);
+    text.push_str("\nPer-asset source evidence is not written at import; run `report` to write the full listing.\n");
+    atomic_write(path, text.as_bytes())
+}
+
+/// The explicit `report` command: summary plus per-asset source evidence.
+pub fn export_full(store: &Store, path: &Path) -> Result<()> {
+    let inventory = store.inventory()?;
+    atomic_write(path, render(&inventory).as_bytes())
 }

@@ -112,16 +112,20 @@ enum DossierMapCommands {
     static func status(publication: String) -> [String] {
         ["map-work-status", publication]
     }
+    /// With `model`, a place renamed by map work rewrites the profile.
     static func prepare(
         publication: String, resources: EngineResources,
         packs: URL? = nil, resume: Bool = false,
-        newAllowance: Bool = false, prepareRegions: Bool = false
+        newAllowance: Bool = false, prepareRegions: Bool = false, model: URL? = nil
     ) -> [String] {
         var args = [
             "prepare-publication-maps", publication,
             "--map-worker", resources.mapWorker.path,
         ]
         if let packs { args += ["--packs", packs.path] }
+        if let model {
+            args += ["--inference-worker", resources.inferenceWorker.path, "--model", model.path]
+        }
         if prepareRegions { args.append("--prepare-regions") }
         if resume { args.append("--resume") }
         if newAllowance { args.append("--new-allowance") }

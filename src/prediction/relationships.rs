@@ -324,7 +324,7 @@ fn visual_support(
                 }
             }
             EvidenceFeature::Context {
-                feature: ContextFeature::Copresence,
+                feature: ContextFeature::Copresence | ContextFeature::LibraryCircle,
                 subjects,
                 polarity: Polarity::Positive,
             } => {
@@ -361,7 +361,7 @@ fn candidate_label(candidate: &Candidate) -> String {
     }
 }
 /// Assessment method of a rule-based guess made without a model preference.
-pub const LIBRARY_PRIOR: &str = "library-prior-v1";
+pub const LIBRARY_PRIOR: &str = "library-prior-v3";
 /// Assessment method of a guess made from cropped photos of the two people.
 pub const PAIR_SCENE: &str = "pair-scene-v1";
 fn guessed(method: &str) -> bool {
@@ -408,13 +408,40 @@ fn kinship_word(name: &str) -> Option<(Predicate, bool)> {
         .collect();
     let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
     if any(&[
-        "mom", "mum", "mummy", "mommy", "mother", "amma", "ammi", "dad", "daddy", "papa", "father",
-        "appa", "abbu", "pitaji",
+        "mom",
+        "mum",
+        "mummy",
+        "mommy",
+        "mother",
+        "amma",
+        "ammi",
+        "dad",
+        "daddy",
+        "papa",
+        "father",
+        "appa",
+        "abbu",
+        "pitaji",
+        "stepmom",
+        "stepmum",
+        "stepmother",
+        "stepdad",
+        "stepfather",
     ]) {
         Some((Predicate::ParentOf, true))
-    } else if any(&["daughter", "beti"]) {
+    } else if any(&["daughter", "beti", "stepdaughter", "stepson", "stepchild"]) {
+        // The owner is the parent. A step or adoptive child is a child too.
         Some((Predicate::ParentOf, false))
-    } else if any(&["brother", "sister", "bhai", "bhaiya", "didi", "behen"]) {
+    } else if any(&[
+        "brother",
+        "sister",
+        "bhai",
+        "bhaiya",
+        "didi",
+        "behen",
+        "stepbrother",
+        "stepsister",
+    ]) {
         Some((Predicate::SiblingOf, false))
     } else if any(&[
         "wife",
@@ -453,32 +480,289 @@ fn kinship_word(name: &str) -> Option<(Predicate, bool)> {
     }
 }
 
-/// Two reviewed names of at least two words ending in the same family name
-/// ("Asha Rao", "Ravi Rao"): the comparison prompt's "shared family name" cue.
-fn shared_family_name(a: &str, b: &str) -> bool {
-    let last = |name: &str| {
-        let words: Vec<_> = name.split_whitespace().collect();
-        (words.len() >= 2)
-            .then(|| words.last().map(|w| w.to_lowercase()))
-            .flatten()
-            .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
-    };
-    last(a).is_some_and(|family| last(b) == Some(family))
+/// Ages read from the pair photos: people a generation apart from the owner,
+/// and people of about the owner's age.
+#[derive(Clone, Debug, Default)]
+pub struct Ages {
+    pub apart: BTreeSet<String>,
+    /// Those of `apart` who are older than the owner.
+    pub older: BTreeSet<String>,
+    pub similar: BTreeSet<String>,
+    /// People most often read as a baby, child or teenager.
+    pub minors: BTreeSet<String>,
+    /// The owner's life stage read from each pair photo: (photo year, stage
+    /// index from baby to older adult). Used when no birth date is known.
+    pub owner_stages: Vec<(i32, usize)>,
 }
 
-/// Guess-first fallback. When no role leads for the owner and a named person
-/// (the model never ran, failed, or chose none), pick one from the name typed
-/// during review and whole-library co-appearance counts. Deterministic, crude,
-/// and labelled as a rough guess; a later model preference replaces it.
+/// The owner's stage of life in a group's years.
+enum LifeThen {
+    School(&'static str),
+    Working(&'static str),
+    Unknown,
+}
+
+/// Pair-photo readings of the owner's life stage needed in a group's years
+/// before they stand in for a birth date.
+const MIN_STAGE_READINGS: usize = 2;
+
+/// A guess from library counts. A strong pattern may replace a "friends"
+/// reading of the pair photos; a weak one only fills an empty role.
+struct LibraryGuess {
+    predicate: Predicate,
+    other_is_parent: bool,
+    strong: bool,
+    reason: String,
+}
+
+fn years_text(first: i32, last: i32) -> String {
+    if first == last {
+        format!("in {first}")
+    } else {
+        format!("between {first} and {last}")
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A person's birth year from a leading date-of-birth finding, if plausible.
+fn birth_year(predictions: &[Prediction], subject: &SubjectRef) -> Option<i32> {
+    predictions
+        .iter()
+        .filter(|p| p.domain == "dates")
+        .flat_map(|p| &p.candidates)
+        .filter(|c| c.leading && c.predicate == Predicate::DateOfBirth && &c.subject == subject)
+        .filter_map(|c| match &c.value {
+            CandidateValue::Date {
+                value:
+                    DateValue::Day { year, .. }
+                    | DateValue::Month { year, .. }
+                    | DateValue::Year { year, .. },
+            } => Some(*year),
+            _ => None,
+        })
+        .filter(|year| (1900..=2100).contains(year))
+        .min()
+}
+
+/// Birth years of the people in the owner's relationship findings. Empty in
+/// a scoped dossier today: scope keeps no date findings for other people, so
+/// only an unscoped index (tests) supplies them.
+fn others_birth_years(predictions: &[Prediction], owner: &SubjectRef) -> BTreeMap<String, i32> {
+    predictions
+        .iter()
+        .filter(|p| p.domain == "relationships" && p.subjects.contains(owner))
+        .filter_map(|p| p.subjects.iter().find(|s| *s != owner))
+        .filter_map(|s| Some((s.id.clone(), birth_year(predictions, s)?)))
+        .collect()
+}
+
+/// Those of `years` in which a person was of adult age: by the birth year
+/// when known; else by the life stages read in each year. A year with at
+/// least `MIN_STAGE_READINGS` readings is judged by its own median (an even
+/// split counts as adult); a year with fewer takes the median of all the
+/// shared years' readings, and with too few of those either it counts as
+/// adult (nothing says otherwise). Judging year by year keeps the adult
+/// years of two people who were first photographed together as teenagers.
+fn adult_years(
+    years: &BTreeSet<String>,
+    born: Option<i32>,
+    stages: &[(i32, usize)],
+) -> BTreeSet<String> {
+    if let Some(born) = born {
+        return years
+            .iter()
+            .filter(|y| y.parse::<i32>().is_ok_and(|y| y - born >= ADULT_AGE))
+            .cloned()
+            .collect();
+    }
+    let upper_median = |mut seen: Vec<usize>| {
+        seen.sort_unstable();
+        (seen.len() >= MIN_STAGE_READINGS).then(|| seen[seen.len() / 2])
+    };
+    let in_years = |keep: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        stages
+            .iter()
+            .filter(|(year, _)| keep(&year.to_string()))
+            .map(|(_, stage)| *stage)
+            .collect()
+    };
+    let overall = upper_median(in_years(&|y| years.contains(y)));
+    years
+        .iter()
+        .filter(|year| {
+            upper_median(in_years(&|y| y == year.as_str()))
+                .or(overall)
+                .is_none_or(|stage| stage >= super::pair_scene::ADULT_STAGE)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Ages at which the owner is assumed to be at school or college.
+const SCHOOL_AGE: i32 = 5;
+/// Working days at the owner's workplace that make someone a likely colleague.
+const WORKPLACE_DAYS: usize = 2;
+/// Evenings or weekends at the owner's home worth mentioning.
+const HOME_VISIT_DAYS: usize = 3;
+/// A likely partner needs, beyond the photo counts, this many days
+/// photographed at the owner's home in the evening or at a weekend...
+const PARTNER_HOME_DAYS: usize = 5;
+/// ...or this many trips just the two of them. Counts alone fit a sibling or
+/// a best friend too.
+const PARTNER_TRIPS: usize = 2;
+/// A photo this far from every home of the owner's is on a trip.
+const TRIP_KM: f64 = 100.0;
+/// Days on one trip are at most this many days apart.
+const TRIP_GAP_DAYS: i64 = 2;
+/// Photos of just the owner and one person before that person can be the
+/// likely partner.
+const PARTNER_ALONE: usize = 3;
+const STUDY_AGE: i32 = 23;
+/// Below this age in a year, that year never supports a partner guess.
+const ADULT_AGE: i32 = 18;
+/// A work group needs this many photo days, with clearly more of them on
+/// working days than chance. Days at random fall on a working day as often
+/// as the place's working week allows (5 in 7 with a two-day weekend, 6 in 7
+/// with one), so the share must clear that by `WORK_MARGIN` standard errors
+/// (about 90% one-sided): with 5 in 7, 0.80 over 44 days, 0.90 over 10.
+/// Untuned.
+const WORK_DAYS: usize = 6;
+const WORK_MARGIN: f64 = 1.28;
+
+fn mostly_weekdays(days: usize, share: f64, chance: f64) -> bool {
+    days >= WORK_DAYS
+        && share >= chance + WORK_MARGIN * (chance * (1.0 - chance) / days as f64).sqrt()
+}
+/// Photos of a person alone with the owner's parent before they count as
+/// that parent's partner.
+const PARENT_PAIR_PHOTOS: usize = 3;
+/// Photos with the owner's family before a person counts as family.
+const FAMILY_PHOTOS: usize = 3;
+/// Rank among the people pictured with the owner within which someone a
+/// generation younger, pictured over two or more years, is guessed the
+/// owner's child. Untuned.
+const CHILD_RANK: usize = 3;
+
+/// Guesses a role from library counts for the owner and each named person
+/// whose role is still open, or held only by a "friends" reading of the pair
+/// photos that a strong library pattern contradicts:
+/// - partner: the person pictured with the owner most, often just the two,
+///   across years, and not a generation apart;
+/// - second parent: pictured often just with the owner's likely parent;
+/// - child: a generation younger (by the pair photos or relationship scenes)
+///   and pictured with the owner often across years, or often just with the
+///   owner's likely partner;
+/// - colleague or classmate: one of a recurring group photographed together in
+///   a compact period, by the owner's age then (needs the owner's birth date);
+/// - relative: pictured mostly with the owner's likely parents or siblings;
+/// - otherwise relative or friend from how often and how long.
 ///
-/// `generation_apart` lists people the pair photos put a generation from the
-/// owner: never a partner guess, however often they are pictured together
-/// (a young child is typically the owner's most frequent two-person companion).
 /// One day of photos together is an occasion, not a relationship: no guess.
+/// Family names are never used. First, `drop_minor_partners` removes partner
+/// leads that a minor rules out, whatever made them.
 pub fn guess_from_library(
     index: &EvidenceIndex,
     predictions: &mut [Prediction],
-    generation_apart: &BTreeSet<String>,
+    ages: &Ages,
+) -> Result<()> {
+    drop_minor_partners(index, predictions, ages)?;
+    library_guesses(index, predictions, ages)
+}
+
+/// The final gate on partner leads (a pair-photo reading, a text comparison)
+/// that no stated role, typed name or user correction backs: no partner when
+/// either person was under adult age in every year they were photographed
+/// together, by a birth date or else by life stage, or when the other person
+/// reads as a minor. Runs before the library guesses, so the partner they
+/// use for in-law and child guesses passes it too.
+fn drop_minor_partners(
+    index: &EvidenceIndex,
+    predictions: &mut [Prediction],
+    ages: &Ages,
+) -> Result<()> {
+    let Some(scope) = index.scope.as_ref() else {
+        return Ok(());
+    };
+    let Some(owner) = scope.owner.as_ref() else {
+        return Ok(());
+    };
+    let partner_role = |p: Predicate| matches!(p, Predicate::PartnerOf | Predicate::SpouseOf);
+    let empty = BTreeSet::new();
+    let own = index.appearances.get(&owner.id).unwrap_or(&empty);
+    let year_of = |photo: &String| {
+        index
+            .sources
+            .get(photo)
+            .filter(|s| !s.date_conflict)
+            .and_then(|s| s.capture_day.as_deref()?.get(..4).map(String::from))
+    };
+    let owner_born = birth_year(predictions, owner);
+    let others_born = others_birth_years(predictions, owner);
+    let mut roots = None;
+    for prediction in predictions.iter_mut().filter(|p| {
+        p.domain == "relationships"
+            && p.subjects.contains(owner)
+            && !p
+                .derivation
+                .dependencies
+                .iter()
+                .any(|d| d.kind == DependencyKind::UserCorrection)
+    }) {
+        let Some(other) = prediction.subjects.iter().find(|s| *s != owner).cloned() else {
+            continue;
+        };
+        let unbacked =
+            |c: &Candidate| c.leading && partner_role(c.predicate) && c.evidence_tier < 3;
+        if !prediction.candidates.iter().any(unbacked) {
+            continue;
+        }
+        let typed = scope
+            .named_subject_ids
+            .contains(&other.id)
+            .then(|| index.entities.get(&other.id))
+            .flatten()
+            .and_then(|entity| kinship_from_name(&entity.display_label));
+        if typed.is_some() {
+            continue;
+        }
+        let empty = BTreeSet::new();
+        let years: BTreeSet<String> = own
+            .intersection(index.appearances.get(&other.id).unwrap_or(&empty))
+            .filter_map(year_of)
+            .collect();
+        let both_adult = || {
+            let owner_adult = adult_years(&years, owner_born, &ages.owner_stages);
+            let other_adult = adult_years(&years, others_born.get(&other.id).copied(), &[]);
+            owner_adult.intersection(&other_adult).next().is_some()
+        };
+        // Without a dated photo together, the years say nothing either way.
+        if !ages.minors.contains(&other.id) && (years.is_empty() || both_adult()) {
+            continue;
+        }
+        for candidate in &mut prediction.candidates {
+            if unbacked(candidate) {
+                candidate.assessment = Assessment::Unsupported;
+                candidate.assessment_method = "rules_fallback".into();
+                candidate.assessment_reason =
+                    "Not a partner: one of the two was under adult age in their photos together."
+                        .into();
+                candidate.model_preference = Some(false);
+            }
+        }
+        let roots = roots.get_or_insert_with(|| units(&index.evidence));
+        rank_with_roots(prediction, &index.evidence, roots)?;
+    }
+    Ok(())
+}
+
+/// The library guesses themselves; see [`guess_from_library`].
+fn library_guesses(
+    index: &EvidenceIndex,
+    predictions: &mut [Prediction],
+    ages: &Ages,
 ) -> Result<()> {
     let Some(scope) = index.scope.as_ref() else {
         return Ok(());
@@ -489,8 +773,411 @@ pub fn guess_from_library(
     let Some(own) = index.appearances.get(&owner.id) else {
         return Ok(());
     };
-    let shared = |photos: &BTreeSet<String>| own.intersection(photos).count();
+    let empty = BTreeSet::new();
+    let photos = |id: &String| index.appearances.get(id).unwrap_or(&empty);
+    let mut faces = BTreeMap::<&String, usize>::new();
+    let mut in_photo = BTreeMap::<&String, Vec<&String>>::new();
+    for (person, photos) in &index.appearances {
+        for photo in photos {
+            *faces.entry(photo).or_default() += 1;
+            in_photo.entry(photo).or_default().push(person);
+        }
+    }
+    // Photos each person shares with the owner, counted once.
+    let mut with_owner = BTreeMap::<&String, usize>::new();
+    for photo in own {
+        for person in in_photo.get(photo).into_iter().flatten() {
+            if **person != owner.id {
+                *with_owner.entry(*person).or_default() += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<usize> = with_owner.values().copied().collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    // 1 for the person pictured with the owner most (ties share the rank).
+    let with_owner_rank = |count: usize| 1 + ranked.partition_point(|n| *n > count);
+    let alone = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
+        a.intersection(b)
+            .filter(|p| faces.get(p).copied() == Some(2))
+            .count()
+    };
+    let day = |id: &String| {
+        index
+            .sources
+            .get(id)
+            .filter(|s| !s.date_conflict)
+            .and_then(|s| s.capture_day.clone())
+    };
+    // Photos each person shares with the owner, year by year.
+    let mut with_owner_years = BTreeMap::<&String, BTreeMap<String, usize>>::new();
+    for photo in own {
+        let Some(year) = day(photo).and_then(|d| d.get(..4).map(String::from)) else {
+            continue;
+        };
+        for person in in_photo.get(photo).into_iter().flatten() {
+            if **person != owner.id {
+                *with_owner_years
+                    .entry(*person)
+                    .or_default()
+                    .entry(year.clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+    // 1 when no one is pictured with the owner more during this person's own
+    // years with the owner. Partners of different periods (or at the same
+    // time, in separate years) each lead their own years.
+    let period_rank = |id: &String| -> usize {
+        let Some(mine) = with_owner_years.get(id) else {
+            return usize::MAX;
+        };
+        let within = |years: &BTreeMap<String, usize>| {
+            mine.keys()
+                .map(|y| years.get(y).copied().unwrap_or(0))
+                .sum::<usize>()
+        };
+        let count = within(mine);
+        1 + with_owner_years
+            .iter()
+            .filter(|(person, years)| **person != id && within(years) > count)
+            .count()
+    };
     let roots = units(&index.evidence);
+    let named_others: BTreeSet<String> = scope
+        .named_subject_ids
+        .iter()
+        .filter(|id| **id != owner.id)
+        .cloned()
+        .collect();
+    // The groups the index linked to the owner. Recomputing over exactly their
+    // members gives the same groups with their years and weekday share.
+    let grouped: BTreeSet<String> = index
+        .evidence
+        .values()
+        .filter_map(|row| match &row.feature {
+            EvidenceFeature::Context {
+                feature: ContextFeature::LibraryCircle,
+                subjects,
+                ..
+            } => subjects.iter().find(|s| *s != owner).map(|s| s.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let circles = super::circles::find(&index.appearances, &index.sources, &grouped);
+    // The owner's homes and workplaces, period by period, from all located
+    // photos. Being photographed there in its own time of day (working hours
+    // at work; evenings and weekends at home) says more about a person's
+    // place in the owner's life than counts alone.
+    let bases = super::routine::of_sources(&index.sources);
+    let homes: Vec<[f64; 2]> = bases
+        .iter()
+        .filter(|b| b.kind == super::routine::Kind::Home)
+        .map(|b| b.anchor)
+        .collect();
+    let presence = |id: &String, kind: super::routine::Kind| -> BTreeSet<String> {
+        bases
+            .iter()
+            .filter(|b| b.kind == kind)
+            .flat_map(|b| super::routine::presence_days(b, &index.sources, photos(id)))
+            .collect()
+    };
+    let born = birth_year(predictions, owner);
+    let others_born = others_birth_years(predictions, owner);
+    // The owner's likely parents and siblings as currently led.
+    let other_of = |p: &Prediction| p.subjects.iter().find(|s| *s != owner).cloned();
+    let mut parents = BTreeSet::new();
+    let mut siblings = BTreeSet::new();
+    // People with a family role led, and people whose role is settled.
+    let mut kin = BTreeSet::new();
+    let mut settled = BTreeSet::new();
+    for p in predictions
+        .iter()
+        .filter(|p| p.domain == "relationships" && p.subjects.contains(owner))
+    {
+        let Some(other) = other_of(p) else { continue };
+        for c in p
+            .candidates
+            .iter()
+            .filter(|c| c.leading && relationship_role(c.predicate))
+        {
+            if matches!(
+                c.predicate,
+                Predicate::ParentOf
+                    | Predicate::SiblingOf
+                    | Predicate::RelativeOf
+                    | Predicate::CaregiverOf
+            ) {
+                kin.insert(other.id.clone());
+            }
+            if !(c.assessment_method == PAIR_SCENE && c.predicate == Predicate::FriendOf) {
+                settled.insert(other.id.clone());
+            }
+            match c.predicate {
+                Predicate::ParentOf if c.subject == other => {
+                    parents.insert(other.id.clone());
+                }
+                Predicate::SiblingOf => {
+                    siblings.insert(other.id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    // Second parent: someone often pictured just with the one likely parent,
+    // who also appears with the owner and has no other role settled. Someone
+    // who fits the partner pattern is left to the partner rule.
+    let partner_like =
+        |id: &String, _n: usize| period_rank(id) == 1 && alone(own, photos(id)) >= PARTNER_ALONE;
+    let second_parent: Option<(String, usize)> = (parents.len() == 1)
+        .then(|| {
+            let parent = parents.iter().next()?;
+            named_others
+                .iter()
+                .filter(|id| !parents.contains(*id) && !siblings.contains(*id))
+                // Never someone of the owner's age or younger (the owner's own
+                // child is often pictured with the owner's parent).
+                .filter(|id| {
+                    !ages.similar.contains(*id)
+                        && !(ages.apart.contains(*id) && !ages.older.contains(*id))
+                        && !settled.contains(*id)
+                })
+                .filter(|id| {
+                    with_owner
+                        .get(id)
+                        .is_some_and(|n| *n > 0 && !partner_like(id, *n))
+                })
+                .map(|id| (id.clone(), alone(photos(id), photos(parent))))
+                .filter(|(id, n)| {
+                    let days: BTreeSet<_> = photos(id)
+                        .intersection(photos(parent))
+                        .filter(|p| faces.get(p).copied() == Some(2))
+                        .filter_map(day)
+                        .collect();
+                    *n >= PARENT_PAIR_PHOTOS && days.len() >= 2
+                })
+                .max_by_key(|(_, n)| *n)
+        })
+        .flatten();
+    // The role typed during review for a named person, if any.
+    let kinship = |id: &String| {
+        scope
+            .named_subject_ids
+            .contains(id)
+            .then(|| index.entities.get(id))
+            .flatten()
+            .and_then(|entity| kinship_from_name(&entity.display_label))
+    };
+    // Trips just the two of them: days of such photos far from every home,
+    // with days close together counted as one trip.
+    let trips_alone = |id: &String| {
+        let mut away_days: Vec<chrono::NaiveDate> = own
+            .intersection(photos(id))
+            .filter(|p| faces.get(*p).copied() == Some(2))
+            .filter_map(|p| index.sources.get(p))
+            .filter(|asset| !asset.gps_conflict && !asset.date_conflict)
+            .filter(|asset| {
+                asset.gps.is_some_and(|at| {
+                    !homes.is_empty()
+                        && homes
+                            .iter()
+                            .all(|home| crate::geography::distance_km(at, *home) > TRIP_KM)
+                })
+            })
+            .filter_map(|asset| {
+                chrono::NaiveDate::parse_from_str(asset.capture_day.as_deref()?, "%Y-%m-%d").ok()
+            })
+            .collect();
+        away_days.sort_unstable();
+        away_days.dedup();
+        away_days
+            .windows(2)
+            .filter(|w| (w[1] - w[0]).num_days() > TRIP_GAP_DAYS)
+            .count()
+            + usize::from(!away_days.is_empty())
+    };
+    // Days at the owner's home or trips just the two of them: without them
+    // the partner counts fit a sibling or a best friend as well.
+    let shared_life = |id: &String| {
+        presence(id, super::routine::Kind::Home).len() >= PARTNER_HOME_DAYS
+            || trips_alone(id) >= PARTNER_TRIPS
+    };
+    // The partner pattern, shared by the partner guess and the partner used
+    // for family guesses below. Only years in which both were adults count:
+    // photos from childhood never rule out a later partner.
+    let partner_fit = |id: &String| {
+        let both: BTreeSet<&String> = own.intersection(photos(id)).collect();
+        let together = both.len();
+        let just_two = alone(own, photos(id));
+        let years: BTreeSet<String> = both
+            .iter()
+            .filter_map(|p| day(p))
+            .filter_map(|d| d.get(..4).map(String::from))
+            .collect();
+        kinship(id).is_none()
+            && !ages.apart.contains(id)
+            // Only with a reading that they are of similar age: the same
+            // counts fit a child, a teenager or a parent.
+            && ages.similar.contains(id)
+            // Never two young people: similar age includes two teenagers.
+            && !ages.minors.contains(id)
+            && adult_years(
+                &adult_years(&years, born, &ages.owner_stages),
+                others_born.get(id).copied(),
+                &[],
+            )
+            .len()
+                >= 2
+            && just_two >= PARTNER_ALONE
+            && just_two * 4 >= together
+            && period_rank(id) == 1
+    };
+    // People whose finding the guesses below may lead, with whether a
+    // pair-photo "friends" reading leads it now (only a strong guess, here
+    // a partner with a shared life, replaces that).
+    let open: BTreeMap<String, bool> = predictions
+        .iter()
+        .filter(|p| {
+            p.domain == "relationships"
+                && p.subjects.contains(owner)
+                && !p
+                    .derivation
+                    .dependencies
+                    .iter()
+                    .any(|d| d.kind == DependencyKind::UserCorrection)
+                && p.candidates
+                    .iter()
+                    .any(|c| c.predicate == Predicate::PartnerOf && !c.support.is_empty())
+        })
+        .filter_map(|p| {
+            let other = other_of(p)?;
+            let lead = p
+                .candidates
+                .iter()
+                .find(|c| c.leading && relationship_role(c.predicate));
+            match lead {
+                None => Some((other.id, false)),
+                Some(c)
+                    if c.assessment_method == PAIR_SCENE && c.predicate == Predicate::FriendOf =>
+                {
+                    Some((other.id, true))
+                }
+                Some(_) => None,
+            }
+        })
+        .collect();
+    // The owner's likely partner: one already led as partner, else the one
+    // person the partner guess below will lead.
+    let partner: Option<String> = predictions
+        .iter()
+        .filter(|p| p.domain == "relationships" && p.subjects.contains(owner))
+        .find(|p| {
+            p.candidates
+                .iter()
+                .any(|c| c.leading && c.predicate == Predicate::PartnerOf)
+        })
+        .and_then(other_of)
+        .map(|s| s.id)
+        .or_else(|| {
+            named_others
+                .iter()
+                // Not someone whose role is already settled (a friend the
+                // comparison led): the dossier must claim the partner it uses.
+                .filter(|id| !kin.contains(*id) && !settled.contains(*id))
+                .find(|id| {
+                    open.get(*id)
+                        .is_some_and(|friends| partner_fit(id) && (!friends || shared_life(id)))
+                })
+                .cloned()
+        });
+    // Pictured just with the partner on several days, the way a parent is
+    // pictured with a child: the partner's parent, when a generation older.
+    let pair_days = |a: &String, b: &String| -> (usize, usize) {
+        let shared: Vec<_> = photos(a)
+            .intersection(photos(b))
+            .filter(|p| faces.get(p).copied() == Some(2))
+            .collect();
+        let days: BTreeSet<_> = shared.iter().filter_map(|p| day(p)).collect();
+        (shared.len(), days.len())
+    };
+    let in_law = |id: &String| {
+        let partner = partner.as_ref()?;
+        // Older than the owner, not merely apart: the owner's own child is
+        // often pictured just with the partner too.
+        if id == partner || !ages.older.contains(id) || kin.contains(id) || settled.contains(id) {
+            return None;
+        }
+        let (n, days) = pair_days(id, partner);
+        (n >= PARENT_PAIR_PHOTOS && days >= 2 && n > alone(own, photos(id))).then_some(n)
+    };
+    // Pictured just with the partner on several days, a generation younger
+    // than the owner: the partner's child, and so the owner's child or
+    // stepchild.
+    let partners_child = |id: &String| {
+        let partner = partner.as_ref()?;
+        if id == partner || kin.contains(id) || settled.contains(id) {
+            return None;
+        }
+        let (n, days) = pair_days(id, partner);
+        (n >= PARENT_PAIR_PHOTOS && days >= 2).then_some(n)
+    };
+    let family: BTreeSet<String> = parents
+        .iter()
+        .chain(&siblings)
+        .chain(second_parent.iter().map(|(id, _)| id))
+        .cloned()
+        .collect();
+    // Someone else's child: pictured just with another named adult (most
+    // likely their own parent) on several days and more often than just with
+    // the owner, or with that adult in most of their photos. The adult needs
+    // an age reading, so the owner's own children pictured together never
+    // rule each other out.
+    let others_child = |id: &String| {
+        named_others
+            .iter()
+            .filter(|a| {
+                *a != id
+                    && Some(*a) != partner.as_ref()
+                    && !kin.contains(*a)
+                    && !family.contains(*a)
+                    && (ages.similar.contains(*a) || ages.older.contains(*a))
+            })
+            .any(|a| {
+                let (n, days) = pair_days(id, a);
+                let shared = photos(id).intersection(photos(a)).count();
+                (n >= PARENT_PAIR_PHOTOS && days >= 2 && n > alone(own, photos(id)))
+                    || shared * 2 > photos(id).len()
+            })
+    };
+    // Photos of a person with the owner's family, when that is at least
+    // `FAMILY_PHOTOS` and half of their photos with named people.
+    let family_photos = |id: &String| {
+        let (mut kin, mut any) = (0, 0);
+        for photo in photos(id) {
+            let others = in_photo
+                .get(photo)
+                .into_iter()
+                .flatten()
+                .filter(|p| **p != id);
+            let (mut named, mut family_too) = (false, false);
+            for p in others {
+                named |= named_others.contains(*p);
+                family_too |= family.contains(*p);
+            }
+            kin += usize::from(family_too);
+            any += usize::from(named);
+        }
+        (kin >= FAMILY_PHOTOS && kin * 2 >= any).then_some(kin)
+    };
+    // Groups that hold family or someone a generation apart are not the
+    // owner's colleagues or classmates (a child's class, a family gathering).
+    let own_circles: Vec<_> = circles
+        .iter()
+        .filter(|c| {
+            c.members
+                .iter()
+                .all(|m| !kin.contains(m) && !family.contains(m) && !ages.apart.contains(m))
+        })
+        .collect();
     for prediction in predictions.iter_mut().filter(|p| {
         p.domain == "relationships"
             && p.subjects.contains(owner)
@@ -499,67 +1186,62 @@ pub fn guess_from_library(
                 .dependencies
                 .iter()
                 .any(|d| d.kind == DependencyKind::UserCorrection)
-            && !p
-                .candidates
-                .iter()
-                .any(|c| c.leading && relationship_role(c.predicate))
     }) {
-        let Some(other) = prediction.subjects.iter().find(|s| *s != owner).cloned() else {
+        let Some(other) = other_of(prediction) else {
             continue;
         };
-        let Some(theirs) = index.appearances.get(&other.id) else {
-            continue;
+        let lead = prediction
+            .candidates
+            .iter()
+            .find(|c| c.leading && relationship_role(c.predicate));
+        // A model choice, a name or a stated role is kept. Only a pair-photo
+        // "friends" reading can give way, and only to a strong pattern.
+        let replaceable = match lead {
+            None => true,
+            Some(c) => c.assessment_method == PAIR_SCENE && c.predicate == Predicate::FriendOf,
         };
+        if !replaceable {
+            continue;
+        }
+        let theirs = photos(&other.id);
         let both: BTreeSet<&String> = own.intersection(theirs).collect();
-        if both.is_empty() {
-            continue;
-        }
-        let mut faces = BTreeMap::<&String, usize>::new();
-        for photos in index.appearances.values() {
-            for photo in photos.iter().filter(|p| both.contains(p)) {
-                *faces.entry(photo).or_default() += 1;
-            }
-        }
-        let alone = faces.values().filter(|n| **n == 2).count();
-        let days: BTreeSet<_> = both
+        let days: BTreeSet<_> = both.iter().filter_map(|id| day(id)).collect();
+        let undated = both.len() - both.iter().filter(|id| day(id).is_some()).count();
+        let years: BTreeSet<_> = days
             .iter()
-            .filter_map(|id| index.sources.get(*id)?.capture_day.as_deref())
+            .filter_map(|d| d.get(..4).map(String::from))
             .collect();
-        let undated = both
+        let together = both.len();
+        let just_two = alone(own, theirs);
+        let apart = ages.apart.contains(&other.id);
+        // A generation apart and not older: a generation younger.
+        let younger = apart && !ages.older.contains(&other.id);
+        let named = kinship(&other.id);
+        let circle = own_circles
             .iter()
-            .filter(|id| {
-                index
-                    .sources
-                    .get(**id)
-                    .is_none_or(|s| s.capture_day.is_none())
-            })
-            .count();
-        let named = scope
-            .named_subject_ids
-            .contains(&other.id)
-            .then(|| index.entities.get(&other.id))
-            .flatten()
-            .and_then(|entity| kinship_from_name(&entity.display_label));
-        // A kinship word the owner typed decides on its own; counts from one
-        // day together decide nothing.
-        if named.is_none() && days.len() + undated < 2 {
-            continue;
-        }
-        let years: BTreeSet<_> = days.iter().filter_map(|day| day.get(..4)).collect();
-        let mine = both.len();
-        let rank = 1 + index
-            .appearances
-            .iter()
-            .filter(|(id, photos)| **id != owner.id && shared(photos) > mine)
-            .count();
-        let apart = generation_apart.contains(&other.id);
-        let family_name = index
-            .entities
-            .get(&owner.id)
-            .zip(index.entities.get(&other.id))
-            .is_some_and(|(a, b)| shared_family_name(&a.display_label, &b.display_label));
-        // Independent typed pair scenes routed to each role (office scenes to
-        // colleague; home routine, paired travel and celebrations to family).
+            .find(|c| c.members.contains(&other.id))
+            .filter(|_| !apart && family_photos(&other.id).is_none());
+        // Working days on which they were photographed at the owner's
+        // workplace, when that is a fair share of all their photo days.
+        let their_days: BTreeSet<String> = theirs.iter().filter_map(day).collect();
+        let at_work = presence(&other.id, super::routine::Kind::Work);
+        // Not while the owner was below working age: a weekday-daytime base
+        // is then more likely a school or campus.
+        let working_age = born.is_none_or(|year| {
+            at_work
+                .iter()
+                .filter_map(|d| d.get(..4)?.parse::<i32>().ok())
+                .min()
+                .is_none_or(|first| first - year >= STUDY_AGE)
+        });
+        let workmate = !apart
+            && working_age
+            && !kin.contains(&other.id)
+            && family_photos(&other.id).is_none()
+            && at_work.len() >= WORKPLACE_DAYS
+            && at_work.len() * 10 >= their_days.len();
+        let at_home = presence(&other.id, super::routine::Kind::Home);
+        let trips_alone = trips_alone(&other.id);
         let typed = |predicate: Predicate| {
             prediction
                 .candidates
@@ -569,7 +1251,7 @@ pub fn guess_from_library(
                 .filter(|id| {
                     index.evidence.get(*id).is_some_and(|row| {
                         matches!(&row.feature, EvidenceFeature::Context { feature, .. }
-                            if *feature != ContextFeature::Copresence)
+                            if !matches!(feature, ContextFeature::Copresence | ContextFeature::LibraryCircle))
                     })
                 })
                 .filter_map(|id| roots.get(id))
@@ -577,33 +1259,312 @@ pub fn guess_from_library(
                 .collect::<BTreeSet<_>>()
                 .len()
         };
-        let work = typed(Predicate::ColleagueOf) >= 2 && typed(Predicate::RelativeOf) == 0;
-        let (predicate, other_is_parent) = named.unwrap_or(if work {
-            (Predicate::ColleagueOf, false)
-        } else if !apart && rank == 1 && alone >= 3 && alone * 4 >= mine && years.len() >= 2 {
-            (Predicate::PartnerOf, false)
-        } else if family_name || apart || (rank <= 4 && years.len() >= 3) {
-            (Predicate::RelativeOf, false)
+        let guess = if let Some((predicate, other_is_parent)) = named {
+            Some(LibraryGuess {
+                predicate,
+                other_is_parent,
+                strong: true,
+                reason: "From the name you gave during review.".into(),
+            })
+        } else if partner_fit(&other.id) {
+            // Without home days or trips just the two of them, the same
+            // counts fit a sibling or a best friend: only a rough guess.
+            let shared_life = shared_life(&other.id);
+            let life = match (
+                at_home.len() >= PARTNER_HOME_DAYS,
+                trips_alone >= PARTNER_TRIPS,
+            ) {
+                (true, true) => format!(
+                    " Photographed at your home on {} and on {} just the two of you.",
+                    plural(at_home.len(), "day"),
+                    plural(trips_alone, "trip")
+                ),
+                (true, false) => format!(
+                    " Photographed at your home on {}.",
+                    plural(at_home.len(), "day")
+                ),
+                (false, true) => {
+                    format!(" On {} just the two of you.", plural(trips_alone, "trip"))
+                }
+                (false, false) => String::new(),
+            };
+            Some(LibraryGuess {
+                predicate: Predicate::PartnerOf,
+                other_is_parent: false,
+                strong: shared_life,
+                reason: format!(
+                    "Pictured with you more than anyone else in those years: {} over {}, {} of them just the two of you. {}",
+                    plural(together, "photo"),
+                    plural(years.len(), "year"),
+                    just_two,
+                    if shared_life {
+                        format!(
+                            "{} A likely reading, not a confirmed relationship.",
+                            life.trim()
+                        )
+                    } else {
+                        "Rarely at your home or travelling just the two of you, so this could as well be a close family member or friend: a rough guess.".to_string()
+                    }
+                ),
+            })
+        } else if let Some((_, n)) = second_parent.as_ref().filter(|(id, _)| *id == other.id) {
+            // Without a reading that they are a generation older, the
+            // pattern alone (an aunt, a family friend) is only a rough guess.
+            Some(LibraryGuess {
+                predicate: Predicate::ParentOf,
+                other_is_parent: true,
+                strong: ages.older.contains(&other.id),
+                reason: format!(
+                    "Often pictured just with your likely parent ({}). {}",
+                    plural(*n, "photo"),
+                    if ages.older.contains(&other.id) {
+                        "A likely reading, not a confirmed relationship."
+                    } else {
+                        "Treat this as a rough guess."
+                    }
+                ),
+            })
+        } else if younger
+            && years.len() >= 2
+            && (just_two >= PARTNER_ALONE || with_owner_rank(together) <= CHILD_RANK)
+            && !others_child(&other.id)
+        {
+            // The partner pattern, a generation younger: most likely the
+            // owner's child (born, adopted or a stepchild), though a niece,
+            // nephew or grandchild fits too.
+            Some(LibraryGuess {
+                predicate: Predicate::ParentOf,
+                other_is_parent: false,
+                strong: true,
+                reason: format!(
+                    "A generation younger than you in your photos together, and pictured with you often: {} over {}, {} of them just the two of you. A likely reading, not a confirmed relationship.",
+                    plural(together, "photo"),
+                    plural(years.len(), "year"),
+                    just_two
+                ),
+            })
+        } else if let Some(n) = younger
+            .then(|| partners_child(&other.id))
+            .flatten()
+            .filter(|_| !others_child(&other.id))
+        {
+            Some(LibraryGuess {
+                predicate: Predicate::ParentOf,
+                other_is_parent: false,
+                strong: true,
+                reason: format!(
+                    "A generation younger than you and often pictured just with your likely partner ({}). A likely reading, not a confirmed relationship.",
+                    plural(n, "photo")
+                ),
+            })
+        } else if let Some(circle) = circle {
+            let group = format!(
+                "One of {} people you photographed together {}",
+                circle.members.len(),
+                years_text(circle.first_year, circle.last_year)
+            );
+            // Where the owner was in life then: from the birth date when a
+            // document gives one, else from the owner's life stage in the
+            // pair photos of those years. A library without documents still
+            // tells colleagues from classmates.
+            let stage = || {
+                let mut seen: Vec<usize> = ages
+                    .owner_stages
+                    .iter()
+                    .filter(|(year, _)| (circle.first_year..=circle.last_year).contains(year))
+                    .map(|(_, stage)| *stage)
+                    .collect();
+                seen.sort_unstable();
+                (seen.len() >= MIN_STAGE_READINGS).then(|| seen[seen.len() / 2])
+            };
+            let then = match born.map(|year| circle.first_year - year) {
+                Some(age) if (SCHOOL_AGE..STUDY_AGE).contains(&age) => {
+                    LifeThen::School("when you were of school or college age")
+                }
+                Some(age) if age >= STUDY_AGE => {
+                    LifeThen::Working("after your school or college years")
+                }
+                Some(_) => LifeThen::Unknown,
+                None => match stage() {
+                    Some(s) if (1..super::pair_scene::ADULT_STAGE).contains(&s) => {
+                        LifeThen::School("when you looked to be of school age in photos")
+                    }
+                    Some(s) if s >= super::pair_scene::SETTLED_ADULT_STAGE => {
+                        LifeThen::Working("when you looked to be past study age in photos")
+                    }
+                    _ => LifeThen::Unknown,
+                },
+            };
+            // Members photographed at the owner's workplace during working
+            // hours: work, whatever the owner's age reads as.
+            let at_workplace: BTreeSet<String> = circle
+                .members
+                .iter()
+                .flat_map(|m| presence(m, super::routine::Kind::Work))
+                .collect();
+            let weekdays =
+                mostly_weekdays(circle.days, circle.weekday_share, circle.working_chance);
+            match then {
+                // For a student the weekday base is the school: there the
+                // age decides. Otherwise the workplace does, whatever the age.
+                _ if at_workplace.len() >= WORKPLACE_DAYS
+                    && !matches!(then, LifeThen::School(_)) =>
+                {
+                    Some(LibraryGuess {
+                        predicate: Predicate::ColleagueOf,
+                        other_is_parent: false,
+                        strong: true,
+                        reason: format!(
+                            "{group}, photographed at your workplace during working hours on {}. A likely reading, not a confirmed relationship.",
+                            plural(at_workplace.len(), "day")
+                        ),
+                    })
+                }
+                LifeThen::School(when) => Some(LibraryGuess {
+                    predicate: Predicate::SchoolConnection,
+                    other_is_parent: false,
+                    strong: true,
+                    reason: format!(
+                        "{group}, {when}. A likely reading, not a confirmed relationship."
+                    ),
+                }),
+                LifeThen::Working(when) if weekdays => Some(LibraryGuess {
+                    predicate: Predicate::ColleagueOf,
+                    other_is_parent: false,
+                    strong: true,
+                    reason: format!(
+                        "{group}, mostly on working days and {when}. A likely reading, not a confirmed relationship."
+                    ),
+                }),
+                _ => Some(LibraryGuess {
+                    predicate: Predicate::FriendOf,
+                    other_is_parent: false,
+                    strong: false,
+                    reason: format!("{group}. Treat this as a rough guess."),
+                }),
+            }
+        } else if workmate {
+            let years: BTreeSet<&str> = at_work.iter().filter_map(|d| d.get(..4)).collect();
+            // A weekday-daytime base may be a daycare, a campus or a
+            // community centre: only an analysed work setting (an office
+            // scene, a professional exchange) makes this a likely reading.
+            let work_setting = typed(Predicate::ColleagueOf) >= 1;
+            Some(LibraryGuess {
+                predicate: Predicate::ColleagueOf,
+                other_is_parent: false,
+                strong: work_setting,
+                reason: format!(
+                    "Photographed at your workplace during working hours on {} {}. {}",
+                    plural(at_work.len(), "day"),
+                    match (years.first(), years.last()) {
+                        (Some(a), Some(b)) if a == b => format!("in {a}"),
+                        (Some(a), Some(b)) => format!("between {a} and {b}"),
+                        _ => String::new(),
+                    },
+                    if work_setting {
+                        "A likely reading, not a confirmed relationship."
+                    } else {
+                        "Treat this as a rough guess."
+                    }
+                ),
+            })
+        } else if days.len() + undated < 2 {
+            None
+        } else if typed(Predicate::ColleagueOf) >= 2 && typed(Predicate::RelativeOf) == 0 {
+            Some(LibraryGuess {
+                predicate: Predicate::ColleagueOf,
+                other_is_parent: false,
+                strong: false,
+                reason: "Pictured with you in work settings. Treat this as a rough guess.".into(),
+            })
+        } else if let Some(n) = in_law(&other.id) {
+            Some(LibraryGuess {
+                predicate: Predicate::RelativeOf,
+                other_is_parent: false,
+                strong: true,
+                reason: format!(
+                    "A generation older and often pictured just with your likely partner ({}): perhaps your partner's parent. A likely reading, not a confirmed relationship.",
+                    plural(n, "photo")
+                ),
+            })
+        } else if let Some(n) = family_photos(&other.id) {
+            Some(LibraryGuess {
+                predicate: Predicate::RelativeOf,
+                other_is_parent: false,
+                strong: false,
+                reason: format!(
+                    "Mostly pictured with your family ({} with your likely parents or siblings). Treat this as a rough guess.",
+                    plural(n, "photo")
+                ),
+            })
         } else {
-            (Predicate::FriendOf, false)
-        });
-        let wanted_subject = match (predicate, other_is_parent) {
+            let counted = format!(
+                "Guessed from how often, how long and how exclusively you appear together ({} over {}). Treat this as a rough guess.",
+                plural(together, "photo"),
+                plural(years.len(), "year")
+            );
+            let predicate = if apart || (with_owner_rank(together) <= 4 && years.len() >= 3) {
+                Predicate::RelativeOf
+            } else {
+                Predicate::FriendOf
+            };
+            Some(LibraryGuess {
+                predicate,
+                other_is_parent: false,
+                strong: false,
+                reason: counted,
+            })
+        };
+        let Some(mut guess) = guess else { continue };
+        if lead.is_some() && !guess.strong {
+            continue;
+        }
+        // Visits to the owner's home are worth saying; they do not decide
+        // the role (a flatmate, a relative and a close friend all visit).
+        if at_home.len() >= HOME_VISIT_DAYS
+            && matches!(guess.predicate, Predicate::FriendOf | Predicate::RelativeOf)
+        {
+            guess.reason = format!(
+                "{} Photographed at your home on {}.",
+                guess.reason,
+                plural(at_home.len(), "day")
+            );
+        }
+        let wanted_subject = match (guess.predicate, guess.other_is_parent) {
             (Predicate::ParentOf, true) => Some(&other),
             (Predicate::ParentOf, false) => Some(owner),
             _ => None,
         };
-        let Some(candidate) = prediction.candidates.iter_mut().find(|c| {
-            c.predicate == predicate
-                && !c.support.is_empty()
-                && wanted_subject.is_none_or(|subject| &c.subject == subject)
-        }) else {
+        let Some(chosen) = prediction
+            .candidates
+            .iter()
+            .find(|c| {
+                c.predicate == guess.predicate
+                    && !c.support.is_empty()
+                    && wanted_subject.is_none_or(|subject| &c.subject == subject)
+            })
+            .map(|c| c.id.clone())
+        else {
             continue;
         };
-        candidate.assessment = Assessment::Plausible;
-        candidate.assessment_method = LIBRARY_PRIOR.into();
-        candidate.assessment_reason =
-            "Rule-based guess from the reviewed name and library co-appearance counts".into();
-        candidate.model_preference = None;
+        for candidate in &mut prediction.candidates {
+            if candidate.id == chosen {
+                candidate.assessment = Assessment::Plausible;
+                candidate.assessment_method = LIBRARY_PRIOR.into();
+                candidate.assessment_reason = guess.reason.clone();
+                candidate.model_preference = Some(true);
+            } else {
+                if candidate.model_preference == Some(true) {
+                    candidate.model_preference = Some(false);
+                }
+                // A replaced pair-photo guess no longer leads on its own.
+                if guessed(&candidate.assessment_method) {
+                    candidate.assessment_method = "rules_fallback".into();
+                    candidate.assessment_reason =
+                        "Deterministic evidence; no validated comparison yet".into();
+                }
+            }
+        }
         rank_with_roots(prediction, &index.evidence, &roots)?;
     }
     Ok(())
@@ -676,7 +1637,7 @@ pub fn guess_from_pair_scenes(
                 candidate.assessment_reason = if method == PAIR_SCENE {
                     "Guess from cropped photos of these two people: age gap, closeness and setting"
                 } else {
-                    "Rule-based guess from the reviewed name and library co-appearance counts"
+                    "From the name you gave during review."
                 }
                 .into();
                 candidate.model_preference = Some(true);
@@ -1019,7 +1980,7 @@ fn rank_with_roots(
                 || candidate.evidence_tier == 3
                 || (matches!(
                     candidate.assessment_method.as_str(),
-                    "hypothesis-comparison-v7"
+                    "hypothesis-comparison-v8"
                 ) && candidate.model_preference == Some(true))
                 || guessed(&candidate.assessment_method))
     };
@@ -1116,7 +2077,13 @@ fn rank_with_roots(
             .iter()
             .any(|c| c.leading && c.assessment_method == LIBRARY_PRIOR)
         {
-            "Guessed from the name you gave and how often, how long and how exclusively these two appear together. The model did not settle on a role, so treat this as a rough guess.".into()
+            prediction
+                .candidates
+                .iter()
+                .find(|c| c.leading && c.assessment_method == LIBRARY_PRIOR)
+                .map(|c| c.assessment_reason.clone())
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or_else(|| "Guessed from how often, how long and how exclusively these two appear together. Treat this as a rough guess.".into())
         } else if prediction
             .candidates
             .iter()
@@ -1153,7 +2120,23 @@ pub fn derive(
     let mut pairs = BTreeMap::<Pair, BTreeSet<String>>::new();
     let mut contextual = BTreeMap::<String, BTreeSet<String>>::new();
     let mut partial = BTreeSet::new();
-    for (id, row) in &index.evidence {
+    // Group rows come last, so a large group never pushes someone pictured
+    // with the owner out of the owner's neighbour cap.
+    let circle_row = |row: &EvidenceRecord| {
+        matches!(
+            row.feature,
+            EvidenceFeature::Context {
+                feature: ContextFeature::LibraryCircle,
+                ..
+            }
+        )
+    };
+    let ordered = index
+        .evidence
+        .iter()
+        .filter(|(_, row)| !circle_row(row))
+        .chain(index.evidence.iter().filter(|(_, row)| circle_row(row)));
+    for (id, row) in ordered {
         match &row.feature {
             EvidenceFeature::Statement {
                 subject,
@@ -1332,7 +2315,7 @@ pub fn derive(
             .filter(|r| match &r.feature {
                 EvidenceFeature::PersonAppearance { .. } => true,
                 EvidenceFeature::Context {
-                    feature: ContextFeature::Copresence,
+                    feature: ContextFeature::Copresence | ContextFeature::LibraryCircle,
                     subjects,
                     polarity: Polarity::Positive,
                 } => subjects.contains(&left) && subjects.contains(&right),
@@ -1340,6 +2323,11 @@ pub fn derive(
             })
             .map(|r| r.id.clone())
             .collect();
+        let in_circle = features.iter().any(|r| {
+            matches!(&r.feature, EvidenceFeature::Context {
+                feature: ContextFeature::LibraryCircle, subjects, polarity: Polarity::Positive,
+            } if subjects.contains(&left) && subjects.contains(&right))
+        });
         let probe = Candidate {
             id: String::new(),
             predicate: Predicate::FriendOf,
@@ -1361,7 +2349,7 @@ pub fn derive(
         };
         if visual_support_with_roots(&probe, &index.evidence, &root_units) {
             // Every common role competes; the model picks its best guess.
-            let roles = [
+            let mut roles = vec![
                 (Predicate::PartnerOf, &left, &right),
                 (Predicate::ParentOf, &left, &right),
                 (Predicate::ParentOf, &right, &left),
@@ -1370,6 +2358,10 @@ pub fn derive(
                 (Predicate::FriendOf, &left, &right),
                 (Predicate::ColleagueOf, &left, &right),
             ];
+            // A recurring group from school or college years can be classmates.
+            if in_circle {
+                roles.push((Predicate::SchoolConnection, &left, &right));
+            }
             // Typed pair scenes (office, classroom, home routine, paired
             // travel, celebration) support only the roles they can bear, so
             // each role reaches the comparison with its own evidence.
@@ -1400,7 +2392,28 @@ pub fn derive(
                         BTreeSet::new(),
                         BindingReliability::SourceBound,
                     ));
-                entry.0.extend(visual_ids.iter().cloned());
+                // Group membership bears only on group roles.
+                entry.0.extend(
+                    visual_ids
+                        .iter()
+                        .filter(|id| {
+                            matches!(
+                                predicate,
+                                Predicate::ColleagueOf
+                                    | Predicate::SchoolConnection
+                                    | Predicate::FriendOf
+                            ) || !index.evidence.get(*id).is_some_and(|r| {
+                                matches!(
+                                    r.feature,
+                                    EvidenceFeature::Context {
+                                        feature: ContextFeature::LibraryCircle,
+                                        ..
+                                    }
+                                )
+                            })
+                        })
+                        .cloned(),
+                );
                 entry.0.extend(routed);
             }
         }

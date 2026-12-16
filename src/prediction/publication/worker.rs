@@ -364,6 +364,8 @@ mod tests {
                 prepare_regions: false,
                 resume: true,
                 new_allowance: false,
+                inference_worker: None,
+                model: None,
             },
         );
         assert!(

@@ -1,6 +1,7 @@
 //! Source-backed physical sites and versioned local-provider mappings. Pure
 //! analytical reconstruction reads saved mappings; preparation owns all writes.
 use super::{index::EvidenceIndex, *};
+use crate::maps::FeatureKind;
 use crate::{
     evidence_units,
     maps::{
@@ -19,7 +20,7 @@ use std::{
 };
 
 pub const VERSION: &str = "physical-sites-v1";
-const CURRENT: &str = "geographic_projection_current";
+pub(crate) const CURRENT: &str = "geographic_projection_current";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +197,37 @@ fn observation(asset: &Asset) -> Option<CoordinateObservation> {
             .collect(),
     })
 }
+/// Moves the photo nearest the coordinate-wise median to the front, so the
+/// pin sits in the middle of the spot rather than on whichever photo has the
+/// lowest ID. The median ignores a few stray fixes.
+fn central_first(rows: &mut [CoordinateObservation]) {
+    if rows.len() < 3 {
+        return;
+    }
+    let median = |value: fn(&CoordinateObservation) -> f64| {
+        let mut values: Vec<f64> = rows.iter().map(value).collect();
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let center = [
+        median(|r| r.coordinate.latitude_deg),
+        median(|r| r.coordinate.longitude_deg),
+    ];
+    let distance = |r: &CoordinateObservation| {
+        crate::geography::distance_km(
+            center,
+            [r.coordinate.latitude_deg, r.coordinate.longitude_deg],
+        )
+    };
+    if let Some(best) = (0..rows.len()).min_by(|a, b| {
+        distance(&rows[*a])
+            .total_cmp(&distance(&rows[*b]))
+            .then(rows[*a].source_id.cmp(&rows[*b].source_id))
+    }) {
+        rows[..=best].rotate_right(1);
+    }
+}
+
 fn extent(rows: &[CoordinateObservation]) -> SpatialExtent {
     let Some(anchor) = rows.first().map(|o| o.coordinate) else {
         return SpatialExtent::default();
@@ -281,10 +313,13 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<GeographicPro
         .collect();
     let mut inherited = BTreeMap::<usize, Vec<&GeographicSite>>::new();
     let mut overlaps = BTreeMap::<usize, Vec<&GeographicSite>>::new();
+    // Home and workplace sites keep their own IDs below: a photo group that
+    // shares photos with one must not take its ID (it would replace the
+    // routine site and lose its recurrence rows).
     for old in prior
         .iter()
         .flat_map(|p| &p.sites)
-        .filter(|s| !s.observations.is_empty())
+        .filter(|s| !s.observations.is_empty() && !routine_site(s))
     {
         let mut hit_counts = BTreeMap::<usize, usize>::new();
         for source in &old.source_ids {
@@ -456,6 +491,42 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<GeographicPro
             out.sites.push(site);
         }
     }
+    // Each home or workplace period is its own site, so the map lookup can
+    // name its building. Built from every located photo there, not only the
+    // owner's; they carry no recurrence rows, so they never split or merge
+    // the owner's own sites.
+    for base in super::routine::bases(&index.sources, &units) {
+        let subject = SubjectRef {
+            kind: SubjectKind::Place,
+            id: super::routine::site_id(&base),
+            generation: VERSION.into(),
+            membership_revision: None,
+        };
+        // The densest spot places the site; the other photos still cite it.
+        let sources: BTreeSet<String> = base.core_ids.iter().cloned().collect();
+        let mut observations: Vec<_> = sources
+            .iter()
+            .filter_map(|s| observation(&index.sources[s]))
+            .collect();
+        central_first(&mut observations);
+        let extent = extent(&observations);
+        let mut site = make_site(
+            subject,
+            sources,
+            observations,
+            extent,
+            None,
+            BTreeSet::new(),
+        )?;
+        if let Some(old) = prior_by_id.get(site.subject.id.as_str())
+            && old.input_hash == site.input_hash
+        {
+            reuse_mapping(&mut site, old);
+        }
+        if site_ids.insert(site.subject.id.clone()) {
+            out.sites.push(site);
+        }
+    }
     let mut copy_roots = super::roots::Roots::default();
     let mut stmt=store.db.prepare("SELECT left_asset,right_asset FROM lineage WHERE confirmed=1 ORDER BY left_asset,right_asset")?;
     for pair in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -465,7 +536,9 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<GeographicPro
         }
     }
     out.sites.retain(|site| {
-        if site.observations.is_empty() {
+        if routine_site(site) {
+            true
+        } else if site.observations.is_empty() {
             site.source_evidence_ids.iter().any(|id| {
                 index
                     .evidence
@@ -480,7 +553,7 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<GeographicPro
     });
     for site in &mut out.sites {
         for source in &site.source_ids {
-            if site.observations.is_empty() {
+            if site.observations.is_empty() || routine_site(site) {
                 continue;
             }
             let mut row = super::index::row(
@@ -562,6 +635,10 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<GeographicPro
     Ok(out)
 }
 
+fn routine_site(site: &GeographicSite) -> bool {
+    site.subject.id.starts_with("routine-site-")
+}
+
 fn make_site(
     subject: SubjectRef,
     source_ids: BTreeSet<String>,
@@ -606,15 +683,94 @@ fn mapping_revision(s: &GeographicSite) -> Result<String> {
         &s.resolved_geometry,
     ))
 }
+/// Named buildings, venues and campuses this close name the site itself.
+const BUILDING_M: f64 = 60.0;
+/// A house number this close names a home or workplace.
+const ADDRESS_M: f64 = 30.0;
+/// A street this close gives a home or workplace its street.
+const STREET_M: f64 = 100.0;
+
+/// "Evergreen Towers, Main Street, Springfield": the nearest named building or
+/// venue from the offline map, then for a home or workplace its street, then
+/// the locality. A road alone never names a place someone visited.
 fn site_label(site: &GeographicSite) -> String {
-    if let Some(selected) = &site.resolution.selected {
+    let locality = site
+        .extent
+        .coordinate
+        .and_then(|point| crate::localities::resolve(point.latitude_deg, point.longitude_deg));
+    let nearest = |kinds: &[FeatureKind], within: f64| {
+        site.resolution
+            .candidates
+            .iter()
+            .filter(|c| kinds.contains(&c.kind))
+            .filter(|c| c.contained || c.distance_m.is_some_and(|d| d <= within))
+            .min_by(|a, b| {
+                b.contained.cmp(&a.contained).then(
+                    a.distance_m
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&b.distance_m.unwrap_or(f64::INFINITY)),
+                )
+            })
+            .map(|c| c.name.clone())
+    };
+    if site.extent.coordinate.is_some() {
+        let routine = routine_site(site);
+        let building = nearest(
+            &[
+                FeatureKind::Building,
+                FeatureKind::Place,
+                FeatureKind::Campus,
+            ],
+            BUILDING_M,
+        )
+        // A house number names a home or workplace with its street.
+        .or_else(|| {
+            routine
+                .then(|| nearest(&[FeatureKind::Address], ADDRESS_M))
+                .flatten()
+        });
+        let contained = site
+            .resolution
+            .candidates
+            .iter()
+            .any(|c| c.contained && building.as_deref() == Some(c.name.as_str()));
+        let street = routine
+            .then(|| nearest(&[FeatureKind::Street], STREET_M))
+            .flatten();
+        let area = nearest(&[FeatureKind::Neighborhood], 0.0);
+        let town = locality.as_ref().map(|l| l.locality.clone());
+        let parts: Vec<String> = [building.clone(), street, area, town]
+            .into_iter()
+            .flatten()
+            .fold(vec![], |mut parts, part| {
+                if !parts.iter().any(|p: &String| p.eq_ignore_ascii_case(&part)) {
+                    parts.push(part);
+                }
+                parts
+            });
+        if building.is_some() || routine && parts.len() > 1 {
+            let label = parts.join(", ");
+            // GPS is good to a few tens of metres: a building it does not
+            // fall inside is the nearest landmark, not certainly the site.
+            return if building.is_some() && !contained {
+                format!("Near {label}")
+            } else {
+                label
+            };
+        }
+    }
+    if let Some(selected) = site
+        .resolution
+        .selected
+        .as_ref()
+        .filter(|s| s.kind != FeatureKind::Street || site.extent.coordinate.is_none())
+    {
         return selected.name.clone();
     }
-    match site.extent.coordinate {
-        Some(point) => crate::localities::resolve(point.latitude_deg, point.longitude_deg)
-            .map(|locality| locality.label)
-            .unwrap_or_else(|| "Observed location".into()),
-        None => site
+    match (&locality, site.extent.coordinate) {
+        (Some(locality), _) => locality.label.clone(),
+        (None, Some(_)) => "Observed location".into(),
+        (None, None) => site
             .source_name
             .clone()
             .unwrap_or_else(|| "Observed location".into()),
@@ -904,4 +1060,39 @@ pub fn ready_cards_checked(
         "Map targets changed before publication; prepare a replacement plan"
     );
     ready_cards(store, plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, lat: f64, lon: f64) -> CoordinateObservation {
+        CoordinateObservation {
+            source_id: id.into(),
+            coordinate: Coordinate {
+                latitude_deg: lat,
+                longitude_deg: lon,
+            },
+            measured_accuracy_m: None,
+            source_agreement_m: None,
+            coordinate_sources: vec![],
+        }
+    }
+
+    #[test]
+    fn the_home_pin_sits_in_the_middle_of_its_spot_not_on_the_first_photo() {
+        // Fictional Springfield: the lowest ID is a stray fix at the edge.
+        let mut rows = vec![
+            row("a", 10.004, 20.004),
+            row("b", 10.0001, 20.0),
+            row("c", 10.0, 20.0001),
+            row("d", 10.0, 20.0),
+            row("e", 9.9999, 20.0),
+        ];
+        central_first(&mut rows);
+        assert_eq!(rows[0].source_id, "d");
+        assert_eq!(rows.len(), 5);
+        let anchor = extent(&rows).coordinate.unwrap();
+        assert_eq!((anchor.latitude_deg, anchor.longitude_deg), (10.0, 20.0));
+    }
 }

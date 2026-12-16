@@ -10,53 +10,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 const LEDGER_ID: &str = "dossier-run-ledger-v1";
-pub const COMPARISON_PASS_PREFIX: &str = "relationship-refinement-v1:";
+/// Jobs of the removed named relationship pass kept their own ledger. Older
+/// workspaces may still hold them; they never count against or recover into
+/// this run's ledger.
+const RETIRED_PASS_PREFIX: &str = "relationship-refinement";
 
-fn ledger_id(policy_version: &str) -> Result<String> {
-    if let Some(id) = policy_version.strip_prefix(COMPARISON_PASS_PREFIX) {
-        ensure!(
-            id.len() == 64
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "Invalid relationship refinement policy ID"
-        );
-        return Ok(format!("dossier-comparison-ledger-v1-{id}"));
-    }
+fn ledger_id(policy_version: &str) -> Result<&'static str> {
     ensure!(
-        !policy_version.starts_with("relationship-refinement"),
-        "Unsupported relationship refinement policy"
+        !policy_version.starts_with(RETIRED_PASS_PREFIX),
+        "The named relationship pass was removed"
     );
-    // Existing unprefixed jobs retain their historical ledger routing.
-    Ok(LEDGER_ID.into())
+    Ok(LEDGER_ID)
 }
 
-fn comparison_pass_policy(version: &str, sources: BTreeSet<String>) -> Result<EffortPolicy> {
-    ensure!(
-        ledger_id(version)? != LEDGER_ID,
-        "A comparison pass needs a registered refinement policy ID"
-    );
-    ensure!(
-        sources.len() <= 24 && sources.iter().all(|s| !s.is_empty()),
-        "Relationship scene selection exceeds fixed source limit"
-    );
-    Ok(EffortPolicy {
-        version: version.into(),
-        main_target: 0,
-        additional_sources: sources.len(),
-        eligible_sources: sources,
-        discovery_rounds: 0,
-        broad_reserve: 0,
-        native_sources: 0,
-        comparisons: 24,
-        initial_comparisons: 24,
-        enrichments: 0,
-        initial_enrichments: 0,
-        repairs: 10,
-        followup_runtime_ms: 1_200_000,
-        text_runtime_ms: 1_200_000,
-    })
-}
+/// Relationship-scene allowance at the base request speed; scaled by the
+/// measured speed in `reserve`.
+const SCENE_RUNTIME_MS: u64 = 600_000;
 
 fn relationship_scene(input: &JobInput) -> bool {
     input.task == TaskKind::Observe
@@ -65,7 +34,7 @@ fn relationship_scene(input: &JobInput) -> bool {
 
 /// Read only scalar attempt charges, not large saved model bodies. Reservations
 /// are charged up front, so interrupted/running attempts also retain this cap.
-fn scene_charged_ms(store: &Store, budget_id: &str) -> Result<u64> {
+fn scene_charged_ms(store: &Store) -> Result<u64> {
     let snapshot = store.snapshot()?;
     let mut query = snapshot.prepare(
         "SELECT json_extract(body,'$.input.policy_version'), json_extract(a.value,'$.charged_ms') \
@@ -80,7 +49,7 @@ fn scene_charged_ms(store: &Store, budget_id: &str) -> Result<u64> {
     let mut charged = 0u64;
     for row in rows {
         let (version, elapsed) = row?;
-        if ledger_id(&version)? == budget_id {
+        if ledger_id(&version).is_ok() {
             charged = charged.saturating_add(
                 u64::try_from(elapsed).context("Invalid negative relationship scene charge")?,
             );
@@ -89,44 +58,8 @@ fn scene_charged_ms(store: &Store, budget_id: &str) -> Result<u64> {
     Ok(charged)
 }
 
-fn validate_pass_task(id: &str, input: &JobInput) -> Result<()> {
-    ensure!(
-        id == LEDGER_ID
-            || (((input.task == TaskKind::Comparison
-                && input.selected_input["domain"] == "relationships"
-                && input.source_id.is_none())
-                || (relationship_scene(input)
-                    && input.source_id.as_ref().is_some_and(|s| !s.is_empty())))
-                && input.stages.is_empty()),
-        "Relationship refinement permits selected scene observations and relationship comparisons only"
-    );
-    Ok(())
-}
-
-/// An explicit, registered relationship pass. No implicit ledger is created by
-/// reserve/settle; a caller must freeze this exact fixed policy first.
-pub fn freeze_comparison_pass(
-    tx: &crate::store::WriteSession<'_>,
-    version: &str,
-    sources: &BTreeSet<String>,
-) -> Result<Ledger> {
-    let id = ledger_id(version)?;
-    let policy = comparison_pass_policy(version, sources.clone())?;
-    freeze_at(tx, &id, policy)
-}
-
 pub fn ledger_for_policy(store: &Store, version: &str) -> Result<Option<Ledger>> {
-    let id = ledger_id(version)?;
-    let saved: Option<Ledger> = persistence::read(store, RecordKind::Ledger, &id)?;
-    if id != LEDGER_ID
-        && let Some(saved) = &saved
-    {
-        ensure!(
-            saved.policy == comparison_pass_policy(version, saved.policy.eligible_sources.clone())?,
-            "Registered comparison allowance was changed"
-        );
-    }
-    Ok(saved)
+    persistence::read(store, RecordKind::Ledger, ledger_id(version)?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +228,59 @@ pub fn authorize_tranche(store: &Store, tranche: Tranche) -> Result<()> {
         persistence::runtime(tx, RecordKind::Ledger, LEDGER_ID, &budget)
     })
 }
+/// New text jobs of `task` the frozen allowance still permits in the current
+/// pass (the first pass uses the initial share). None without a ledger.
+pub fn text_jobs_left(
+    store: &Store,
+    policy_version: &str,
+    task: TaskKind,
+) -> Result<Option<usize>> {
+    let Some(budget) = ledger_for_policy(store, policy_version)? else {
+        return Ok(None);
+    };
+    let (used, cap, initial_cap) = match task {
+        TaskKind::Comparison => (
+            budget.comparison_jobs.len(),
+            budget.policy.comparisons,
+            budget.policy.initial_comparisons,
+        ),
+        TaskKind::Enrichment => (
+            budget.enrichment_jobs.len(),
+            budget.policy.enrichments,
+            budget.policy.initial_enrichments,
+        ),
+        _ => return Ok(None),
+    };
+    let cap = if reserve_open(&budget, task) {
+        cap
+    } else {
+        initial_cap
+    };
+    Ok(Some(cap.saturating_sub(used)))
+}
+
+/// Whether a text task may use its full allowance rather than the first
+/// pass's share. The reserved half of the text-fact allowance is for what
+/// follow-up photos add: with none added it would only read lower-ranked
+/// saved text, which on a real run took minutes and changed no finding.
+fn reserve_open(budget: &Ledger, task: TaskKind) -> bool {
+    budget.initial_complete && (task != TaskKind::Enrichment || !budget.visual_sources.is_empty())
+}
+
+/// The number of items a text stage reports as its total: every candidate,
+/// but no more than the saved ones plus what the allowance still permits,
+/// so progress never reads "1 of 150" when only a handful can run.
+pub fn shown_total(
+    store: &Store,
+    policy_version: &str,
+    task: TaskKind,
+    candidates: usize,
+    settled: usize,
+) -> Result<usize> {
+    Ok(text_jobs_left(store, policy_version, task)?
+        .map_or(candidates, |left| candidates.min(settled + left)))
+}
+
 pub fn ledger(store: &Store) -> Result<Option<Ledger>> {
     persistence::read(store, RecordKind::Ledger, LEDGER_ID)
 }
@@ -393,7 +379,6 @@ pub fn reserve_adopting(
         let budget_id = ledger_id(&input.policy_version)?;
         let mut budget = ledger_for_policy(store, &input.policy_version)?
             .context("Dossier effort not frozen")?;
-        validate_pass_task(&budget_id, &input)?;
         let id = input.id()?;
         let mut job = load(store, &id)?.unwrap_or(Job {
             schema_version: "dossier-job-v1".into(),
@@ -438,6 +423,7 @@ pub fn reserve_adopting(
             );
         }
         let first = job.attempts.is_empty();
+        let open = reserve_open(&budget, input.task);
         match input.task {
             TaskKind::Comparison | TaskKind::Enrichment => {
                 let (jobs, cap, initial_cap) = if input.task == TaskKind::Comparison {
@@ -455,12 +441,7 @@ pub fn reserve_adopting(
                 };
                 if first {
                     ensure!(
-                        jobs.len()
-                            < if budget.initial_complete {
-                                cap
-                            } else {
-                                initial_cap
-                            },
+                        jobs.len() < if open { cap } else { initial_cap },
                         "Text job allowance exhausted"
                     );
                     jobs.insert(id.clone());
@@ -475,12 +456,6 @@ pub fn reserve_adopting(
                     !source.is_empty() && input.stages.is_empty(),
                     "Invalid relationship scene source/stages"
                 );
-                if budget_id != LEDGER_ID {
-                    ensure!(
-                        budget.policy.eligible_sources.contains(source),
-                        "Source outside frozen relationship scene selection"
-                    );
-                }
                 // These are already analyzed frames, not D1 additional sources.
                 // Their cumulative two attempts and runtime still use this ledger.
                 let key = format!("relationship-scene/{source}");
@@ -565,15 +540,16 @@ pub fn reserve_adopting(
                 }
             }
         }
-        let shared_remaining = (budget_id != LEDGER_ID).then(|| {
-            1_200_000u64.saturating_sub(
-                budget
-                    .text_charged_ms
-                    .saturating_add(budget.followup_charged_ms),
-            )
-        });
+        // Model allowances follow this machine's measured image speed: on a
+        // throttled Mac the fixed values fail requests that would finish.
+        let paced_ms = crate::visual::paced_deadline(
+            store,
+            "visual-observation",
+            crate::visual::REQUEST_FLOOR_SECONDS,
+        )? * 1000;
         let scene_remaining = if relationship_scene(&input) {
-            600_000u64.saturating_sub(scene_charged_ms(store, &budget_id)?)
+            (SCENE_RUNTIME_MS * paced_ms / (crate::visual::REQUEST_FLOOR_SECONDS * 1000))
+                .saturating_sub(scene_charged_ms(store)?)
         } else {
             u64::MAX
         };
@@ -588,12 +564,11 @@ pub fn reserve_adopting(
         let deadline = if input.task == TaskKind::Probe {
             policy::NATIVE_DEADLINE_MS
         } else {
-            policy::MODEL_DEADLINE_MS
+            policy::MODEL_DEADLINE_MS.max(paced_ms)
         };
         let reserved = maximum
             .saturating_sub(*charged)
             .min(deadline)
-            .min(shared_remaining.unwrap_or(u64::MAX))
             .min(scene_remaining);
         ensure!(reserved > 0, "Runtime allowance exhausted");
         *charged += reserved;
@@ -612,7 +587,7 @@ pub fn reserve_adopting(
         job.status = JobStatus::Running;
         reserve_extra(tx, &job)?;
         persistence::runtime(tx, RecordKind::Job, &id, &job)?;
-        persistence::runtime(tx, RecordKind::Ledger, &budget_id, &budget)?;
+        persistence::runtime(tx, RecordKind::Ledger, budget_id, &budget)?;
         Ok(job)
     })
 }
@@ -721,7 +696,6 @@ fn finish_adopting(
         let budget_id = ledger_id(&job.input.policy_version)?;
         let mut budget =
             ledger_for_policy(store, &job.input.policy_version)?.context("No dossier ledger")?;
-        validate_pass_task(&budget_id, &job.input)?;
         let replay = elapsed_ms.is_none();
         ensure!(
             if replay {
@@ -816,7 +790,7 @@ fn finish_adopting(
         }
         adopt(tx, &job)?;
         persistence::runtime(tx, RecordKind::Job, id, &job)?;
-        persistence::runtime(tx, RecordKind::Ledger, &budget_id, &budget)?;
+        persistence::runtime(tx, RecordKind::Ledger, budget_id, &budget)?;
         Ok(job)
     })
 }
@@ -833,10 +807,11 @@ pub fn recover_for_policy(store: &Store, version: &str) -> Result<usize> {
         };
         let mut recovered = 0;
         for mut job in persistence::list::<Job>(store, RecordKind::Job)? {
-            if job.status != JobStatus::Running || ledger_id(&job.input.policy_version)? != budget_id {
+            if job.status != JobStatus::Running
+                || ledger_id(&job.input.policy_version).is_err()
+            {
                 continue;
             }
-            validate_pass_task(&budget_id, &job.input)?;
             let attempts_count = job.attempts.len();
             let attempt = job
                 .attempts
@@ -864,7 +839,7 @@ pub fn recover_for_policy(store: &Store, version: &str) -> Result<usize> {
             recovered += 1;
         }
         if recovered > 0 {
-            persistence::runtime(tx, RecordKind::Ledger, &budget_id, &budget)?;
+            persistence::runtime(tx, RecordKind::Ledger, budget_id, &budget)?;
         }
         Ok(recovered)
     })

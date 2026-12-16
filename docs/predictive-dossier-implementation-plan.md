@@ -656,7 +656,10 @@ carry `prediction_id` and `basis_hash`. Errors distinguish unsupported schema,
 missing saved artifact, unavailable source, hash mismatch and busy write work.
 These are proposed additions, not descriptions of commands already implemented.
 
-Keep an opened publication stable while work continues. A single “Load newer
+(Superseded: the report window now loads the latest report itself, and a
+report from another build asks for a new run. People and pets cannot be
+edited after Continue analysis.) Keep an opened publication stable while work
+continues. A single “Load newer
 report” action adopts a committed revision while retaining focal person and
 section where possible. A valid saved report is available before the run is
 finished; remove the current whole-run-finished visibility requirement.
@@ -731,7 +734,7 @@ loop, not added on top of existing completion-first allowances.
 | Policy field | v1 default |
 | --- | --- |
 | Additional distinct visually observed sources `B` | `min(U, max(6, min(64, ceil(N / 10))))`. |
-| Tranche and round limit | Up to six new sources per round; at most `ceil(B / 6)` discovery rounds. |
+| Tranche and round limit | Up to six new sources per round; at most `min(ceil(B / 6), 3)` discovery rounds. |
 | Broad/competing coverage reserve | `ceil(B / 5)` slots; unused reserved slots transfer only when no eligible broad/competing candidates remain. |
 | Distinct follow-up native-probe sources | `min(U, max(24, 3 * B))`; each enabled native stage gets at most two attempts per source. |
 | Comparison jobs across domains `H` | `min(96, max(12, ceil(N / 4)))`; at most `floor(H / 2)` in the initial pass, remainder for changed evidence and uncovered domains. |
@@ -1516,7 +1519,7 @@ is a later workstream and does not block automatic dossier delivery.
 | Assign home/work/school | `review-profile place_role` | Resolve the selected dossier finding to the underlying supported place claim and basis. |
 | Assign a document subject | `review-profile link_subject` | Optional person picker; predicted associations remain a separate new capability. |
 | Confirm, correct, or reject a claim | `review-profile confirm/correct/reject` | Current claim/basis lookup and conflict handling. |
-| Exclude or restore a source | `exclude ASSET` / `exclude ASSET --restore` | Optional source action and dependent refresh. |
+| Exclude or restore a source | `exclude ASSET` / `exclude ASSET --restore` (removed: no edits after Continue analysis) | Optional source action and dependent refresh. |
 | Undo an edit | `review-profile undo`; identity `undo` | Separate the two histories and refresh affected views. |
 | Publish an updated dossier | `export-connected-profile` | Recompute dependent work when required, then publish and switch revisions coherently. |
 

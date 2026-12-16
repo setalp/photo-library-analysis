@@ -53,7 +53,6 @@ fn count(rows: Vec<EvidenceRecord>) -> i64 {
     let mut index = EvidenceIndex {
         scope: None,
         appearances: Default::default(),
-        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: String::new(),
         entities: BTreeMap::new(),
@@ -156,7 +155,6 @@ fn recency_fixture() -> (Prediction, BTreeMap<String, EvidenceRecord>) {
     let mut index = EvidenceIndex {
         scope: None,
         appearances: Default::default(),
-        settled_holders: Default::default(),
         schema_version: SCHEMA_VERSION.into(),
         revision: String::new(),
         entities: BTreeMap::new(),

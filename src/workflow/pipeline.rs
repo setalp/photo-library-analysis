@@ -21,6 +21,9 @@ use std::{
 /// feedback, then the predictive dossier. Older saved policies are not resumed.
 pub const RUN_VERSION: &str = "atlas-feedback-dossier-4";
 pub const ANIMAL_PREVIEW_SECONDS: u64 = 90;
+/// Shown by the app when the workers or model pinned at the start of a run
+/// changed, most often because the app was updated mid-run. Saved work stays.
+pub const PINS_CHANGED: &str = "This run was started by another version of Library Atlas or its model and cannot continue. Start a new run; the saved work is kept.";
 pub const STAGES: &[PipelineStage] = &[
     PipelineStage::Import,
     PipelineStage::RegionalAssets,
@@ -86,33 +89,217 @@ pub fn saved(s: &Store) -> Result<Option<Plan>> {
     let plan = s.get_json::<Value>("fresh_pipeline")?;
     ensure!(
         plan.as_ref().is_none_or(|p| p["version"] == RUN_VERSION),
-        "This workspace was created by an older Library Atlas run policy and cannot be resumed. Saved reports remain available read-only; start a new run"
+        "This workspace was created by an older Library Atlas run policy and cannot be resumed. Start a new run"
     );
     plan.map(serde_json::from_value)
         .transpose()
         .map_err(Into::into)
 }
+/// People and pets can be edited only while the run waits at the review.
+/// Once Continue is confirmed the review is closed for good.
 fn identity_review_open(plan: &Plan) -> bool {
-    (plan.stage == PipelineStage::FaceReview && plan.state == RunState::AwaitingFaceReview)
-        || plan.completed.contains(&PipelineStage::FaceReview)
+    plan.stage == PipelineStage::FaceReview
+        && plan.state == RunState::AwaitingFaceReview
+        && !review_confirmed(plan)
+}
+pub(crate) fn review_confirmed(plan: &Plan) -> bool {
+    plan.completed.contains(&PipelineStage::FaceReview)
+        || plan
+            .outcomes
+            .get("face_review")
+            .is_some_and(|v| v["confirmed_ms"].is_u64())
 }
 
-pub(crate) fn identity_review_ready(s: &Store) -> Result<bool> {
-    Ok(saved(s)?.as_ref().is_none_or(identity_review_open))
+/// Refusal for people and pet edits: closed for good after Continue,
+/// not yet open before the review.
+pub(crate) fn ensure_identity_review_open(s: &Store) -> Result<()> {
+    let plan = saved(s)?;
+    ensure!(
+        !plan.as_ref().is_some_and(review_confirmed),
+        "review_closed: people and pets cannot be changed after Continue analysis"
+    );
+    ensure!(
+        plan.as_ref().is_none_or(identity_review_open),
+        "Face review opens after the image preview"
+    );
+    Ok(())
+}
+
+/// The workers and model the app would continue a run with. `pilot-status`
+/// compares the ones given with the run's pins, so a run that can never
+/// continue says so before anyone works on its review, and reads normally
+/// again once the matching version is back.
+#[derive(Clone, Copy, Default)]
+pub struct Pins<'a> {
+    pub native: Option<&'a Path>,
+    pub inference: Option<&'a Path>,
+    pub model: Option<&'a Path>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PinKind {
+    Native,
+    Inference,
+    Model,
+}
+impl PinKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Inference => "inference",
+            Self::Model => "model",
+        }
+    }
+}
+
+/// The full content digest a run pins: worker binaries and every model file.
+fn pin_digest(kind: PinKind, path: &Path) -> Result<String> {
+    Ok(match kind {
+        PinKind::Model => digest(&serde_json::to_vec(&visual::fingerprint_model(path)?)?),
+        _ => visual::file_digest(path)?,
+    })
+}
+
+/// A cheap identity of a pinned file or model directory: path, size, inode
+/// and modification time of every non-hidden file. When it is unchanged the
+/// saved digest is reused instead of re-reading gigabytes of model weights.
+fn pin_stamp(path: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+        let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::metadata(&path)?;
+            if meta.is_dir() {
+                walk(root, &path, out)?;
+            } else {
+                out.push(format!(
+                    "{}:{}:{}:{}.{}",
+                    path.strip_prefix(root)?.display(),
+                    meta.len(),
+                    meta.ino(),
+                    meta.mtime(),
+                    meta.mtime_nsec()
+                ));
+            }
+        }
+        Ok(())
+    }
+    let root = std::fs::canonicalize(path)?;
+    let meta = std::fs::metadata(&root)?;
+    let mut parts = vec![root.display().to_string()];
+    if meta.is_dir() {
+        walk(&root, &root, &mut parts)?;
+    } else {
+        parts.push(format!(
+            "{}:{}:{}.{}",
+            meta.len(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        ));
+    }
+    Ok(digest(parts.join("\n").as_bytes()))
+}
+
+fn pin_cache_path(s: &Store) -> PathBuf {
+    s.root.join("pin-digests.json")
+}
+
+/// Remember a digest for the file's current identity. Only a cache: a failed
+/// write costs one more full read later.
+fn remember_pin(s: &Store, kind: PinKind, path: &Path, value: &str) {
+    let Ok(stamp) = pin_stamp(path) else { return };
+    let file = pin_cache_path(s);
+    let mut cache: Value = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    cache[kind.key()] = json!({"stamp": stamp, "digest": value});
+    let _ = atomic_write(&file, cache.to_string().as_bytes());
+}
+
+/// The digest of a pinned file, reusing the saved one while its identity is
+/// unchanged so status polls stay cheap.
+fn cached_pin_digest(s: &Store, kind: PinKind, path: &Path) -> Result<String> {
+    let stamp = pin_stamp(path)?;
+    let cache: Option<Value> = std::fs::read(pin_cache_path(s))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(entry) = cache.as_ref().map(|c| &c[kind.key()])
+        && entry["stamp"] == stamp.as_str()
+        && let Some(found) = entry["digest"].as_str()
+    {
+        return Ok(found.to_string());
+    }
+    let value = pin_digest(kind, path)?;
+    remember_pin(s, kind, path, &value);
+    Ok(value)
+}
+
+/// Whether any given worker or model differs from the run's pins. A run not
+/// pinned yet, or a path that cannot be read now, is not reported here: the
+/// run itself refuses it with the reason.
+fn pins_changed(s: &Store, p: &Plan, pins: Pins) -> bool {
+    if p.native_digest.is_empty() {
+        return false;
+    }
+    [
+        (PinKind::Native, pins.native, &p.native_digest),
+        (PinKind::Inference, pins.inference, &p.inference_digest),
+        (PinKind::Model, pins.model, &p.model_digest),
+    ]
+    .into_iter()
+    .any(|(kind, path, pinned)| {
+        path.is_some_and(|path| {
+            cached_pin_digest(s, kind, path).is_ok_and(|current| &current != pinned)
+        })
+    })
 }
 
 pub fn status(s: &Store) -> Result<Value> {
-    let Some(p) = saved(s)? else {
+    status_with_pins(s, Pins::default())
+}
+
+/// Run status, checked live against the workers and model given. While they
+/// differ from the run's pins the review is closed and the run is not
+/// resumable, with the reason to show; nothing is saved, so going back to the
+/// matching version restores the run as it was.
+pub fn status_with_pins(s: &Store, pins: Pins) -> Result<Value> {
+    let Some(mut p) = saved(s)? else {
         return Ok(json!({"available":false}));
     };
+    let pins_changed = pins_changed(s, &p, pins);
+    if pins_changed {
+        p.error = Some(PINS_CHANGED.into());
+    }
     let image_estimate = super::eta::estimate(s, &p)?;
     let estimate = image_estimate.as_ref().map(|estimate| estimate.seconds);
     let kind = image_estimate.as_ref().map(|estimate| estimate.kind);
     let basis = image_estimate
         .as_ref()
         .map(|estimate| estimate.basis.as_str());
+    let slowed = image_estimate
+        .as_ref()
+        .is_some_and(|estimate| estimate.slowed);
+    // The app warns before an ownerless Continue, which only this allows.
+    let review_open = identity_review_open(&p) && !pins_changed;
+    let no_faces_found = review_open && scouting::no_faces_found(s)?;
+    // A run whose pins changed fails on every resume; only a new run, or
+    // the matching version, helps.
+    let resumable = p.state.resumable() && !pins_changed;
+    // Selected photos the run gave up on, so the app can say so plainly.
+    let unobserved = p
+        .outcomes
+        .get("observe")
+        .and_then(|o| o["unresolved_active"].as_u64());
     Ok(
-        json!({"available":true,"identity_review_ready":identity_review_open(&p),"remaining_estimate_seconds":estimate,"remaining_estimate_kind":kind,"estimate_basis":basis,"resumable":p.state.resumable(),"plan":p}),
+        json!({"available":true,"identity_review_ready":review_open,"no_faces_found":no_faces_found,"remaining_estimate_seconds":estimate,"remaining_estimate_kind":kind,"estimate_basis":basis,"machine_slowed":slowed,"unobserved_photos":unobserved,"resumable":resumable,"pins_changed":pins_changed,"plan":p}),
     )
 }
 
@@ -508,6 +695,7 @@ fn run_once(
     }) {
         return status(s);
     }
+    let fresh = previous.is_none();
     let mut p = if let Some(p) = previous {
         ensure!(
             crate::execution::unattended(s)?,
@@ -562,6 +750,46 @@ fn run_once(
         stop_after.is_none_or(|stage| order.contains(&stage)),
         "Checkpoint is not part of the saved run policy"
     );
+    // Save selected archives before hashing large model files so cancellation
+    // is resumable. A saved run is left untouched: reopening the review must
+    // not change it.
+    if fresh {
+        save(s, &mut p)?;
+    }
+    // The pins are checked before the review opens or Continue is saved: a run
+    // whose workers or model changed (an app update mid-run) can never finish,
+    // so it must not offer a review whose Continue then always fails.
+    let pins = (|| -> Result<(String, String, String)> {
+        Ok((
+            pin_digest(PinKind::Native, o.native)?,
+            pin_digest(PinKind::Inference, o.inference)?,
+            pin_digest(PinKind::Model, o.model)?,
+        ))
+    })();
+    let (native, inference, model) = match pins {
+        Ok(v) => v,
+        Err(e) => {
+            p.state = RunState::NeedsAttention;
+            p.error = Some(format!("{e:#}"));
+            save(s, &mut p)?;
+            return Err(e);
+        }
+    };
+    // Nothing is saved on a mismatch: status reports it live from the
+    // paths the app passes, and the matching version continues as before.
+    if !p.native_digest.is_empty()
+        && (p.native_digest != native || p.inference_digest != inference || p.model_digest != model)
+    {
+        anyhow::bail!(PINS_CHANGED);
+    }
+    // Seed the status cache so polls need not re-read the model.
+    for (kind, path, value) in [
+        (PinKind::Native, o.native, &native),
+        (PinKind::Inference, o.inference, &inference),
+        (PinKind::Model, o.model, &model),
+    ] {
+        remember_pin(s, kind, path, value);
+    }
     let approved = p.completed.contains(&PipelineStage::FaceReview);
     ensure!(
         !finish_review || approved || p.stage == PipelineStage::FaceReview,
@@ -580,11 +808,27 @@ fn run_once(
         "Wait for people and pet preparation before continuing analysis"
     );
     if finish_review && !approved && !p.outcomes.contains_key("face_review") {
+        // The report is written about the person marked "This is me". The
+        // check and the confirmation share one write, so no edit slips between.
+        let tx = s.edit()?;
+        // Only a completed face scan that found no face at all leaves no one
+        // to mark; that run continues without an owner. Hidden groups still
+        // count as faces found.
+        let owners = scouting::people(s)?.iter().filter(|p| p.owner).count();
+        ensure!(
+            owners == 1 || (owners == 0 && scouting::no_faces_found(s)?),
+            "Mark one person as \u{201c}This is me\u{201d} before continuing analysis"
+        );
         p.outcomes.insert(
             "face_review".into(),
             json!({"state":"confirmed","outcome":"user_confirmed","confirmed_ms":now()}),
         );
+        // The review is closed from here on: a run stopped before its next
+        // save (a quit, a crash, an app update) must come back as resumable,
+        // not as a review that can no longer be edited or continued.
+        p.state = RunState::Pending;
         save(s, &mut p)?;
+        tx.commit()?;
     }
     let confirmed_ms = p
         .outcomes
@@ -597,31 +841,6 @@ fn run_once(
     {
         return open_face_review(s, &mut p, o.native);
     }
-    // Save selected archives before hashing large model files so cancellation is resumable.
-    save(s, &mut p)?;
-    let pins = (|| -> Result<(String, String, String)> {
-        Ok((
-            visual::file_digest(o.native)?,
-            visual::file_digest(o.inference)?,
-            digest(&serde_json::to_vec(&visual::fingerprint_model(o.model)?)?),
-        ))
-    })();
-    let (native, inference, model) = match pins {
-        Ok(v) => v,
-        Err(e) => {
-            p.state = RunState::NeedsAttention;
-            p.error = Some(format!("{e:#}"));
-            save(s, &mut p)?;
-            return Err(e);
-        }
-    };
-    ensure!(
-        p.native_digest.is_empty()
-            || (p.native_digest == native
-                && p.inference_digest == inference
-                && p.model_digest == model),
-        "Pinned workers/model changed; saved work is preserved"
-    );
     p.native_digest = native;
     p.inference_digest = inference;
     p.model_digest = model;
@@ -738,7 +957,7 @@ fn run_once(
                     Ok(serde_json::to_value(profile::freeze(s)?)?)
                 }
                 PipelineStage::Observe => {
-                    visual::set_batch_width_limit(s, 1)?;
+                    visual::start_observe_width(s)?;
                     visual::enrich(
                         s,
                         o.native,

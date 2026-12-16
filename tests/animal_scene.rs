@@ -51,17 +51,25 @@ fn species_detection_does_not_establish_physical_presence() {
     assert!(validate(&raw, &context()).is_err());
 }
 #[test]
-fn aliases_geometry_visible_support_and_depicted_people_fail_closed() {
+fn aliases_geometry_and_depicted_people_fail_closed_and_unsupported_labels_are_repaired() {
     for (field, value) in [
         ("animal_id", json!("invented")),
         ("visible_refs", json!([9])),
-        ("visible_refs", json!([])),
         ("box", json!([0., 0., 1., 1.])),
     ] {
         let mut raw = body();
         raw["animal_observations"][0][field] = value;
         assert!(validate(&raw, &context()).is_err(), "{field}");
     }
+    // A label with no cited detail is repaired to unknown, keeping the photo.
+    let mut raw = body();
+    raw["animal_observations"][0]["visible_refs"] = json!([]);
+    let grounded = validate(&raw, &context()).unwrap();
+    assert_eq!(
+        grounded.animal_observations[0].scene_status,
+        SceneStatus::Unknown
+    );
+    assert!(grounded.animal_observations[0].interactions.is_empty());
     let mut raw = body();
     raw["animal_observations"][0]["interactions"][0]["face_id"] = json!("other-source-face");
     assert!(validate(&raw, &context()).is_err());

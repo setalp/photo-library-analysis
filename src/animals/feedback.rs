@@ -1,5 +1,4 @@
 //! Preview identity edits are participant assertions, never physical/ownership proof.
-mod names;
 mod supplement;
 use super::{
     Detection, SceneStatus, cli,
@@ -21,6 +20,8 @@ const STATE: &str = "animal-review-state-1";
 pub(crate) const MODEL_MEMBERSHIP: &str = "animal_identity_model_current";
 const MAX_REGIONS: usize = 512;
 const MAX_SUGGESTIONS: usize = 8;
+/// Strong hints per group: its own best match plus groups that rank it best.
+const MAX_STRONG_SUGGESTIONS: usize = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PreviewPolicy {
@@ -42,8 +43,19 @@ struct Group {
     predecessors: BTreeSet<String>,
     identity_assertion: Option<String>,
     label_assertion: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    superseded_dossier_names: BTreeSet<String>,
+}
+impl Group {
+    /// The participant's statement that these sightings are one animal: an
+    /// explicit merge, or a name given to a group of several sightings (the
+    /// owner named what the review showed as one animal). A name on a single
+    /// sighting links nothing.
+    fn identity_link(&self) -> Option<&String> {
+        self.identity_assertion.as_ref().or_else(|| {
+            self.label_assertion
+                .as_ref()
+                .filter(|_| self.label.is_some() && self.members.len() > 1)
+        })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct State {
@@ -69,6 +81,13 @@ pub struct ReviewSuggestion {
     /// A ranking score, never a match probability or accepted identity link.
     pub cosine: f64,
     pub basis: String,
+    /// Rank-based review hint, absent for ordinary neighbours: `mutual_best`,
+    /// `best` (this group's nearest compatible group across different photos)
+    /// or `ranked_best_by_other` (the other group's nearest is this group).
+    /// Real same-animal cosines overlap other animals, so this is never an
+    /// automatic merge or an identity claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -321,7 +340,6 @@ fn preview_groups(
                 predecessors: BTreeSet::new(),
                 identity_assertion: None,
                 label_assertion: None,
-                superseded_dossier_names: BTreeSet::new(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -338,7 +356,8 @@ fn add_suggestions(
         .enumerate()
         .flat_map(|(i, g)| g.members.iter().map(move |m| (m, i)))
         .collect();
-    let mut scores = BTreeMap::<(usize, usize), f64>::new();
+    // (ranking score over any saved pair, score over pairs from different photos)
+    let mut scores = BTreeMap::<(usize, usize), (f64, Option<f64>)>::new();
     for pair in &state.appearance_neighbors {
         let (Some(&left), Some(&right)) = (owners.get(&pair.left), owners.get(&pair.right)) else {
             continue;
@@ -346,11 +365,16 @@ fn add_suggestions(
         if left == right || !pair.cosine.is_finite() {
             continue;
         }
+        let cross_photo = match (detections.get(&pair.left), detections.get(&pair.right)) {
+            (Some(a), Some(b)) => a.source_id != b.source_id,
+            _ => false,
+        };
         let key = (left.min(right), left.max(right));
-        scores
-            .entry(key)
-            .and_modify(|s| *s = s.max(pair.cosine))
-            .or_insert(pair.cosine);
+        let entry = scores.entry(key).or_insert((pair.cosine, None));
+        entry.0 = entry.0.max(pair.cosine);
+        if cross_photo {
+            entry.1 = Some(entry.1.map_or(pair.cosine, |s| s.max(pair.cosine)));
+        }
     }
     let duplicate_iou = state
         .grouping
@@ -358,7 +382,9 @@ fn add_suggestions(
         .and_then(|g| g.matching.as_ref())
         .map_or(0.8, |p| p.duplicate_box_iou);
     let mut suggestions = vec![Vec::new(); groups.len()];
-    for ((left, right), cosine) in scores {
+    // Best compatible cross-photo neighbour per group, ties broken by group ID.
+    let mut best = vec![None::<(f64, usize)>; groups.len()];
+    for ((left, right), (cosine, cross)) in scores {
         if !groups[left].members.iter().all(|a| {
             groups[right]
                 .members
@@ -372,11 +398,54 @@ fn add_suggestions(
                 id: groups[to].id.clone(),
                 cosine,
                 basis: "appearance_ranking_not_identity".into(),
+                hint: None,
             });
+            if let Some(cross) = cross.filter(|c| *c > 0.) {
+                let better = best[from].is_none_or(|(score, current)| {
+                    cross
+                        .total_cmp(&score)
+                        .then_with(|| groups[current].id.cmp(&groups[to].id))
+                        .is_gt()
+                });
+                if better {
+                    best[from] = Some((cross, to));
+                }
+            }
+        }
+    }
+    let index: BTreeMap<_, _> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.id.clone(), i))
+        .collect();
+    for (from, ranked) in suggestions.iter_mut().enumerate() {
+        let own = best[from].map(|(_, to)| to);
+        let mut chosen_by = 0;
+        // Reverse hints are bounded so one large group cannot flag everything.
+        ranked.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then(a.id.cmp(&b.id)));
+        for suggestion in ranked.iter_mut() {
+            let to = index[&suggestion.id];
+            let reverse = best[to].is_some_and(|(_, back)| back == from);
+            suggestion.hint = match (own == Some(to), reverse) {
+                (true, true) => Some("mutual_best".into()),
+                (true, false) => Some("best".into()),
+                (false, true) if chosen_by + 1 < MAX_STRONG_SUGGESTIONS => {
+                    chosen_by += 1;
+                    Some("ranked_best_by_other".into())
+                }
+                _ => None,
+            };
         }
     }
     for (group, mut ranked) in groups.iter_mut().zip(suggestions) {
-        ranked.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then(a.id.cmp(&b.id)));
+        // Strong hints first, then the remaining neighbours by similarity.
+        ranked.sort_by(|a, b| {
+            b.hint
+                .is_some()
+                .cmp(&a.hint.is_some())
+                .then(b.cosine.total_cmp(&a.cosine))
+                .then(a.id.cmp(&b.id))
+        });
         ranked.truncate(MAX_SUGGESTIONS);
         group.suggested_groups = ranked;
     }
@@ -583,10 +652,7 @@ pub fn review(store: &Store) -> Result<Review> {
         };
         groups.push(ReviewGroup {
             id: group.id.clone(),
-            label: supplemental
-                .names
-                .label(group)
-                .or_else(|| group.label.clone()),
+            label: group.label.clone(),
             species: species(rows[0]),
             sightings: rows
                 .iter()
@@ -634,6 +700,7 @@ pub fn review(store: &Store) -> Result<Review> {
 
 pub fn apply(store: &Store, request: &Feedback) -> Result<Review> {
     store.write(|tx| {
+        crate::workflow::pipeline::ensure_identity_review_open(store)?;
         let current=review(store)?;
         let expected=match request {Feedback::Edit{expected_revision,..}|Feedback::Undo{expected_revision}=>expected_revision};
         ensure!(current.ready && &current.revision==expected,"Animal review changed; reload before editing");
@@ -656,8 +723,6 @@ pub fn apply(store: &Store, request: &Feedback) -> Result<Review> {
                 // saved memberships (including temporarily excluded sources),
                 // not the visible subset returned by review().
                 saved.groups.extend(supplemental.groups.into_iter().filter(|g| ids.contains(&g.id)));
-                let replaced_names:BTreeSet<_> = saved.groups.iter().filter(|g| ids.contains(&g.id)).flat_map(|g| supplemental.names.events(g)).collect();
-                let inherited_names:BTreeSet<_> = saved.groups.iter().filter(|g| ids.contains(&g.id)).flat_map(|g|g.superseded_dossier_names.iter().cloned()).collect();
                 let members:BTreeSet<_>=saved.groups.iter().filter(|g|ids.contains(&g.id)).flat_map(|g|g.members.iter().cloned()).collect();
                 ensure!(!supplemental.cannot_links.iter().any(|(a,b)|members.contains(a)&&members.contains(b)),"Animal merge violates a physical cannot-link");
                 let visible:Vec<_>=members.iter().filter_map(|id|detections.get(id)).collect();
@@ -665,11 +730,10 @@ pub fn apply(store: &Store, request: &Feedback) -> Result<Review> {
                 ensure!(visible.iter().enumerate().all(|(i,a)|visible.iter().skip(i+1).all(|b|compatible(a,b,duplicate_iou))),"Distinct animals in one source or different species cannot be merged");
                 saved.undo.push(before);
                 let mut result=saved.groups.iter().find(|g|&g.id==keep).unwrap().clone();
-                result.superseded_dossier_names.extend(inherited_names);
                 result.members=members;
                 result.label=current.groups.iter().find(|g| &g.id==keep).and_then(|g|g.label.clone());
                 if !merging.is_empty() {result.predecessors.extend(merging.iter().cloned());result.identity_assertion=Some(event.clone());}
-                if let Some(label)=label {result.label=(!label.trim().is_empty()).then(||label.trim().into());result.label_assertion=Some(event.clone());result.superseded_dossier_names.extend(replaced_names);}
+                if let Some(label)=label {result.label=(!label.trim().is_empty()).then(||label.trim().into());result.label_assertion=Some(event.clone());}
                 saved.groups.retain(|g|!ids.contains(&g.id));saved.groups.push(result);
             }
         }
@@ -677,7 +741,6 @@ pub fn apply(store: &Store, request: &Feedback) -> Result<Review> {
         let serialized=serde_json::to_string(&saved)?;
         tx.set(&event,&json!({"schema_version":"animal-feedback-event-1","request":request,"before_revision":current.revision,"state":saved}).to_string())?;
         tx.set(STATE,&serialized)?;
-        tx.set("dossier_refresh_needed","true")?;
         Ok(())
     })?;
     review(store)
@@ -733,11 +796,7 @@ pub fn bridge(store: &Store, base: &Membership) -> Result<Membership> {
             });
         }
     }
-    for edited in saved
-        .groups
-        .iter()
-        .filter(|g| g.identity_assertion.is_some())
-    {
+    for edited in saved.groups.iter().filter(|g| g.identity_link().is_some()) {
         let matches: Vec<_> = result
             .groups
             .iter()
@@ -816,16 +875,6 @@ pub fn observation_labels(store: &Store) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-/// Only explicit People naming supersedes these exact older dossier events.
-/// Newer events have different IDs; undo restores the previous saved group.
-pub fn superseded_dossier_names(store: &Store) -> Result<BTreeSet<String>> {
-    Ok(state(store)?
-        .into_iter()
-        .flat_map(|s| s.groups)
-        .flat_map(|g| g.superseded_dossier_names)
-        .collect())
-}
-
 /// Explicit participant identity links for presentation. This reads only saved
 /// feedback; it never loads thumbnails or supplies physical-scene evidence.
 pub(crate) struct DisplayIdentity {
@@ -844,24 +893,28 @@ pub(crate) fn display_identities(store: &Store) -> Result<Vec<DisplayIdentity>> 
         .groups
         .into_iter()
         .filter_map(|group| {
-            group.identity_assertion.map(|assertion| DisplayIdentity {
-                id: group.id,
-                generation: saved.generation.clone(),
-                members: group.members,
-                label: group.label,
-                assertion,
-            })
+            group
+                .identity_link()
+                .cloned()
+                .map(|assertion| DisplayIdentity {
+                    id: group.id,
+                    generation: saved.generation.clone(),
+                    members: group.members,
+                    label: group.label,
+                    assertion,
+                })
         })
         .collect())
 }
 
-/// Only explicit merges are positive participant identity assertions.
+/// Explicit merges, and names given to a group of several sightings, are the
+/// positive participant identity assertions.
 pub fn assertions(store: &Store, members: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     Ok(state(store)?
         .into_iter()
         .flat_map(|s| s.groups)
         .filter(|g| !g.members.is_disjoint(members))
-        .filter_map(|g| g.identity_assertion)
+        .filter_map(|g| g.identity_link().cloned())
         .collect())
 }
 
@@ -1015,6 +1068,108 @@ mod tests {
         );
         assert!(group("e").suggested_groups.is_empty());
         assert!(group("f").suggested_groups.is_empty());
+        assert_eq!(
+            suggestions
+                .iter()
+                .map(|s| s.hint.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("mutual_best"), Some("ranked_best_by_other")]
+        );
+        assert_eq!(
+            group("b").suggested_groups[0].hint.as_deref(),
+            Some("mutual_best")
+        );
+        assert_eq!(group("c").suggested_groups[0].hint.as_deref(), Some("best"));
+        // Same-photo regions are never compatible here, so no hint pairs them.
+        assert!(
+            group("a")
+                .suggested_groups
+                .iter()
+                .all(|s| s.id != group("d").id)
+        );
+    }
+
+    fn review_groups(groups: &[Group]) -> Vec<ReviewGroup> {
+        groups
+            .iter()
+            .map(|g| ReviewGroup {
+                id: g.id.clone(),
+                label: None,
+                species: "dog".into(),
+                sightings: g.members.len(),
+                distinct_days: 1,
+                thumbnails: vec![],
+                thumbnail_sources: vec![],
+                members: g.members.clone(),
+                predecessors: BTreeSet::new(),
+                suggested_groups: vec![],
+                grouping_basis: Some("detected_region".into()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn strong_hints_are_rank_based_and_bounded_for_popular_groups() {
+        // Low absolute cosines, as seen for one real animal across days: the
+        // nearest compatible group is still hinted, everything else is ranked.
+        let axis = |cosine: f64, i: usize| {
+            let mut v = vec![0.; 7];
+            v[0] = cosine;
+            v[i + 1] = (1. - cosine * cosine).sqrt();
+            v
+        };
+        let mut hub = vec![0.; 7];
+        hub[0] = 1.;
+        let mut fixtures = vec![fixture("hub", "s-hub", hub)];
+        for (i, c) in [0.45, 0.4, 0.35, 0.3, -0.2].into_iter().enumerate() {
+            fixtures.push(fixture(&format!("m{i}"), &format!("s{i}"), axis(c, i)));
+        }
+        let (detections, rows): (Vec<_>, Vec<_>) = fixtures.into_iter().unzip();
+        let policy = policy(7);
+        let (groups, neighbors) =
+            preview_groups(&detections, &rows, Some(&policy), PREVIEW_POLICY).unwrap();
+        assert_eq!(groups.len(), 6, "low similarity never merges automatically");
+        let saved = State {
+            version: VERSION.into(),
+            generation: Some(policy.generation.clone()),
+            observations: BTreeSet::new(),
+            ceiling_seconds: 90,
+            ready: true,
+            reason: None,
+            embedded: 6,
+            groups: groups.clone(),
+            sequence: 0,
+            undo: vec![],
+            grouping: Some(PreviewPolicy {
+                version: PREVIEW_POLICY.into(),
+                matching: Some(policy),
+            }),
+            appearance_neighbors: neighbors,
+        };
+        let mut review = review_groups(&groups);
+        add_suggestions(
+            &mut review,
+            &saved,
+            &detections.into_iter().map(|d| (d.id.clone(), d)).collect(),
+        );
+        let group = |id: &str| review.iter().find(|g| g.members.contains(id)).unwrap();
+        let hub = &group("hub").suggested_groups;
+        let strong: Vec<_> = hub.iter().filter(|s| s.hint.is_some()).collect();
+        assert_eq!(strong.len(), MAX_STRONG_SUGGESTIONS);
+        assert_eq!(strong[0].id, group("m0").id);
+        assert_eq!(strong[0].hint.as_deref(), Some("mutual_best"));
+        assert!(
+            strong[1..]
+                .iter()
+                .all(|s| s.hint.as_deref() == Some("ranked_best_by_other"))
+        );
+        assert!(hub.len() > strong.len(), "weaker neighbours stay ranked");
+        assert!(hub[strong.len()..].iter().all(|s| s.hint.is_none()));
+        for id in ["m1", "m2", "m3"] {
+            let first = &group(id).suggested_groups[0];
+            assert_eq!(first.id, group("hub").id);
+            assert!(first.hint.is_some());
+        }
     }
 
     #[test]

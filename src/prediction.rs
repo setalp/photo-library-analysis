@@ -1,5 +1,6 @@
 //! Typed dossier contracts, separate from the legacy claim/evidence sanitizer.
 pub mod animal_domain;
+pub mod circles;
 pub mod comparison;
 pub mod discovery;
 pub mod domains;
@@ -12,13 +13,13 @@ pub mod narrative;
 mod numeric;
 pub mod pair_scene;
 pub mod persistence;
+pub mod photo_dates;
 pub mod policy;
 pub mod publication;
-pub mod refinement;
 pub mod relationship_scene;
 pub mod relationships;
-pub mod review;
 mod roots;
+pub mod routine;
 pub mod runtime;
 pub mod scope;
 pub mod segments;

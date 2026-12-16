@@ -22,8 +22,9 @@ allowed support at all. When the evidence is thin, still choose, using these
 priors for relationships:
 - Names given by the library owner are the strongest cue. Kinship words or
   nicknames (Mom, Maa, Papa, Dad, Didi, Bhaiya, Uncle, Aunty, Nani, Dadi and
-  the like) settle the role. A shared family name suggests family. A partner
-  is usually saved under a first name or pet name.
+  the like) settle the role. A shared family name is not evidence: relatives
+  often have different family names and unrelated people share common ones. A
+  partner is usually saved under a first name or pet name.
 - Life stage within the SAME photo: a clear generation gap suggests parent and
   child (the older person is the parent; parent_of means the subject is parent
   of the object) or, with a larger gap or occasional contact, another relative.

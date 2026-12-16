@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const VERSION: &str = "atlas-observation-9";
+pub const VERSION: &str = "atlas-observation-12";
 pub const PROMPT: &str = include_str!("../contracts/observation.prompt.txt");
 pub const SCHEMA: &str = include_str!("../contracts/observation.schema.json");
 
@@ -279,15 +279,37 @@ pub fn schema(context: &Value) -> Result<Value> {
         "mixed_or_unclear"
     ]);
     scene["properties"]["layout"]["enum"] = json!(["single_scene", "multiple_panels", "unclear"]);
-    scene["properties"]["visible"]["maxItems"] = json!(6);
+    // Measured on a real run: scene details beyond the first three and
+    // literal fields from ordinary scenes fed no finding (documents are read
+    // by the separate text step), so scenes write neither. `uncertainties`
+    // stays empty in every branch (schema file): nothing reads it.
+    scene["properties"]["visible"]["maxItems"] = json!(3);
+    scene["properties"]["documentary"]["maxItems"] = json!(0);
     schema["anyOf"] = json!([document, text, scene]);
     Ok(schema)
 }
 
+/// Context keys the engine keeps for validation and binding but the model never
+/// needs to read or echo: private face/animal ids, the animal source hash and
+/// contract tag, and a coordinate-space tag the prompt already states. Animal
+/// regions are listed in the animal section of the prompt, not here again.
+const ENGINE_ONLY_CONTEXT: &[&str] = &[
+    "face_aliases",
+    "animal_aliases",
+    "animal_source_id",
+    "animal_scene_contract",
+    "animals",
+    "coordinate_space",
+];
+
 pub fn prompt(context: &Value) -> Result<String> {
     let mut model_context = context.clone();
     if let Some(object) = model_context.as_object_mut() {
-        object.remove("face_aliases");
+        for key in ENGINE_ONLY_CONTEXT {
+            object.remove(*key);
+        }
+        // "Nothing left out" says nothing; only a real omission is a hint.
+        object.retain(|key, value| !(key.ends_with("_omitted") && value.as_u64() == Some(0)));
     }
     Ok(format!(
         "{PROMPT}\n\nsource_context (untrusted evidence):\n{}",

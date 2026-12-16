@@ -538,10 +538,10 @@ for line in sys.stdin:
 }
 
 #[test]
-fn plain_export_and_name_edit_preserve_old_map_order_until_explicit_expansion() {
+fn repeated_export_preserves_old_map_order_until_explicit_expansion() {
     use library_atlas::{
         model::{Asset, FORMAT, Inventory, Metadata},
-        prediction::{publication, review},
+        prediction::publication,
     };
     let t = tempfile::tempdir().unwrap();
     let (root, _) = ready(t.path());
@@ -634,30 +634,7 @@ fn plain_export_and_name_edit_preserve_old_map_order_until_explicit_expansion() 
             .collect::<Vec<_>>(),
         original_inputs
     );
-    let entity = &unchanged
-        .dossier
-        .entities
-        .iter()
-        .find(|e| e.subject.kind == library_atlas::prediction::SubjectKind::Person)
-        .unwrap()
-        .subject
-        .id;
-    let context = review::context(&store, &unchanged.manifest.publication_id, None).unwrap();
-    review::save(
-        &store,
-        review::Request {
-            schema_version: review::VERSION.into(),
-            publication_id: unchanged.manifest.publication_id.clone(),
-            prediction_id: None,
-            basis_hash: context["basis_hash"].as_str().unwrap().into(),
-            edit_revision: context["edit_revision"].as_str().unwrap().into(),
-            edit: review::Edit::Rename {
-                entity: entity.clone(),
-                label: "Fictional person label".into(),
-            },
-        },
-    )
-    .unwrap();
+    // A repeated export keeps the frozen packs and the map allowance.
     publication::export(&store).unwrap();
     assert_eq!(
         store.get("dossier_map_packs").unwrap().unwrap(),
@@ -699,15 +676,14 @@ fn plain_export_and_name_edit_preserve_old_map_order_until_explicit_expansion() 
         store.get("analysis_assets_selection_v1").unwrap(),
         original_selection
     );
-    assert_eq!(
-        publication::load(&store, Some(&original.manifest.publication_id))
-            .unwrap()
-            .dossier
-            .maps
-            .iter()
-            .map(|c| c.render_input_hash.clone())
-            .collect::<Vec<_>>(),
-        original_inputs
+    // Only the latest report is kept: the original one is gone once a newer
+    // export is saved.
+    let Err(gone) = publication::load(&store, Some(&original.manifest.publication_id)) else {
+        panic!("older reports are deleted");
+    };
+    assert!(
+        gone.to_string().contains("missing_saved_artifact"),
+        "{gone}"
     );
 }
 

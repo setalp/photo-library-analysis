@@ -99,14 +99,17 @@ def align(worker, requests, minimum=0, offsets=None):
     raise RuntimeError('Could not construct the measured prompt-length fixture')
 
 
-def compare(singles, batch, requests, *, removal=False, alignment=False, separate=False, window=None, distinct=False):
+def compare(singles, batch, requests, *, tokens=True, removal=False, alignment=False, separate=False, window=None, distinct=False):
     results = batch.get('results', [])
     require(len(results) == len(requests), 'Missing batch response')
     for single, result, wanted in zip(singles, results, requests):
         require(single.get('id') == result.get('id') == wanted['id'], 'Responses reordered or misidentified')
         require(not single.get('error') and not result.get('error'), 'Decode failed: ' + str(result))
         require(isinstance(single.get('token_ids'), list) and bool(single['token_ids']), 'Missing token trace')
-        require(single['token_ids'] == result.get('token_ids'), 'Single/batch token mismatch: ' + wanted['id'])
+        # Fast-forward reads forced tokens in one pass alone but one per step in
+        # a batch; the JSON is the same, its tokenization can differ.
+        require(not tokens or single['token_ids'] == result.get('token_ids'),
+                'Single/batch token mismatch: ' + wanted['id'])
         require(single.get('body') == result.get('body') and isinstance(result.get('body'), dict),
                 'Single/batch structured output mismatch: ' + wanted['id'])
         require(single.get('input_tokens') == result.get('input_tokens'), 'Prompt changed between executions')
@@ -117,7 +120,8 @@ def compare(singles, batch, requests, *, removal=False, alignment=False, separat
                      for row in singles}) == len(singles),
                 'Image fixtures did not produce distinct independent structured outputs')
     if separate:
-        require(len(batch.get('decode_group_widths', [])) > 1, 'Distant prompts did not exercise separate groups')
+        require(batch.get('max_active_width') == 1 and batch.get('alignment_tokens', 0) > 0,
+                'Distant prompts did not decode the earlier row alone')
     else:
         require(batch.get('max_active_width') == len(requests), 'Test never exercised a merged batch')
     if removal:
@@ -150,6 +154,48 @@ def image_requests(directory):
     return requests
 
 
+SHARED = ('These fictional instructions are shared by every request in this check. '
+          'Read the request-specific text that follows them and answer with compact JSON. '
+          + ' '.join(f'Rule {n}: answer only from the supplied fictional text.' for n in range(40)))
+
+
+def prefix_requests(directory):
+    """Shared instructions first; the image and card text are request-specific."""
+    rows = image_requests(directory)
+    for row in rows:
+        row['prefix'] = SHARED
+    texts = [dict(request(f'text-{i}', color), prefix=SHARED) for i, color in enumerate(['red', 'green'])]
+    return rows + texts
+
+
+def check_prefix_and_fast_forward(worker, directory):
+    """Cached prefixes and grammar fast-forward against full prefill and one-token steps."""
+    cases = []
+    for item in prefix_requests(directory):
+        exact = worker.call(dict(item, prefix_cache=False, fast_forward=False))
+        # Text-only prompts are discovered from repeats; images mark their boundary.
+        cached = [worker.call(item) for _ in range(3)]
+        require(exact.get('prefix_cache') == 'none', 'Reference request reused a prefix')
+        require(cached[-1].get('prefix_cache') == 'hit' and cached[-1].get('prefix_tokens', 0) >= 256,
+                'Shared prefix was not reused: ' + str(cached[-1].get('prefix_cache')))
+        require(all(row.get('body') == exact.get('body') for row in cached),
+                'Prefix cache or fast-forward changed the structured output: ' + item['id'])
+        require(all(row.get('input_tokens') == exact.get('input_tokens') for row in cached),
+                'Prompt changed between executions')
+        slow = worker.call(dict(item, fast_forward=False))
+        require(slow.get('token_ids') == exact.get('token_ids'),
+                'Prefix cache changed greedy tokens: ' + item['id'])
+        require(cached[-1].get('forced_tokens', 0) > 0, 'Grammar fast-forward never fed forced tokens')
+        cases.append({'id': item['id'], 'input_tokens': exact['input_tokens'],
+                      'prefix_tokens': cached[-1]['prefix_tokens'],
+                      'forced_tokens': cached[-1]['forced_tokens'],
+                      'same_tokens_with_fast_forward': cached[-1].get('token_ids') == exact.get('token_ids'),
+                      'seconds_exact': exact.get('seconds'), 'seconds_cached': cached[-1].get('seconds'),
+                      'prefill_exact': exact.get('prefill_seconds'),
+                      'prefill_cached': cached[-1].get('prefill_seconds')})
+    return cases
+
+
 def check(executable, model=None, timeout=600):
     cache = subprocess.run([str(executable), '--self-test-cache'], capture_output=True,
                            text=True, check=True, timeout=60)
@@ -167,6 +213,10 @@ def check(executable, model=None, timeout=600):
     try:
         ready = worker.response()
         require(ready.get('ready') == 'atlas-guided-v3', 'Unexpected worker protocol')
+        require(ready.get('prompt_prefix') is True and ready.get('grammar_fast_forward') is True,
+                'Worker lacks prefix caching or grammar fast-forward')
+        print('Checking prefix cache and grammar fast-forward', file=sys.stderr, flush=True)
+        prefix_cases = check_prefix_and_fast_forward(worker, Path(images.name))
         mixed = [request('short', 'red'), request('long', 'blue', long=True)]
         fixtures = [
             ('equal-length-four-rows', align(worker, [request(str(i), c) for i, c in enumerate(['red', 'blue', 'green', 'red'])]), {}),
@@ -180,9 +230,13 @@ def check(executable, model=None, timeout=600):
         fixtures.append(('image-prefill', align(worker, photos), {'distinct': True}))
         for name, requests, expectations in fixtures:
             print('Checking native decoding: ' + name, file=sys.stderr, flush=True)
-            singles = [worker.call(item) for item in requests]
-            batch = worker.call({'batch': requests})
-            compare(singles, batch, requests, **expectations)
+            exact = [dict(item, fast_forward=False) for item in requests]
+            singles = [worker.call(item) for item in exact]
+            batch = worker.call({'batch': exact})
+            compare(singles, batch, exact, **expectations)
+            forwarded = [worker.call(item) for item in requests]
+            compare(forwarded, worker.call({'batch': requests}), requests, tokens=False,
+                    **{k: v for k, v in expectations.items() if k in ('distinct', 'separate')})
             cases.append({'name': name, 'input_tokens': [r['input_tokens'] for r in singles],
                           'output_tokens': [r['output_tokens'] for r in singles],
                           'row_removals': batch.get('row_removals'),
@@ -194,7 +248,7 @@ def check(executable, model=None, timeout=600):
         worker.close()
         images.cleanup()
     return {'passed': True, 'scope': 'Pinned-model greedy token parity and cache mechanics',
-            'cache': cache, 'cases': cases}
+            'cache': cache, 'cases': cases, 'prefix_cases': prefix_cases}
 
 
 def main():

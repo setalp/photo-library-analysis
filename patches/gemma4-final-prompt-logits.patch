@@ -1,6 +1,34 @@
 --- a/Libraries/MLXVLM/Models/Gemma4.swift
 +++ b/Libraries/MLXVLM/Models/Gemma4.swift
-@@ -1408,7 +1408,8 @@
+@@ -306,13 +306,25 @@ private func gemma4ApplyBlockwiseBidirectionalOverlay(
+         baseMask = MLXArray.ones([sequenceLength, sequenceLength], dtype: .bool)
+     }
+ 
+-    guard tokenTypeIds.dim(1) == baseMask.dim(-1) else {
++    // With a non-empty cache the key axis also spans earlier positions, which
++    // precede these queries and belong to no vision block of this call.
++    let keyPrefix = baseMask.dim(-1) - tokenTypeIds.dim(1)
++    guard keyPrefix >= 0 else {
+         return mask
+     }
+ 
+     let blockSequenceIds = gemma4BlockSequenceIdsForMask(tokenTypeIds)
+     let queryBlocks = expandedDimensions(blockSequenceIds, axis: -1)
+-    let keyBlocks = expandedDimensions(blockSequenceIds, axis: -2)
++    let keyBlockIds =
++        keyPrefix == 0
++        ? blockSequenceIds
++        : concatenated(
++            [
++                MLXArray.zeros([blockSequenceIds.dim(0), keyPrefix], dtype: blockSequenceIds.dtype)
++                    - 1,
++                blockSequenceIds,
++            ], axis: 1)
++    let keyBlocks = expandedDimensions(keyBlockIds, axis: -2)
+     let sameBlock = (queryBlocks .!= -1) & (queryBlocks .== keyBlocks)
+     return .array(baseMask | expandedDimensions(sameBlock, axis: 1))
+ }
+@@ -1408,7 +1420,8 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
          perLayerInputs: MLXArray? = nil,
          tokenTypeIds: MLXArray? = nil,
          mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
@@ -10,7 +38,7 @@
      ) -> LMOutput {
          let (hidden, sharedKV, sharedKVSources) = model(
              inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cache?.map { $0 as KVCache? },
-@@ -1416,11 +1417,14 @@
+@@ -1416,11 +1429,14 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
              tokenTypeIds: tokenTypeIds,
              emitDrafterState: emitDrafterState
          )
@@ -27,7 +55,7 @@
          }
          let softcappedLogits: MLXArray
          if let finalLogitSoftcapping, finalLogitSoftcapping > 0 {
-@@ -2598,7 +2602,8 @@
+@@ -2598,7 +2614,8 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
              cache: cache.map { $0 },
              inputsEmbeds: inputsEmbeds,
              perLayerInputs: perLayerInputs,

@@ -223,3 +223,78 @@ fn literal_native_fields_survive_model_omissions_without_invented_subject_links(
     );
     assert!(checked.observation.documentary.is_empty());
 }
+
+fn fixture_face(i: usize, side: f64) -> library_atlas::scouting::Face {
+    library_atlas::scouting::Face {
+        id: format!("springfield-face-{i}"),
+        asset: "source".into(),
+        index: i,
+        box_normalized: vec![0.01 * i as f64, 0.1, side, side],
+        detection_confidence: 0.9,
+        embedding: vec![],
+        thumbnail: String::new(),
+        pixels: None,
+        sharpness: None,
+    }
+}
+
+#[test]
+fn the_model_reads_no_engine_ids_or_empty_omission_counts() {
+    let mut ctx = grounding::context(&[fixture_face(0, 0.2)], &json!({"ocr":[]}));
+    ctx["animal_scene_contract"] = json!("animal-scene-fixture");
+    ctx["animal_source_id"] = json!("a".repeat(64));
+    ctx["animal_aliases"] = json!({"A1":"animal-private-id"});
+    ctx["animals"] = json!([{"id":"A1","box":[0.3,0.2,0.4,0.5]}]);
+    let prompt = grounding::prompt(&ctx).unwrap();
+    for hidden in [
+        "aaaaaaaa",
+        "animal-private-id",
+        "animal-scene-fixture",
+        "springfield-face-0",
+        "coordinate_space",
+        "face_regions_omitted",
+        "ocr_regions_omitted",
+    ] {
+        assert!(!prompt.contains(hidden), "{hidden}");
+    }
+    assert!(prompt.contains("\"F1\""));
+    // A real omission is still a hint worth reading.
+    ctx["ocr_regions_omitted"] = json!(3);
+    assert!(
+        grounding::prompt(&ctx)
+            .unwrap()
+            .contains("\"ocr_regions_omitted\":3")
+    );
+}
+
+#[test]
+fn crowd_photos_keep_the_largest_faces_in_detection_order() {
+    let d = tempfile::tempdir().unwrap();
+    let s = library_atlas::store::Store::open(d.path()).unwrap();
+    let cap = library_atlas::workflow::MAX_CONTEXT_FACES;
+    // Faces 0, 2, 4, ... are larger than their odd neighbours.
+    let faces: Vec<_> = (0..cap * 2)
+        .map(|i| fixture_face(i, if i % 2 == 0 { 0.2 } else { 0.05 }))
+        .collect();
+    let ctx = library_atlas::workflow::image_context(&s, &faces, &json!({"ocr":[]})).unwrap();
+    let kept: Vec<_> = ctx["face_aliases"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let mut expected: Vec<_> = (0..cap * 2)
+        .step_by(2)
+        .map(|i| format!("springfield-face-{i}"))
+        .collect();
+    expected.sort();
+    let mut sorted = kept.clone();
+    sorted.sort();
+    assert_eq!(sorted, expected);
+    assert_eq!(ctx["face_regions_omitted"], cap);
+    assert_eq!(ctx["face_aliases"]["F1"], "springfield-face-0");
+    assert_eq!(ctx["face_aliases"]["F2"], "springfield-face-2");
+    // A photo within the cap is unchanged.
+    let few = library_atlas::workflow::image_context(&s, &faces[..3], &json!({"ocr":[]})).unwrap();
+    assert_eq!(few["face_aliases"].as_object().unwrap().len(), 3);
+}

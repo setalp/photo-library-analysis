@@ -31,13 +31,20 @@ pub fn literal_kind(label: &str) -> Option<&'static str> {
         | "माता का नाम" => Some("relationship"),
         "diagnosis" | "diagnoses" | "clinical diagnosis" => Some("diagnosis"),
         "prescription" | "medication" | "medicine" => Some("prescription"),
-        _ => None,
+        _ => super::world_labels::kind_of(&l),
     }
 }
 pub fn document_facts(store: &Store, ocr: &BTreeMap<String, Value>) -> Result<Vec<Fact>> {
     let mut facts = extraction::records(store, ocr)?;
     for (source, record) in ocr {
         let rows = record["ocr"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let card = super::document_policy::identity_card(
+            &rows
+                .iter()
+                .filter_map(|r| r["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let named: Vec<_> = rows
             .iter()
             .filter_map(|r| {
@@ -106,6 +113,14 @@ pub fn document_facts(store: &Store, ocr: &BTreeMap<String, Value>) -> Result<Ve
                 continue;
             };
             if value.trim().is_empty() || value.chars().count() > 500 {
+                continue;
+            }
+            // The validator's rule for model facts, here too: off an identity
+            // card a document or tax number is not the person's ID.
+            if kind == "identification"
+                && !card
+                && super::world_labels::off_card_number_label(label)
+            {
                 continue;
             }
             if facts

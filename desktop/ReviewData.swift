@@ -24,6 +24,8 @@ struct Person: Decodable, Identifiable, Equatable, Sendable {
     /// The name the owner gave this person in Google Photos, when its people
     /// tags agree. Only a suggestion: the group stays unnamed until saved.
     var suggestedName: String? = nil
+    /// Other groups Google Photos tags with the same name.
+    var sameNameGroups: Int? = nil
     struct Face: Decodable, Identifiable, Equatable, Sendable {
         let id: String
         let asset: String

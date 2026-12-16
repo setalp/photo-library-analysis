@@ -495,11 +495,11 @@ warm caches and is not a throughput benchmark. Both native workers were stopped.
 
 ### Preview grouping and ranked review choices, 2026-12-07
 
-The authorized saved-vector replay found 69 usable vectors for 70 detections.
-No compatible pair met the frozen 0.85 physical identity threshold (maximum
-0.815499). `animal-preview-candidates-2` tentatively groups using the frozen
-0.75 uncertain threshold and preserves species and same-frame constraints.
-The replay yielded 68 groups, with both pairs inside an explicit saved merge.
+An authorized saved-vector replay on one real library found vectors for nearly
+every detection. No compatible pair met the frozen 0.85 physical identity
+threshold. `animal-preview-candidates-2` tentatively groups using the frozen
+0.75 uncertain threshold and preserves species and same-frame constraints;
+the few pairs it grouped were already inside an explicit saved merge.
 The physical identity threshold and household evidence requirements are unchanged.
 
 The preview saves up to eight nearest external groups per observation (at most
@@ -509,12 +509,11 @@ suggestions. Naming a candidate does not establish matching evidence. Ready
 previews preserve their names, membership, history and bounds. Interrupted old
 previews retain their frozen policy and reuse recorded vectors.
 
-A positive-only replay used the explicit 50-sighting saved merge, with 49
-embeddings. All 47 compatible embedded query groups ranked a confirmed
-counterpart first. Those queries returned 376 directed suggestions, 363
-confirmed and 13 unverified. Across all 68 preview groups, 363 of 528 directed
-links were confirmed and 165 were unverified. Unverified links have no known
-label, so the counts measure candidate retrieval on one run.
+A positive-only replay used one explicit saved merge. Every compatible
+embedded query group ranked a confirmed counterpart first, and most directed
+suggestions were confirmed. Unverified links have no known label, so the
+replay measures candidate retrieval on one run, not precision. The figures stay
+in the ignored local receipts below, because they describe a private library.
 
 Reproduce aggregate counts with
 [`animal_preview.py`](../scripts/evaluation/animal_preview.py) using
@@ -524,6 +523,54 @@ receipts include `.local/checks/animal-preview-v2-replay-20261207.json` and
 `.local/checks/animal-ranking-positive-replay-20261207.json`. Fictional checks
 cover ranking bounds, complete-link grouping, incompatible generations,
 same-frame constraints and frozen-policy replay.
+
+### Rank-based review hints, 2026-12-15
+
+A later run's real vectors, with one user-confirmed multi-sighting pet group as
+ground truth, showed that the thresholds above never fire on real photos: the
+same pet across days scored well below them and overlapped the scores of other
+animals. Automatic merging at a lower threshold, mutual-nearest grouping and
+group-centroid scores all mixed other animals into the pet's groups.
+
+Ranks carry more signal than values: for most pet sightings the nearest
+compatible sighting in another photo was the same pet, while score margins did
+not separate right from wrong. The review therefore marks per group its own
+best match (`best`, or `mutual_best` when reciprocal) and at most two groups
+that rank it best (`ranked_best_by_other`), all same species and from different
+photos. They are hints for an explicit, undoable merge, never automatic
+membership; the saved preview policy is unchanged. Aggregate numbers stay in
+the ignored local receipt `.local/checks/animal-review-hints-20261215.json`;
+one run's small sample is not a benchmark.
+
+### Possible pets from the library's pattern, 2026-12-16
+
+A finished run published a named animal with many sightings but no animal
+connection. Pet ownership could only come from a photo-model interaction
+between the animal and a person in the same photo; pets photographed on their
+own, the usual case, never qualified, place recurrence was barred from "pet" on
+purpose, and animal-only photos no longer get a share of the photo-model
+sample.
+
+`animal-pet-guess-1` (`household::guess_pet`, `animal_domain::possible_pets`)
+now guesses from detections, reviewed groups and photo metadata only, for every
+animal in the dossier's scope (named animals today):
+
+- **Probably / Possibly your pet**: seen at the owner's home of that period
+  (within 0.5 km of the routine home) or in photos with the owner on at least
+  three days (two for an animal the user named) over at least 30 days; "probably"
+  from 90 days. Long recurrence alone (four days over 180 days, not mostly
+  away) gives only a rough guess.
+- **Possibly <person>'s pet**: never at the owner's home and pictured with one
+  other named person on at least two days and half of its days.
+- **Recurring animal away from home**: long recurrence mostly at one place away
+  from home, such as a relative's house.
+- One sighting, a single outing (a zoo, a street animal) or trips only: no row.
+
+Each is a relationship-style row in Animal connections with its basis (home
+days, days with people, named by the user; publication adds photo and day
+counts), worded as a guess the owner can reject. Several pets get one row each.
+Photo-model associations, from sampled photos that also show an animal, keep
+their own stricter path.
 
 ### Follow-up preprocessing audit, 2026-12-07
 
@@ -574,7 +621,10 @@ remain addressable. Association predictions are computed before folding and
 retain their original support; an unknown scene or unavailable embedding gains
 neither physical validity nor household evidence through the display merge.
 When all explicitly linked sightings are unresolved, a display entity can exist
-without a physical membership revision or association prediction.
+without a physical membership revision or association prediction. The later
+library-pattern pet guess (`animal-pet-guess-1`) is different: it runs after
+folding and counts every sighting on the combined card, attached ones
+included.
 
 Source-backed geographic observations legitimately terminate at immutable asset
 leaves. The animal proof closure now accepts such a leaf only when it exists in
@@ -608,10 +658,7 @@ members remain in stored merges. `total` and `embedded` retain their frozen-prev
 meaning; optional `supplemental_observations` counts currently visible observations
 outside that preview, including those subsequently edited.
 
-Exact active dossier names are reflected in review by animal kind, ID and generation,
-matching the dossier's existing name-binding semantics. An explicit People name or
-clear records only the exact older dossier rename event IDs it supersedes. These
-optional sets serialize only when nonempty. A newer dossier rename has a different
-ID and takes precedence; undo restores the earlier naming state. Reading review
-never records supersession. Names remain display information, separate from
-physical identity membership and analytical evidence.
+The separate dossier name editor has been removed; animal names come only from
+the review before Continue, and saved dossier rename events are no longer read.
+Names remain display information, separate from physical identity membership and
+analytical evidence.

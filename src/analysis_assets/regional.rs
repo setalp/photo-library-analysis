@@ -17,7 +17,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const POLICY: &str = "regional-preparation-1";
+pub const POLICY: &str = "regional-preparation-2";
+/// Plans saved by the previous build stay resumable: version 2 only raised
+/// the region, time and size limits, so an older plan is within them.
+const LEGACY_POLICY: &str = "regional-preparation-1";
+
+fn known_policy(policy: &str) -> bool {
+    policy == POLICY || policy == LEGACY_POLICY
+}
 pub const STATE: &str = "regional_asset_preparation_v1";
 pub const MAP_ONLY_STATE: &str = "regional_map_preparation_v1";
 const MAP_ONLY_BASE: &str = "regional_map_base_v1";
@@ -29,8 +36,8 @@ struct RunContext {
 }
 const MAX_NETWORK: u64 = 512 * 1024 * 1024;
 const MAX_INSTALLED: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_WALL_MS: u64 = 600_000;
-const MAX_REGIONS: usize = 8;
+const MAX_WALL_MS: u64 = 1_200_000;
+const MAX_REGIONS: usize = 24;
 const DISK_RESERVE: u64 = 1024 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = 512 * 1024;
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
@@ -58,6 +65,10 @@ struct Task {
     installed_bytes: u64,
     #[serde(default)]
     last_elapsed_ms: u64,
+    /// Completed from an already installed, hash-verified pack rather than a
+    /// fresh download. Progress reports only these as reused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reused: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,7 +108,7 @@ fn decode_plan(body: &str) -> Result<Plan> {
     );
     let plan: Plan = serde_json::from_str(body)?;
     ensure!(
-        plan.policy == POLICY && plan.tasks.len() <= MAX_REGIONS,
+        known_policy(&plan.policy) && plan.tasks.len() <= MAX_REGIONS,
         "Unsupported regional preparation policy or task count"
     );
     let mut ids = std::collections::BTreeSet::new();
@@ -222,7 +233,7 @@ fn read_planning(body: &str) -> Result<Planning> {
     );
     let saved: Planning = serde_json::from_str(body)?;
     ensure!(
-        saved.policy == POLICY
+        known_policy(&saved.policy)
             && saved
                 .active_ms
                 .is_none_or(|n| n <= VERIFY_MS && n <= saved.charged_wall_ms),
@@ -369,6 +380,7 @@ fn adopt_cached(plan: &mut Plan, i: usize, reused: Cached, size: u64) -> Result<
     task.reason = None;
     task.generation = Some(reused.generation);
     task.receipt = Some(reused.receipt);
+    task.reused = true;
     Ok(true)
 }
 
@@ -479,6 +491,7 @@ fn create_plan_bounded(
                 attempt: None,
                 installed_bytes: 0,
                 last_elapsed_ms: 0,
+                reused: false,
             })
         })
         .collect::<Result<_>>()?;
@@ -560,7 +573,7 @@ fn outcome(plan: &Plan, cancelled: bool) -> Value {
                 .map(|t| t.installed_bytes)
                 .sum::<u64>()
     });
-    json!({"state":if cancelled {"interrupted"} else if plan.selection.is_none() {"pending"} else if uncovered>0 || plan.installed_bytes > MAX_INSTALLED || plan.selection_error.is_some() {"complete_with_gaps"} else {"complete"},"cancelled":cancelled,"policy":POLICY,"ready":plan.selection.is_some() && plan.selection_error.is_none(),"reason":plan.selection_error,"regions":plan.tasks.len(),"completed_regions":completed,"unavailable_regions":unavailable,"deferred_regions":deferred,"located_sources":plan.located_sources,"existing_coverage_sources":plan.existing_sources,"uncovered_sources":uncovered,"charged_transfer_bytes":plan.charged_network_bytes,"transfer_limit_bytes":MAX_NETWORK,"charged_installed_bytes":plan.installed_bytes,"actual_installed_bytes":actual_installed,"selected_installed_bytes":selected_bytes,"frozen_base_over_limit":plan.base_installed_bytes>MAX_INSTALLED,"outstanding_installed_reservation_bytes":plan.installed_bytes.saturating_sub(actual_installed),"installed_limit_bytes":MAX_INSTALLED,"charged_ms":plan.charged_wall_ms,"observed_ms":plan.observed_wall_ms,"wall_overshoot_ms":plan.charged_wall_ms.saturating_sub(MAX_WALL_MS),"wall_limit_ms":MAX_WALL_MS,"selection_id":plan.selection.as_ref().map(|s|&s.id),"gaps":plan.tasks.iter().filter_map(|t|t.reason.as_ref().map(|reason|json!({"region_id":t.spec.id,"reason":reason}))).collect::<Vec<_>>()})
+    json!({"state":if cancelled {"interrupted"} else if plan.selection.is_none() {"pending"} else if uncovered>0 || plan.installed_bytes > MAX_INSTALLED || plan.selection_error.is_some() {"complete_with_gaps"} else {"complete"},"cancelled":cancelled,"policy":POLICY,"ready":plan.selection.is_some() && plan.selection_error.is_none(),"reason":plan.selection_error,"regions":plan.tasks.len(),"completed_regions":completed,"reused_regions":plan.tasks.iter().filter(|t|t.status == "complete" && t.reused).count(),"unavailable_regions":unavailable,"deferred_regions":deferred,"located_sources":plan.located_sources,"existing_coverage_sources":plan.existing_sources,"uncovered_sources":uncovered,"charged_transfer_bytes":plan.charged_network_bytes,"transfer_limit_bytes":MAX_NETWORK,"charged_installed_bytes":plan.installed_bytes,"actual_installed_bytes":actual_installed,"selected_installed_bytes":selected_bytes,"frozen_base_over_limit":plan.base_installed_bytes>MAX_INSTALLED,"outstanding_installed_reservation_bytes":plan.installed_bytes.saturating_sub(actual_installed),"installed_limit_bytes":MAX_INSTALLED,"charged_ms":plan.charged_wall_ms,"observed_ms":plan.observed_wall_ms,"wall_overshoot_ms":plan.charged_wall_ms.saturating_sub(MAX_WALL_MS),"wall_limit_ms":MAX_WALL_MS,"selection_id":plan.selection.as_ref().map(|s|&s.id),"gaps":plan.tasks.iter().filter_map(|t|t.reason.as_ref().map(|reason|json!({"region_id":t.spec.id,"reason":reason}))).collect::<Vec<_>>()})
 }
 
 pub fn status(store: &Store) -> Result<Option<Value>> {
@@ -576,7 +589,7 @@ fn status_at(store: &Store, state: &str) -> Result<Option<Value>> {
         .map(|body| {
             let p = decode_plan(&body)?;
             ensure!(
-                p.policy == POLICY,
+                known_policy(&p.policy),
                 "Unsupported regional preparation policy"
             );
             Ok(outcome(&p, false))
@@ -638,6 +651,19 @@ fn preparation_lock(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+/// What a prepared pack's bytes depend on besides its region spec: the
+/// producer and the converter revision. Bump `CONVERTER` whenever decoding
+/// changes a pack's content (for example which features are kept). Budget and
+/// limit changes (`POLICY`) never invalidate an installed pack.
+const CONVERTER: &str = "vector-named-buildings-1";
+/// Receipts written before content markers existed. That build already used
+/// the current converter, so its packs are content-identical.
+const UNMARKED_CURRENT_POLICY: &str = "regional-preparation-2";
+
+fn content_version() -> String {
+    format!("{};{CONVERTER}", adapter::PRODUCER)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cached {
@@ -645,8 +671,28 @@ struct Cached {
     spec_hash: String,
     receipt: adapter::PreparationReceipt,
     generation: selection::Generation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
 }
 
+impl Cached {
+    fn current_content(&self) -> bool {
+        match &self.content {
+            Some(content) => *content == content_version(),
+            None => self.policy == UNMARKED_CURRENT_POLICY,
+        }
+    }
+}
+
+fn receipt_path(root: &Path, key: &str) -> std::path::PathBuf {
+    root.join("RegionalMaps/receipts")
+        .join(format!("{key}.json"))
+}
+
+/// The shared receipt cache lives beside the shared `MapPacks`, so every run
+/// (and every workspace) reuses a region prepared once. A receipt is valid
+/// only while its content version matches and the installed pack still
+/// hashes to the recorded generation.
 fn cached(
     root: &Path,
     spec: &adapter::RegionSpec,
@@ -654,16 +700,17 @@ fn cached(
     cancelled: &AtomicBool,
 ) -> Result<Option<(Cached, u64)>> {
     let key = identity(spec)?;
-    let path = root
-        .join("RegionalMaps/receipts")
-        .join(format!("{key}.json"));
+    let path = receipt_path(root, &key);
     if !path.try_exists()? {
-        return Ok(None);
+        return installed_without_receipt(root, spec, &key, deadline, cancelled);
     }
     let saved: Cached = super::read_json(&path)?;
     validate_receipt(&saved.receipt)?;
     ensure!(
-        saved.policy == POLICY && saved.spec_hash == key && saved.receipt.region_id == spec.id,
+        known_policy(&saved.policy)
+            && saved.current_content()
+            && saved.spec_hash == key
+            && saved.receipt.region_id == spec.id,
         "Regional cache receipt pin mismatch"
     );
     let pack = maps::prepared_catalog(&root.join("MapPacks"))?
@@ -679,6 +726,163 @@ fn cached(
     );
     let size = installed_size(&verified)?;
     Ok(Some((saved, size)))
+}
+
+/// A pack installed by an earlier run whose receipt was lost (for example a
+/// removed `RegionalMaps` folder). It is adopted only when exactly one
+/// installed pack was produced by this producer for exactly this public
+/// region and source release, its bytes verify, and its bundled source
+/// provenance names the same region, zoom, coverage and upstream pin. With
+/// several candidates (older generations) nothing is guessed: the region is
+/// prepared again and its receipt then pins the result.
+fn installed_without_receipt(
+    root: &Path,
+    spec: &adapter::RegionSpec,
+    key: &str,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<Option<(Cached, u64)>> {
+    let packs = root.join("MapPacks");
+    if !packs.is_dir() {
+        return Ok(None);
+    }
+    let coverage = maps::stable_json(spec.coverage)?;
+    let mut candidates = vec![];
+    for pack in maps::prepared_catalog(&packs)? {
+        let m = &pack.manifest;
+        if m.pack_id == spec.id
+            && m.producer == adapter::PRODUCER
+            && m.revision == spec.revision
+            && maps::stable_json(m.coverage)? == coverage
+            && matches!(m.sources.as_slice(), [s] if s.release == spec.source.dataset_version)
+        {
+            candidates.push(pack);
+        }
+    }
+    let [pack] = candidates.as_slice() else {
+        return Ok(None);
+    };
+    let _lease = pack.lease()?;
+    let verified = maps::verify_pack_bounded(pack, deadline, cancelled)?;
+    let source = verified.manifest.sources[0].clone();
+    let provenance_path = verified.directory.join("source-provenance.json");
+    ensure!(
+        fs::metadata(&provenance_path)?.len() <= 1024 * 1024,
+        "Installed regional provenance exceeds limit"
+    );
+    ensure!(
+        maps::sha256_file(&provenance_path)? == source.sha256,
+        "Installed regional provenance changed"
+    );
+    let provenance: Value = serde_json::from_slice(&fs::read(&provenance_path)?)?;
+    let tiles = provenance["tiles"].as_array().map_or(0, Vec::len);
+    let provenance_coverage =
+        serde_json::from_value::<maps::GeoBounds>(provenance["coverage"].clone())
+            .ok()
+            .map(maps::stable_json)
+            .transpose()?;
+    ensure!(
+        provenance["region_id"] == json!(spec.id)
+            && provenance["zoom"] == json!(spec.zoom)
+            && provenance["source"] == serde_json::to_value(&spec.source)?
+            && provenance_coverage == Some(coverage),
+        "Installed regional provenance belongs to different inputs"
+    );
+    let saved = Cached {
+        policy: POLICY.into(),
+        spec_hash: key.into(),
+        receipt: adapter::PreparationReceipt {
+            schema_version: "atlas-regional-preparation-v1".into(),
+            region_id: spec.id.clone(),
+            pack_directory: verified.directory.clone(),
+            pack_manifest_sha256: verified.manifest_hash.clone(),
+            source_receipt_sha256: source.sha256,
+            tile_count: tiles,
+            feature_counts: BTreeMap::new(),
+            transferred_bytes: 0,
+            reused_bytes: 0,
+            elapsed_ms: 0,
+            warnings: vec![
+                "Adopted an installed pack whose preparation receipt was missing; its bytes and source provenance were verified.".into(),
+            ],
+        },
+        generation: selection::Generation {
+            manifest_sha256: verified.manifest_hash.clone(),
+            index_sha256: verified.index_sha256.clone(),
+        },
+        content: Some(content_version()),
+    };
+    validate_receipt(&saved.receipt)?;
+    let directory = root.join("RegionalMaps/receipts");
+    fs::create_dir_all(&directory)?;
+    crate::store::atomic_write(&receipt_path(root, key), &serde_json::to_vec(&saved)?)?;
+    let size = installed_size(&verified)?;
+    Ok(Some((saved, size)))
+}
+
+/// Removes superseded generations of regional packs from the shared
+/// `MapPacks` folder. A pack is removed only when all of these hold:
+/// - this regional producer made it (imported or bundled packs are never touched);
+/// - no default seed, preparation receipt or frozen `MapSelections` entry names it;
+/// - another installed pack for the same region *is* referenced (so coverage
+///   never shrinks: only an older duplicate goes);
+/// - nothing holds a lease on it (`remove_pack` refuses packs in use).
+///
+/// Any unreadable receipt, seed list or selection folder stops the cleanup,
+/// because then a reference could be missed. Frozen selections hold their own
+/// copies, so removing a pack never changes a saved run's maps. Callers hold
+/// the regional preparation lock, so no install is between pack and receipt.
+fn prune_superseded_packs(root: &Path) -> Result<Vec<String>> {
+    let packs_root = root.join("MapPacks");
+    if !packs_root.is_dir() {
+        return Ok(vec![]);
+    }
+    let mut referenced: std::collections::BTreeSet<String> =
+        super::default_maps(root)?.into_iter().collect();
+    let receipts = root.join("RegionalMaps/receipts");
+    if receipts.is_dir() {
+        for entry in fs::read_dir(&receipts)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let saved: Cached = super::read_json(&path)
+                    .with_context(|| format!("Unreadable regional receipt {}", path.display()))?;
+                referenced.insert(saved.generation.manifest_sha256);
+                referenced.insert(saved.receipt.pack_manifest_sha256);
+            }
+        }
+    }
+    let selections = root.join("MapSelections");
+    if selections.is_dir() {
+        for selection in fs::read_dir(&selections)? {
+            let selection = selection?;
+            if !selection.file_type()?.is_dir() {
+                continue;
+            }
+            for member in fs::read_dir(selection.path())? {
+                let name = member?.file_name();
+                if let Some((_, hash)) = name.to_string_lossy().split_once('-') {
+                    referenced.insert(hash.to_owned());
+                }
+            }
+        }
+    }
+    let catalog = maps::prepared_catalog(&packs_root)?;
+    let kept_regions: std::collections::BTreeSet<&str> = catalog
+        .iter()
+        .filter(|p| referenced.contains(&p.manifest_hash))
+        .map(|p| p.manifest.pack_id.as_str())
+        .collect();
+    let mut removed = vec![];
+    for pack in &catalog {
+        if pack.manifest.producer == adapter::PRODUCER
+            && !referenced.contains(&pack.manifest_hash)
+            && kept_regions.contains(pack.manifest.pack_id.as_str())
+            && maps::remove_pack(&packs_root, &pack.manifest_hash).is_ok()
+        {
+            removed.push(pack.manifest_hash.clone());
+        }
+    }
+    Ok(removed)
 }
 
 fn prepare_one(
@@ -736,6 +940,7 @@ fn prepare_one(
             manifest_sha256: pack.manifest_hash,
             index_sha256: pack.index_sha256,
         },
+        content: Some(content_version()),
     };
     crate::store::atomic_write(
         &directory.join("receipts").join(format!("{key}.json")),
@@ -863,6 +1068,8 @@ fn run_context_with_space(
     fs::create_dir_all(&directory)?;
     super::ordinary_directory(&directory)?;
     let _lock = preparation_lock(&directory.join("preparation.lock"))?;
+    // Best effort: a cleanup problem never blocks preparation.
+    let _ = prune_superseded_packs(&base.root);
     // Reservations were charged before work. A killed process cannot refund
     // unrecorded work or turn a restart into another 600-second allowance.
     plan.active_check_ms = None;
@@ -966,7 +1173,11 @@ fn run_context_with_space(
             ),
             completed: i,
             total: plan.tasks.len(),
-            reused: plan.tasks.iter().filter(|t| t.status == "complete").count(),
+            reused: plan
+                .tasks
+                .iter()
+                .filter(|t| t.status == "complete" && t.reused)
+                .count(),
             failed: plan
                 .tasks
                 .iter()
@@ -1010,6 +1221,7 @@ fn run_context_with_space(
                 plan.tasks[i].receipt = Some(receipt.receipt);
                 plan.tasks[i].status = "complete".into();
                 plan.tasks[i].reason = None;
+                plan.tasks[i].reused = false;
             }
             Err(e) => {
                 ensure!(

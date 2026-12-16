@@ -64,14 +64,17 @@ automatically on first launch and are reused afterward. For CLI development, use
 2. Choose a sample percentage, select **Start run**, and select your Takeout ZIPs.
 3. After preparation, one **People and animals** checkpoint lets you name important
    people and pets, merge duplicate groups, and mark **This is me**. Leave other
-   groups unnamed, then select **Continue analysis**.
+   groups unnamed, then select **Continue analysis**. Continue needs exactly one
+   person marked **This is me**. Only when the face scan found no face at all
+   can you continue without one; the report then has no owner, and a new run
+   with a larger sample is the way to include you. After Continue, people and
+   pets can no longer be changed.
 4. Analysis and dossier generation then continue automatically. The dossier is
    only for the person marked **This is me**; unnamed people and animals are
    excluded. Names select important connections, without asserting a relationship
-   or pet ownership. If nobody is marked, the dossier waits for that selection.
-   Open **View report**
-   to explore findings and sources. **Load newer report** adopts later saved findings;
-   later corrections, document assignments and source exclusions remain optional.
+   or pet ownership. Open **View report** to explore findings and sources. An open
+   report window switches to the latest saved report by itself, once any open
+   detail sheet closes. The report itself is read-only.
 
 The time display starts with a labeled estimate for known image analysis and
 updates from current-run timings. Archive preparation, your feedback time and
@@ -82,7 +85,10 @@ coverage are included in the app. After import, new runs prepare additional publ
 map regions within saved download, storage and time limits, before image analysis.
 Existing runs retain their saved model and resource selections. Each spatially resolved location has
 its own automatically framed local map when regional coverage is available.
-Rendering and place lookup remain offline. English labels are used.
+Rendering and place lookup remain offline. English labels are used. Downloading
+map regions does reveal roughly where your photos were taken: the requests name
+the public map areas around them (up to 24 areas per run, busiest first), never
+photos, coordinates or names.
 See [regional map preparation](docs/regional-map-preparation.md) for source pins,
 coverage and resource limits. Missing coverage leaves the location and sources readable.
 
@@ -99,9 +105,11 @@ explicitly stopped run waits until you resume it. Runs are stored under
 `~/Library/Application Support/LibraryAtlas/Runs`.
 
 Keep the previous app until its paused runs are finished: saved runs pin the
-model and worker versions used to create them.
-Earlier mandatory-review runs retain their saved workflow. Published reports stay
-readable when original archives, models or the old analysis provider are unavailable.
+model and worker versions used to create them. Another version shows such a run,
+including its people review, as unable to continue; reopening it with the
+matching version continues it. A report made by another app
+version is not rebuilt or opened; the report window asks you to start a new run.
+Reports stay readable when original archives or models are unavailable.
 
 ## Development
 

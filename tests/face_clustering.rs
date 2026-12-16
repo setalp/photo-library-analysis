@@ -276,3 +276,50 @@ fn poor_faces_do_not_bridge_groups_on_regrouping_and_several_can_join_one_group(
     // Clear faces still merge as before.
     assert_eq!(face_clustering::plan(&[joined, person("E", 20.0)]).len(), 1);
 }
+
+#[test]
+fn merging_a_named_group_into_an_unnamed_one_keeps_the_name() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    let initial = scouting::people(&store).unwrap();
+    let group = |asset: &str| {
+        initial
+            .iter()
+            .find(|p| p.faces[0].asset == asset)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (a, b, c, d) = (group("A"), group("B"), group("C"), group("D"));
+    scouting::feedback(&store, "name", json!({"person":b,"label":"Alex Morgan"})).unwrap();
+    // The name field is left blank while merging the named group in.
+    scouting::feedback(
+        &store,
+        "review_person",
+        json!({"keep":a,"remove":[b],"label":"","owner":false}),
+    )
+    .unwrap();
+    let merged = scouting::people(&store).unwrap();
+    assert_eq!(
+        merged.iter().find(|p| p.id == a).unwrap().label.as_deref(),
+        Some("Alex Morgan")
+    );
+    // Two different names merged with a blank field stay unnamed: no guess.
+    scouting::feedback(&store, "name", json!({"person":c,"label":"Sam Morgan"})).unwrap();
+    scouting::feedback(&store, "name", json!({"person":d,"label":"Jamie Morgan"})).unwrap();
+    scouting::feedback(&store, "name", json!({"person":a,"label":""})).unwrap();
+    scouting::feedback(
+        &store,
+        "review_person",
+        json!({"keep":a,"remove":[c,d],"label":"","owner":false}),
+    )
+    .unwrap();
+    let label = scouting::people(&store)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == a)
+        .unwrap()
+        .label;
+    assert!(label.as_deref().is_none_or(str::is_empty), "{label:?}");
+}

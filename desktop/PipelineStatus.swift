@@ -43,10 +43,19 @@ enum RunState: String, Codable, Sendable {
 struct PipelineStatus: Decodable, Sendable {
     let available: Bool
     let identityReviewReady: Bool?
+    /// The face scan read the sampled photos (some may be unreadable) and
+    /// found no face at all, hidden or not: the only case the engine
+    /// continues without anyone marked “This is me”.
+    let noFacesFound: Bool?
     let resumable: Bool?
+    /// The workers or model the app would resume with differ from the
+    /// run's pins: the run cannot continue and its review is closed.
+    let pinsChanged: Bool?
     let remainingEstimateSeconds: Double?
     let remainingEstimateKind: String?
     let estimateBasis: String?
+    let machineSlowed: Bool?
+    let unobservedPhotos: Int?
     let plan: Plan?
 
     struct Plan: Decodable, Sendable {
@@ -55,5 +64,7 @@ struct PipelineStatus: Decodable, Sendable {
         let stage: PipelineStage
         let percent: Double
         let completed: [PipelineStage]
+        /// Why the run stopped, in words the app shows as they are.
+        let error: String?
     }
 }

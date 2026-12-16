@@ -63,6 +63,18 @@ fn supported_fields_route_without_unrelated_whitelist_headers() {
         "document_structure"
     );
     assert!(document_policy::route("Example University").eligible);
+    // Phone screenshots that only mention a family or event word stay out;
+    // one showing a labelled field still routes.
+    for text in [
+        "9:48\n20\nr/example\nMy brother loves this app",
+        "10:56\nfiction_user 10h\nHappy Birthday\nSend Message",
+        "7:02 pm\nSet up security questions\nIn what city were you born?",
+    ] {
+        let route = document_policy::route(text);
+        assert!(!route.eligible, "{text}");
+        assert_eq!(route.reason, "screenshot_without_fields");
+    }
+    assert!(document_policy::route("9:41\nProfile\nDate of birth: 01/02/1990").eligible);
     assert!(!document_policy::supports(
         "education",
         "Example University"

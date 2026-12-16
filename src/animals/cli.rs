@@ -150,7 +150,6 @@ pub fn run_configured(store: &Store, native_worker: &Path) -> Result<RunStatus> 
 pub fn run_configured_for_dossier(store: &Store, native_worker: &Path) -> Result<RunStatus> {
     let guard = provider::DossierGuard::capture(store)?;
     let mut index = crate::prediction::index::build(store)?;
-    crate::prediction::review::apply_bindings(store, &mut index)?;
     crate::prediction::scope::configure(store, &mut index, &[])?;
     let selected = crate::prediction::scope::named_animal_observation_ids(store, &index)?;
     if selected.is_empty() {

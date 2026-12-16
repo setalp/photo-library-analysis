@@ -38,7 +38,8 @@ fn fixture_with_animals(root: &Path, count: usize) -> Store {
     store
         .set(
             "fresh_pipeline",
-            &json!({"version":library_atlas::workflow::pipeline::RUN_VERSION}).to_string(),
+            // A run waiting at the review, where pets can be named and merged.
+            &json!({"version":library_atlas::workflow::pipeline::RUN_VERSION,"archives":[],"percent":2.0,"native_digest":"","inference_digest":"","model_digest":"","requested_max_seconds":null,"visual_max_seconds":null,"forecast":{},"stage":"face_review","state":"awaiting_face_review","started_ms":0,"updated_ms":0,"completed":[],"outcomes":{},"error":null,"recoveries":[]}).to_string(),
         )
         .unwrap();
     for asset in inventory.assets {
@@ -175,53 +176,14 @@ fn saved_state(store: &Store) -> Value {
     serde_json::from_str(&store.get("animal-review-state-1").unwrap().unwrap()).unwrap()
 }
 
-fn dossier_name(
-    store: &Store,
-    subject: library_atlas::prediction::SubjectRef,
-    label: &str,
-) -> library_atlas::prediction::review::Event {
-    use library_atlas::prediction::review::{self, Edit, Event, Request};
-    let mut rows = review::history(store).unwrap();
-    let seq = rows.len() + 1;
-    let event = Event {
-        seq,
-        id: format!("fictional-dossier-name-{seq}"),
-        request: Request {
-            schema_version: review::VERSION.into(),
-            publication_id: "fictional-publication".into(),
-            prediction_id: None,
-            basis_hash: "fictional".into(),
-            edit_revision: "fictional".into(),
-            edit: Edit::Rename {
-                entity: subject.id.clone(),
-                label: label.into(),
-            },
-        },
-        bindings: vec![subject],
-        previous_exclusion: None,
-        undo_target: None,
-        confirmed: None,
-    };
-    rows.push(event.clone());
-    store
-        .set(
-            "dossier-review-history-v1",
-            &serde_json::to_string(&rows).unwrap(),
-        )
-        .unwrap();
-    event
-}
-
 fn display_name(store: &Store, id: &str) -> String {
     let mut index = library_atlas::prediction::index::build(store).unwrap();
     library_atlas::prediction::animal_domain::augment(store, &mut index).unwrap();
-    library_atlas::prediction::review::apply_display_names(store, &mut index).unwrap();
     index.entities[id].display_label.clone()
 }
 
 #[test]
-fn dossier_names_people_names_clear_undo_and_reopen_have_exact_event_precedence() {
-    use library_atlas::prediction::{SubjectKind, SubjectRef, review};
+fn people_names_clear_undo_and_reopen_keep_their_order() {
     let temp = tempfile::tempdir().unwrap();
     let store = fixture(temp.path());
     frozen_subset(&store, 0);
@@ -229,171 +191,53 @@ fn dossier_names_people_names_clear_undo_and_reopen_have_exact_event_precedence(
     reveal_late(&store);
     let initial = feedback::review(&store).unwrap();
     let id = initial.groups[0].members.first().unwrap().clone();
-    let detections = animals::detections(&store).unwrap();
-    let detection = detections.iter().find(|d| d.id == id).unwrap();
-    let subject = SubjectRef {
-        kind: SubjectKind::Animal,
-        id: id.clone(),
-        generation: detection.generation.clone(),
-        membership_revision: None,
+    let target = |review: &feedback::Review| {
+        review
+            .groups
+            .iter()
+            .position(|g| g.members.contains(&id))
+            .unwrap()
     };
     let default = display_name(&store, &id);
-    let old = dossier_name(&store, subject.clone(), "Dossier name");
-    let mut wrong_subject = subject.clone();
-    wrong_subject.generation = "another-detector".into();
-    let wrong = dossier_name(&store, wrong_subject, "Wrong generation");
-    let from_dossier = feedback::review(&store).unwrap();
-    let target = from_dossier
-        .groups
-        .iter()
-        .position(|g| g.members.contains(&id))
-        .unwrap();
-    assert_eq!(
-        from_dossier.groups[target].label.as_deref(),
-        Some("Dossier name")
-    );
     assert_eq!(saved_state(&store), frozen); // Reading a name is not an edit.
-    assert!(feedback::apply(&store, &edit(&initial, 0, vec![], Some("Stale"))).is_err());
     let named = feedback::apply(
         &store,
-        &edit(&from_dossier, target, vec![], Some("People name")),
+        &edit(&initial, target(&initial), vec![], Some("Rex")),
     )
     .unwrap();
-    assert_eq!(display_name(&store, &id), "People name");
-    let superseded = feedback::superseded_dossier_names(&store).unwrap();
-    assert!(superseded.contains(&old.id));
-    assert!(!superseded.contains(&wrong.id));
-    let other = detections.iter().find(|d| d.id != id).unwrap();
-    dossier_name(
-        &store,
-        SubjectRef {
-            kind: SubjectKind::Animal,
-            id: other.id.clone(),
-            generation: other.generation.clone(),
-            membership_revision: None,
-        },
-        "Unrelated name",
-    );
-    assert_eq!(display_name(&store, &id), "People name");
-    assert_eq!(display_name(&store, &other.id), "Unrelated name");
-    let current = feedback::review(&store).unwrap();
-    let revision = current.revision.clone();
-    drop(store);
-    let store = Store::open(&temp.path().join("run")).unwrap();
-    assert_eq!(feedback::review(&store).unwrap().revision, revision);
-    assert_eq!(display_name(&store, &id), "People name");
-    let latest = dossier_name(&store, subject, "New dossier name");
+    assert_eq!(display_name(&store, &id), "Rex");
     assert!(
         feedback::apply(
             &store,
-            &edit(&current, target, vec![], Some("Concurrent stale"))
+            &edit(&initial, target(&initial), vec![], Some("Stale"))
         )
         .is_err()
     );
-    let current = feedback::review(&store).unwrap();
-    let target = current
-        .groups
-        .iter()
-        .position(|g| g.members.contains(&id))
-        .unwrap();
-    assert_eq!(
-        current.groups[target].label.as_deref(),
-        Some("New dossier name")
-    );
-    assert_eq!(display_name(&store, &id), "New dossier name");
-    let cleared = feedback::apply(&store, &edit(&current, target, vec![], Some(""))).unwrap();
-    assert!(
-        cleared
-            .groups
-            .iter()
-            .find(|g| g.members.contains(&id))
-            .unwrap()
-            .label
-            .is_none()
-    );
+    let revision = named.revision.clone();
+    drop(store);
+    let store = Store::open(&temp.path().join("run")).unwrap();
+    assert_eq!(feedback::review(&store).unwrap().revision, revision);
+    assert_eq!(display_name(&store, &id), "Rex");
+    let cleared = feedback::apply(&store, &edit(&named, target(&named), vec![], Some(""))).unwrap();
+    assert!(cleared.groups[target(&cleared)].label.is_none());
     assert_eq!(display_name(&store, &id), default);
-    let undo_clear = feedback::apply(
+    let restored = feedback::apply(
         &store,
         &Feedback::Undo {
             expected_revision: cleared.revision,
         },
     )
     .unwrap();
-    assert_eq!(display_name(&store, &id), "New dossier name");
-    let mut history = review::history(&store).unwrap();
-    let mut undo = latest.clone();
-    undo.seq = history.len() + 1;
-    undo.id = "fictional-undo-latest-name".into();
-    undo.request.edit = review::Edit::Undo;
-    undo.bindings.clear();
-    undo.undo_target = Some(latest.seq);
-    history.push(undo);
-    store
-        .set(
-            "dossier-review-history-v1",
-            &serde_json::to_string(&history).unwrap(),
-        )
-        .unwrap();
-    assert_eq!(display_name(&store, &id), "People name");
-    assert!(
-        feedback::apply(
-            &store,
-            &Feedback::Undo {
-                expected_revision: undo_clear.revision
-            }
-        )
-        .is_err()
-    );
-    let current = feedback::review(&store).unwrap();
+    assert_eq!(display_name(&store, &id), "Rex");
     feedback::apply(
         &store,
         &Feedback::Undo {
-            expected_revision: current.revision,
+            expected_revision: restored.revision,
         },
     )
     .unwrap();
-    assert_eq!(display_name(&store, &id), "Dossier name");
+    assert_eq!(display_name(&store, &id), default);
     assert_eq!(saved_state(&store)["groups"], frozen["groups"]);
-    assert!(
-        feedback::superseded_dossier_names(&store)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        named
-            .groups
-            .iter()
-            .any(|g| g.label.as_deref() == Some("People name"))
-    );
-}
-
-#[test]
-fn late_model_group_names_require_the_same_semantic_animal_identity() {
-    use library_atlas::prediction::{SubjectKind, SubjectRef};
-    let temp = tempfile::tempdir().unwrap();
-    let store = fixture(temp.path());
-    frozen_subset(&store, 1);
-    reveal_late(&store);
-    let model = cached_membership(&store, "fixture-generation", true);
-    let group = &model.groups[0];
-    let subject = SubjectRef {
-        kind: SubjectKind::Animal,
-        id: group.id.clone(),
-        generation: group.generation.clone(),
-        membership_revision: Some(group.membership_revision.clone()),
-    };
-    dossier_name(&store, subject, "Cached model name");
-    let view = feedback::review(&store).unwrap();
-    assert!(
-        view.groups
-            .iter()
-            .all(|g| g.label.as_deref() == Some("Cached model name"))
-    );
-    assert_eq!(
-        view.groups.iter().map(|g| g.members.len()).sum::<usize>(),
-        3
-    );
-    assert_eq!(saved_state(&store)["groups"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -652,8 +496,7 @@ fn mixed_late_merge_preserves_temporarily_excluded_existing_members() {
         .into_iter()
         .find(|d| old_members.contains(&d.id))
         .unwrap();
-    library_atlas::evidence::exclude(&store, &hidden.source_id, true, "fictional exclusion")
-        .unwrap();
+    support::exclude(&store, &hidden.source_id, true);
     reveal_late(&store);
     let current = feedback::review(&store).unwrap();
     let keep = current
@@ -677,8 +520,7 @@ fn mixed_late_merge_preserves_temporarily_excluded_existing_members() {
         serde_json::from_value(saved_state(&store)["groups"][0]["members"].clone()).unwrap();
     assert!(old_members.is_subset(&persisted));
     assert_eq!(persisted.len(), 3);
-    library_atlas::evidence::exclude(&store, &hidden.source_id, false, "restore fictional source")
-        .unwrap();
+    support::exclude(&store, &hidden.source_id, false);
     assert_eq!(feedback::review(&store).unwrap().groups[0].members.len(), 3);
 }
 
@@ -1182,6 +1024,16 @@ for line in sys.stdin:
     let mut saved: Value =
         serde_json::from_str(&store.get("animal-review-state-1").unwrap().unwrap()).unwrap();
     assert_eq!(saved["grouping"]["version"], "animal-preview-candidates-2");
+    // Strong-match hints are derived when reading the review; the saved
+    // preview keeps its shape, so older saved previews stay readable.
+    assert!(!saved.to_string().contains("\"hint\""));
+    assert!(
+        initial
+            .groups
+            .iter()
+            .flat_map(|g| &g.suggested_groups)
+            .all(|s| s.cosine > 0. || s.hint.is_none())
+    );
     saved["ready"] = json!(false);
     store
         .set("animal-review-state-1", &saved.to_string())
@@ -1278,4 +1130,36 @@ fn large_review_keeps_all_groups_and_fetches_omitted_thumbnails_on_demand() {
     )
     .unwrap();
     assert_eq!(images["thumbnails"][0], thumbnail);
+}
+
+#[test]
+fn naming_a_group_of_sightings_without_merging_gives_one_card() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = fixture(temp.path());
+    configure(&store, temp.path());
+    let worker = temp.path().join("worker.py");
+    executable(
+        &worker,
+        r#"#!/usr/bin/python3
+import json,sys
+print(json.dumps({'ready':'atlas-native-v4'}),flush=True)
+for line in sys.stdin:
+ r=json.loads(line)
+ print(json.dumps({'status':'complete','schema_version':'animal-embedding-coreml-1','generation':r['animal_generation'],'source_hash':r['source_hash'],'orientation_policy':'exif-once','embeddings':[dict(r['regions'][0],vector=[1,0])]}),flush=True)
+"#,
+    );
+    feedback::prepare(&store, &worker, 90).unwrap();
+    let review = feedback::review(&store).unwrap();
+    assert_eq!(review.groups.len(), 1);
+    assert_eq!(review.groups[0].members.len(), 3);
+    feedback::apply(&store, &edit(&review, 0, vec![], Some("Rex"))).unwrap();
+    let mut index = library_atlas::prediction::index::build(&store).unwrap();
+    let projection = library_atlas::prediction::animal_domain::augment(&store, &mut index).unwrap();
+    let named: Vec<_> = projection
+        .cards
+        .iter()
+        .filter(|c| c.display_label == "Rex")
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", projection.cards.len());
+    assert_eq!(named[0].occurrences.len(), 3);
 }

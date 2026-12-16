@@ -36,6 +36,7 @@ struct AtlasView: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var sample = 1
     @State private var showingRunOptions = false
+    @State private var confirmingOwnerless = false
 
     init(model: AtlasModel) {
         self.model = model
@@ -44,7 +45,11 @@ struct AtlasView: View {
         self.animals = model.animalReview
     }
 
-    private var reviewing: Bool { model.pilotState == .awaitingFaceReview }
+    /// A run blocked by changed workers or model shows why instead of a
+    /// review whose Continue could never succeed.
+    private var reviewing: Bool {
+        model.pilotState == .awaitingFaceReview && model.pipelineBlockedReason == nil
+    }
     private var needsResume: Bool {
         model.hasFreshPipeline && !model.working && !reviewing && !model.pilotFinished
     }
@@ -104,6 +109,9 @@ struct AtlasView: View {
                 phaseFraction: model.pilotPhaseFraction,
                 eta: model.overallETA,
                 etaKind: model.etaKind, etaBasis: model.etaBasis,
+                machineSlowed: model.machineSlowed,
+                powerNotice: model.powerNotice,
+                unobservedPhotos: model.unobservedPhotos,
                 combinedFeedback: model.hasCombinedFeedback,
                 regionalPreparation: model.runVersion == "atlas-feedback-dossier-4"
             )
@@ -156,7 +164,10 @@ struct AtlasView: View {
         if model.pilotFinished {
             return model.publishedReport == nil ? "Analysis finished" : "Your report is ready"
         }
-        if needsResume { return "Analysis paused" }
+        if needsResume {
+            return model.pipelineBlockedReason == nil
+                ? "Analysis paused" : "This run can’t continue"
+        }
         if model.hasFreshPipeline || model.busy { return "Analyzing your library" }
         if model.modelDirectory == nil || !assets.ready { return "Getting ready…" }
         return "Analyze your photo library"
@@ -172,6 +183,7 @@ struct AtlasView: View {
         if model.pilotFinished && model.publishedReport == nil {
             return "Atlas couldn’t publish a report for this run."
         }
+        if needsResume, let reason = model.pipelineBlockedReason { return reason }
         if model.hasFreshPipeline && !model.pilotFinished {
             return "\(model.percent)% sample · Analysis on this Mac"
         }
@@ -197,10 +209,18 @@ struct AtlasView: View {
                     ) { openWindow(id: "face-feedback") }
                     .buttonStyle(.borderedProminent)
                     Button(model.hasCombinedFeedback ? "Continue analysis" : "Feedback completed") {
-                        if model.finishFaceReview() { dismissWindow(id: "face-feedback") }
+                        if model.continuesWithoutOwner {
+                            confirmingOwnerless = true
+                        } else if model.finishFaceReview() {
+                            dismissWindow(id: "face-feedback")
+                        }
                     }
                     .buttonStyle(.bordered)
                     .disabled(!model.canFinishFaceReview)
+                    .modifier(
+                        OwnerlessContinueConfirmation(
+                            model: model, isPresented: $confirmingOwnerless
+                        ) { dismissWindow(id: "face-feedback") })
                 }
                 .controlSize(.large)
                 .disabled(model.working)
@@ -208,7 +228,20 @@ struct AtlasView: View {
                     Text("Save or discard the open editor before continuing analysis.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if model.error != nil && !model.working { newRunButton }
+                if model.continuesWithoutOwner {
+                    Text(
+                        "No faces were found in the sampled photos that could be read, so the report will have no owner. To get a dossier about you, start a new run with a larger sample."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                } else if !model.ownerChosen {
+                    Text(
+                        "Mark one person as ‘This is me’ to continue. The report is about you. Not in these photos? Start a new run with a larger sample."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+                // Always offered here: someone not among the faces found
+                // has no one to mark and needs another way forward.
+                if !model.working { newRunButton }
             } else if model.pilotFinished {
                 VStack(spacing: 12) {
                     if let report = model.publishedReport {
@@ -222,10 +255,12 @@ struct AtlasView: View {
                 .disabled(model.working)
             } else if needsResume {
                 VStack(spacing: 12) {
-                    Button("Resume run", action: model.resumePilot)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(model.modelDirectory == nil)
+                    if model.pipelineBlockedReason == nil {
+                        Button("Resume run", action: model.resumePilot)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .disabled(model.modelDirectory == nil)
+                    }
                     newRunButton
                 }
             } else if !model.hasFreshPipeline && !model.working && model.modelDirectory != nil
@@ -316,6 +351,9 @@ private struct PilotProgressBar: View {
     let eta: Double?
     let etaKind: String?
     let etaBasis: String?
+    let machineSlowed: Bool
+    var powerNotice: String? = nil
+    let unobservedPhotos: Int
     let combinedFeedback: Bool
     let regionalPreparation: Bool
 
@@ -328,6 +366,24 @@ private struct PilotProgressBar: View {
                     Spacer()
                     Text(timeLabel).font(.callout).foregroundStyle(.secondary).monospacedDigit()
                         .help(etaBasis ?? "Time estimates improve as analysis progresses.")
+                }
+                if machineSlowed && running {
+                    Label(
+                        "This Mac has slowed down, probably from heat. Analysis continues; a cooler spot or a stand helps.",
+                        systemImage: "thermometer.high"
+                    )
+                    .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let powerNotice {
+                    Label(powerNotice, systemImage: "powerplug")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if unobservedPhotos > 0 && phase == .finished {
+                    Label(
+                        "\(unobservedPhotos) selected photos could not be analysed. The report uses the rest.",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .font(.footnote).foregroundStyle(.secondary)
                 }
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(
@@ -416,7 +472,33 @@ enum PilotTimeLabel {
             .units(allowed: [.hours, .minutes], width: .abbreviated, maximumUnitCount: 2))
         if kind == "initial_images" { return "Initial image estimate: about \(duration)" }
         if kind == "measured_images" { return "Images: about \(duration) remaining" }
+        if kind == "scan_and_images" { return "Scanning photos: about \(duration) remaining" }
+        if kind == "report" { return "Writing the report: at most about \(duration) remaining" }
         return "About \(duration) remaining"
+    }
+}
+
+/// A completed face scan that found no face leaves no one to mark as
+/// “This is me”: Continue then makes a report with no owner, and people
+/// can’t be changed afterwards, so the app asks first.
+struct OwnerlessContinueConfirmation: ViewModifier {
+    let model: AtlasModel
+    @Binding var isPresented: Bool
+    let onContinue: () -> Void
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Continue without an owner?", isPresented: $isPresented
+        ) {
+            Button("Continue without an owner") {
+                if model.finishFaceReview() { onContinue() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "No faces were found in the photos sampled, so no one can be marked as ‘This is me’ and the report will have no owner. To get a dossier about you, start a new run with a larger sample instead."
+            )
+        }
     }
 }
 

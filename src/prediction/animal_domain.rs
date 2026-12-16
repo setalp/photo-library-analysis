@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: &str = "animal-dossier-4";
+/// Library-pattern pet guesses. A separate policy keeps `refresh_wording`,
+/// which words photo-model associations, from rewording them.
+pub const PET_GUESS: &str = "animal-pet-guess-1";
+/// A sighting this close to the owner's home of that period is "at home".
+const HOME_RADIUS_KM: f64 = 0.5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +192,9 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<AnimalProject
         }
     }
     apply_display_feedback(store, &mut result, index)?;
+    let named: BTreeSet<String> = observation_labels.into_keys().collect();
+    let guesses = possible_pets(index, &result.cards, &named)?;
+    result.predictions.extend(guesses);
     if store.get("candidates")?.is_some() {
         let coverage = animals::coverage(store)?;
         let complete = coverage["required"].as_u64() == coverage["successful"].as_u64();
@@ -1322,4 +1330,447 @@ pub fn refresh_wording(index: &EvidenceIndex, predictions: &mut [Prediction]) ->
         prediction.revision = prediction.analytical_revision()?;
     }
     Ok(())
+}
+
+/// What the owner's library shows about each animal: when, where and with
+/// whom it is photographed. Works from detections, reviewed groups and photo
+/// metadata alone, so pets photographed on their own (the usual case) and
+/// animals never sent to the photo model still get a guess.
+pub(crate) fn pet_basis(
+    index: &EvidenceIndex,
+    card: &AnimalCard,
+    bases: &[super::routine::Base],
+    units: &crate::evidence_units::EvidenceUnits,
+    named: &BTreeSet<String>,
+) -> household::PetBasis {
+    let owner = index.scope.as_ref().and_then(|s| s.owner.as_ref());
+    let empty = BTreeSet::new();
+    let owner_photos = owner
+        .and_then(|o| index.appearances.get(&o.id))
+        .unwrap_or(&empty);
+    let mut basis = household::PetBasis {
+        named_by_user: card
+            .occurrences
+            .iter()
+            .any(|o| named.contains(&o.observation_id)),
+        ..household::PetBasis::default()
+    };
+    for occurrence in &card.occurrences {
+        let Some(asset) = index.sources.get(&occurrence.source_id) else {
+            continue;
+        };
+        if asset.date_conflict {
+            continue;
+        }
+        let Some(day) = asset.capture_day.clone() else {
+            continue;
+        };
+        basis.days.insert(day.clone());
+        if owner_photos.contains(&asset.id) {
+            basis.owner_days.insert(day.clone());
+        }
+        for (person, photos) in &index.appearances {
+            if owner.is_some_and(|o| &o.id == person) || !photos.contains(&asset.id) {
+                continue;
+            }
+            if index
+                .entities
+                .get(person)
+                .is_some_and(|e| super::scope::eligible(index, &e.subject))
+            {
+                basis
+                    .people_days
+                    .entry(person.clone())
+                    .or_default()
+                    .insert(day.clone());
+            }
+        }
+        let Some(point) = asset.gps.filter(|_| !asset.gps_conflict) else {
+            continue;
+        };
+        // Located and not at the home is away from home, also when it is in
+        // the home's town (a friend's house across town); without a known
+        // home the photo says nothing either way. Only beyond the local area
+        // is it far away (a trip, not a walk in a nearby park).
+        let homes = super::routine::homes_on(bases, &day);
+        let distance = homes
+            .iter()
+            .map(|home| crate::geography::distance_km(home.anchor, point))
+            .min_by(f64::total_cmp);
+        let Some(distance) = distance else {
+            continue;
+        };
+        if distance <= HOME_RADIUS_KM {
+            basis.home_days.insert(day);
+        } else {
+            basis.away_days.insert(day.clone());
+            if distance <= super::routine::LOCAL_KM {
+                continue;
+            }
+            basis.far_days.insert(day.clone());
+            if let Some(place) = units
+                .source_units
+                .get(&asset.id)
+                .and_then(|u| u.place_id.clone())
+            {
+                basis.away_place_days.entry(place).or_default().insert(day);
+            }
+        }
+    }
+    basis
+}
+
+/// "Never at your home" only when most of the pet's days are located;
+/// without locations the library cannot tell where it was.
+fn other_person_note(label: &str, days: usize, located: bool) -> String {
+    if located {
+        format!(
+            "with {label} on {}, never at your home",
+            plural(days, "day")
+        )
+    } else {
+        format!(
+            "mostly photographed with {label}, on {}",
+            plural(days, "day")
+        )
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Relationship-style "possible pet" rows: a guess with its basis, never a
+/// fact. One row per animal; several pets each get their own.
+pub fn possible_pets(
+    index: &mut EvidenceIndex,
+    cards: &[AnimalCard],
+    named: &BTreeSet<String>,
+) -> Result<Vec<Prediction>> {
+    let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.clone()) else {
+        return Ok(Vec::new());
+    };
+    let inventory = crate::model::Inventory {
+        format: crate::model::FORMAT.into(),
+        run_id: String::new(),
+        snapshot: String::new(),
+        complete: true,
+        coverage: Default::default(),
+        assets: index.sources.values().cloned().collect(),
+        issues: vec![],
+    };
+    let units = crate::evidence_units::build(&inventory);
+    let bases = super::routine::bases(&index.sources, &units);
+    let mut out = Vec::new();
+    for card in cards {
+        if !scope::allows_subjects(index, "animals", &[card.subject.clone(), owner.clone()]) {
+            continue;
+        }
+        let basis = pet_basis(index, card, &bases, &units, named);
+        let Some(guess) = household::guess_pet(&basis) else {
+            continue;
+        };
+        if let Some(prediction) = pet_prediction(index, card, &owner, &basis, &guess)? {
+            out.push(prediction);
+        }
+    }
+    Ok(out)
+}
+
+fn pet_prediction(
+    index: &mut EvidenceIndex,
+    card: &AnimalCard,
+    owner: &SubjectRef,
+    basis: &household::PetBasis,
+    guess: &household::PetGuess,
+) -> Result<Option<Prediction>> {
+    use household::PetGuess;
+    let animal = &card.subject;
+    let span = basis.span_days().max(0) as usize;
+    // Photo and day counts are added by publication; this states the rest.
+    let mut notes = Vec::new();
+    if !basis.home_days.is_empty() {
+        notes.push(format!(
+            "at your home on {}",
+            plural(basis.home_days.len(), "day")
+        ));
+    }
+    if !basis.owner_days.is_empty() {
+        notes.push(format!(
+            "in photos with you on {}",
+            plural(basis.owner_days.len(), "day")
+        ));
+    }
+    if basis.named_by_user {
+        notes.push("named by you".into());
+    }
+    let said = |notes: &[String], end: &str| {
+        let text = notes.join(", ");
+        let mut chars = text.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}. {end}", first.to_uppercase(), chars.as_str()),
+            None => end.to_string(),
+        }
+    };
+    let (other, predicate, status, wording, reason) = match guess {
+        PetGuess::Owner { likely } => (
+            owner.clone(),
+            Predicate::HouseholdAnimal,
+            "household_pet",
+            if *likely {
+                "Probably your pet"
+            } else {
+                "Possibly your pet"
+            }
+            .to_string(),
+            if basis.home_days.is_empty() && basis.owner_days.is_empty() {
+                // Say what the guess rests on: nothing but recurrence, or a
+                // place near home, or places and people other than yours.
+                let ground = if basis.away_days.is_empty() && basis.people_days.is_empty() {
+                    "in your own photos, with no location or people to go by"
+                } else if basis.far_days.is_empty() && basis.people_days.is_empty() {
+                    "near your home but not at it"
+                } else {
+                    "but never at your home or with you"
+                };
+                said(
+                    &notes,
+                    &format!(
+                        "Seen again and again over {} {ground}. Treat this as a rough guess.",
+                        plural(span, "day")
+                    ),
+                )
+            } else if *likely {
+                said(&notes, "A likely reading from your photos, not confirmed.")
+            } else {
+                said(&notes, "Treat this as a rough guess.")
+            },
+        ),
+        PetGuess::OtherPerson { person_id } => {
+            let Some(person) = index.entities.get(person_id).map(|e| e.subject.clone()) else {
+                return Ok(None);
+            };
+            let label = index.entities[person_id].display_label.clone();
+            let with = basis.people_days.get(person_id).map_or(0, BTreeSet::len);
+            notes.push(other_person_note(&label, with, basis.mostly_located()));
+            (
+                person,
+                Predicate::AnimalAssociation,
+                "other_household_pet",
+                format!("Possibly {label}'s pet"),
+                said(
+                    &notes,
+                    "Perhaps their pet rather than yours. Treat this as a rough guess.",
+                ),
+            )
+        }
+        PetGuess::RecurringAway { place_id } => {
+            let at = basis.away_place_days.get(place_id).map_or(0, BTreeSet::len);
+            notes.push(format!(
+                "mostly at one place away from your home ({at} days)"
+            ));
+            (
+                owner.clone(),
+                Predicate::AnimalAssociation,
+                "recurring_away_from_home",
+                "Recurring animal away from home".to_string(),
+                said(
+                    &notes,
+                    "Perhaps a relative's or friend's pet you visit. Treat this as a rough guess.",
+                ),
+            )
+        }
+    };
+    let subjects = if other == *owner {
+        vec![animal.clone(), owner.clone()]
+    } else {
+        vec![animal.clone(), owner.clone(), other.clone()]
+    };
+    if !scope::allows_subjects(index, "animals", &subjects) {
+        return Ok(None);
+    }
+    // The sightings behind the guess: for another person's pet, the photos
+    // with them; otherwise every dated sighting.
+    let person_photos = index
+        .appearances
+        .get(&other.id)
+        .cloned()
+        .unwrap_or_default();
+    let sources: BTreeSet<String> = card
+        .occurrences
+        .iter()
+        .map(|o| o.source_id.clone())
+        .filter(|s| {
+            index
+                .sources
+                .get(s)
+                .is_some_and(|a| !a.date_conflict && a.capture_day.is_some())
+        })
+        .filter(|s| other == *owner || person_photos.contains(s))
+        .collect();
+    let entity_links = index
+        .entities
+        .get(&animal.id)
+        .map(|e| e.source_subject_links.clone())
+        .unwrap_or_default();
+    let mut support = BTreeSet::new();
+    for source in &sources {
+        let asset = &index.sources[source];
+        let date = super::index::capture_date(asset);
+        let proofs: Vec<&EvidenceRecord> = entity_links
+            .iter()
+            .filter_map(|d| index.evidence.get(&d.id))
+            .filter(|e| e.root_sources.contains(source))
+            .collect();
+        let copies: BTreeSet<_> = proofs
+            .iter()
+            .flat_map(|e| e.copy_units.iter().cloned())
+            .collect();
+        let episodes: BTreeSet<_> = proofs
+            .iter()
+            .flat_map(|e| e.episode_units.iter().cloned())
+            .collect();
+        let dependencies = proofs
+            .iter()
+            .map(|e| Dependency {
+                id: e.id.clone(),
+                revision: e.id.clone(),
+                kind: DependencyKind::Observed,
+            })
+            .collect();
+        let id = index.insert(EvidenceRecord {
+            id: String::new(),
+            feature: EvidenceFeature::Context {
+                feature: ContextFeature::AnimalInteraction,
+                subjects: vec![animal.clone(), other.clone()],
+                polarity: Polarity::Positive,
+            },
+            producer_version: PET_GUESS.into(),
+            sources: vec![SourceRegion {
+                source_id: source.clone(),
+                region_id: None,
+                bbox: None,
+                utf8_span: None,
+            }],
+            root_sources: BTreeSet::from([source.clone()]),
+            copy_units: if copies.is_empty() {
+                BTreeSet::from([source.clone()])
+            } else {
+                copies
+            },
+            episode_units: if episodes.is_empty() {
+                BTreeSet::from([format!("source-episode-{source}")])
+            } else {
+                episodes
+            },
+            dependencies,
+            binding: BindingReliability::ProposedMultisignal,
+            transcription: TranscriptionQuality::NotApplicable,
+            observed: Period {
+                start: date.clone(),
+                end: date,
+            },
+        })?;
+        support.insert(id);
+    }
+    if support.is_empty() {
+        return Ok(None);
+    }
+    let first = sources
+        .iter()
+        .filter_map(|s| index.sources.get(s))
+        .min_by(|a, b| a.capture_day.cmp(&b.capture_day))
+        .and_then(super::index::capture_date);
+    let last = sources
+        .iter()
+        .filter_map(|s| index.sources.get(s))
+        .max_by(|a, b| a.capture_day.cmp(&b.capture_day))
+        .and_then(super::index::capture_date);
+    let candidate = Candidate {
+        id: format!(
+            "animal-candidate-{}",
+            fingerprint(&(animal, &other, status, PET_GUESS))?
+        ),
+        predicate,
+        subject: animal.clone(),
+        object: Some(other.clone()),
+        value: CandidateValue::Association {
+            status: status.into(),
+        },
+        role_group: "animal_association".into(),
+        compatible_with: BTreeSet::new(),
+        support: support.clone(),
+        opposition: BTreeSet::new(),
+        binding: BindingReliability::ProposedMultisignal,
+        assessment: Assessment::Plausible,
+        assessment_method: PET_GUESS.into(),
+        model_preference: None,
+        assessment_reason: reason.clone(),
+        evidence_tier: 1,
+        net_independent_support: 0,
+        leading: false,
+    };
+    let mut result = Prediction {
+        id: String::new(),
+        revision: String::new(),
+        domain: "animals".into(),
+        semantic_slot: "possible_pet".into(),
+        subjects,
+        period: PeriodSegment {
+            id: format!(
+                "animal-pet-period-{}",
+                fingerprint(&(animal, &other, &sources))?
+            ),
+            observed: Period {
+                start: first,
+                end: last,
+            },
+            effective: Period::default(),
+            evidence_ids: support,
+            source_ids: sources.clone(),
+            predecessors: BTreeSet::new(),
+        },
+        candidates: vec![candidate],
+        derivation: Derivation {
+            input_hash: fingerprint(&(&sources, status, &reason, PET_GUESS))?,
+            dependencies: BTreeSet::from([Dependency {
+                id: animal.id.clone(),
+                revision: animal.membership_revision.clone().unwrap_or_default(),
+                kind: DependencyKind::Membership,
+            }]),
+            policy_version: PET_GUESS.into(),
+            model_version: animal.generation.clone(),
+            prompt_version: "none".into(),
+        },
+        wording: wording.clone(),
+        detail: reason,
+        source_examples: relationships::diverse_examples(&index.evidence, &sources, 3),
+    };
+    super::relationships::rank(&mut result, &index.evidence)?;
+    // A guess from the library's pattern leads on its own; the owner can
+    // reject it in review like any other finding.
+    for candidate in &mut result.candidates {
+        candidate.leading = true;
+    }
+    result.wording = wording;
+    result.id = result.semantic_id()?;
+    result.revision = result.analytical_revision()?;
+    result.validate(&index.evidence)?;
+    Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_at_your_home_is_said_only_when_most_days_are_located() {
+        assert_eq!(
+            other_person_note("Sam Morgan", 3, true),
+            "with Sam Morgan on 3 days, never at your home"
+        );
+        let unlocated = other_person_note("Sam Morgan", 3, false);
+        assert_eq!(unlocated, "mostly photographed with Sam Morgan, on 3 days");
+        assert!(!unlocated.contains("home"));
+    }
 }

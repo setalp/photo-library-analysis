@@ -9,6 +9,12 @@ import SwiftUI
     @Published var runVersion: String?
     @Published var etaKind: String?
     @Published var etaBasis: String?
+    /// Image requests now run much slower than at the start of this run.
+    @Published var machineSlowed = false
+    /// Selected photos the run finished without analysing.
+    @Published var unobservedPhotos = 0
+    /// A battery or weak-charger notice for the run screen.
+    @Published var powerNotice: String?
     var hasCombinedFeedback: Bool { runVersion == "atlas-feedback-dossier-4" }
     @Published var showingConnectedProfile = false
     @Published var showingFaceFeedback = false
@@ -20,6 +26,9 @@ import SwiftUI
             overallETA = nil
             etaKind = nil
             etaBasis = nil
+            machineSlowed = false
+            unobservedPhotos = 0
+            powerNotice = nil
             runVersion = nil
             animalToEdit = nil
             preselectedAnimalMergeGroups = []
@@ -27,6 +36,7 @@ import SwiftUI
             animalReview.clear()
             hasFreshPipeline = false
             pipelineResumable = false
+            pipelineBlockedReason = nil
             pilotState = nil
             savedReport = nil
             pilotPhase = nil
@@ -66,14 +76,29 @@ import SwiftUI
         pilotState == .awaitingFaceReview && !working && personToEdit == nil
             && animalToEdit == nil && (!hasCombinedFeedback || animalReview.ready)
             && !faceReviewPending && !reviewLockedByPreview && modelDirectory != nil
+            && ownerChosen && pipelineBlockedReason == nil
     }
+    /// The report is written about the one person marked “This is me”; the
+    /// engine refuses Continue without exactly one, unless a completed face
+    /// scan found no face at all. Hiding everyone is not the same thing.
+    var ownerChosen: Bool {
+        people.filter(\.owner).count == 1 || (noFacesFound && people.isEmpty)
+    }
+    /// Continue would make a report with no owner; the app asks first.
+    var continuesWithoutOwner: Bool { noFacesFound && people.filter(\.owner).isEmpty }
+    @Published var noFacesFound = false
     var runTask: Task<Void, Never>?
     var pendingModelAction: (() -> Void)?
     var pendingAssetAction: (() -> Void)?
     var canReview: Bool { !reviewBusy && (!busy || analysisActive) }
     @Published var faceReviewPending = false { didSet { syncReviewAvailability() } }
     @Published var reviewLockedByPreview = false { didSet { syncReviewAvailability() } }
-    var canReviewPeople: Bool { canReview && !faceReviewPending && !reviewLockedByPreview }
+    /// People and pets can be edited only while the run waits at the review;
+    /// after Continue analysis they are final.
+    var canReviewPeople: Bool {
+        pilotState == .awaitingFaceReview && canReview && !faceReviewPending
+            && !reviewLockedByPreview
+    }
     @Published var overallETA: Double?
     @Published var error: String? {
         didSet { if faceReview.error != error { faceReview.error = error } }
@@ -84,7 +109,7 @@ import SwiftUI
     var preselectedAnimalMergeGroups: Set<String> = []
     @Published var excluded = Set<String>()
     @Published var modelDirectory: URL?
-    @Published var pilotState: RunState?
+    @Published var pilotState: RunState? { didSet { syncReviewAvailability() } }
     @Published var pilotPhase: PipelineStage?
     @Published var pilotPhaseFraction = 0.0
     @Published var completedPilotPhases: Set<PipelineStage> = []
@@ -95,6 +120,9 @@ import SwiftUI
     var publishedReport: URL? { savedReport }
     @Published var hasFreshPipeline = false
     @Published var pipelineResumable = false
+    /// Why an unfinished run can never continue (for example it was started
+    /// by another app version); the person starts a new run instead.
+    @Published var pipelineBlockedReason: String?
     func syncReviewAvailability() {
         if faceReview.busy != reviewBusy { faceReview.busy = reviewBusy }
         if faceReview.allowed != canReviewPeople { faceReview.allowed = canReviewPeople }
@@ -210,7 +238,7 @@ import SwiftUI
                     showingConnectedProfile = true
                 }
                 if launchArguments.contains("--show-face-feedback")
-                    && pilotState == .awaitingFaceReview
+                    && pilotState == .awaitingFaceReview && pipelineBlockedReason == nil
                 {
                     showingFaceFeedback = true
                 }

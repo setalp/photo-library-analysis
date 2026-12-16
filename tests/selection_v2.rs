@@ -2,7 +2,7 @@ mod support;
 use support::FixtureStore;
 
 use library_atlas::{
-    evidence, evidence_units,
+    evidence_units,
     model::{Asset, Coverage, FORMAT, Inventory, Metadata, Occurrence, digest},
     profile, sampling, scouting,
     store::Store,
@@ -141,7 +141,8 @@ fn bootstrap_preserves_one_percent_reserve_and_cap_and_is_resumable_without_name
     let initial = f.plan(1.);
     assert_eq!(initial.target, 10);
     assert_eq!((initial.faces.len(), initial.ocr.len()), (10, 10));
-    assert_eq!(initial.reserve.len(), 2);
+    // A small random reserve (5%); the rest of the sample is chosen.
+    assert_eq!(initial.reserve.len(), 1);
     assert!(sampling::complete_bootstrap(&f.s).is_err());
     f.scout(&initial, true);
     assert!(
@@ -151,9 +152,11 @@ fn bootstrap_preserves_one_percent_reserve_and_cap_and_is_resumable_without_name
             .all(|p| p.label.is_none())
     );
     let expanded = sampling::complete_bootstrap(&f.s).unwrap();
-    assert_eq!(expanded["face_cap"], 20);
+    // Faces: ten times the 1% sample (100), but at least half of this small
+    // library (500). Text: 5% of the library.
+    assert_eq!(expanded["face_cap"], 500);
     let final_plan = scouting::plan(&f.s).unwrap();
-    assert_eq!((final_plan.faces.len(), final_plan.ocr.len()), (20, 20));
+    assert_eq!((final_plan.faces.len(), final_plan.ocr.len()), (500, 50));
     assert_eq!(final_plan.target, 10);
     assert_eq!(final_plan.reserve, initial.reserve);
     assert!(initial.faces.iter().all(|s| final_plan.faces.contains(s)));
@@ -210,10 +213,18 @@ fn scouting_uses_both_tranches_to_cover_new_dates_and_prioritizes_ocr_clues() {
     assert!(text.iter().all(|id| first.ocr.contains(id)));
     assert!(first.ocr.iter().any(|id| !text.contains(id)));
     f.scout(&first, false);
+    // A bootstrap saved by the previous build (same format, older version
+    // label) still completes, so a stopped run can be resumed.
+    let saved = f.s.get("native_bootstrap_plan").unwrap().unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    legacy["version"] = serde_json::json!("atlas-native-bootstrap-4");
+    f.s.set("native_bootstrap_plan", &legacy.to_string())
+        .unwrap();
     sampling::complete_bootstrap(&f.s).unwrap();
 
     let final_plan = scouting::plan(&f.s).unwrap();
-    assert_eq!((final_plan.faces.len(), final_plan.ocr.len()), (16, 16));
+    // Faces on half of this small library; text unchanged.
+    assert_eq!((final_plan.faces.len(), final_plan.ocr.len()), (97, 16));
     assert!(final_plan.faces.starts_with(&first.faces));
     assert!(final_plan.ocr.starts_with(&first.ocr));
     let sampled_dates: BTreeSet<_> = f
@@ -245,7 +256,7 @@ fn second_face_tranche_samples_distinct_moments_on_social_and_travel_dates() {
     }
     add_moment("2022-04-15", Some([40., -74.]), 0);
     f.save();
-    let first = f.plan(12.);
+    let first = f.plan(2.);
     f.scout(&first, false);
     let anchor = f
         .inv
@@ -267,7 +278,13 @@ fn second_face_tranche_samples_distinct_moments_on_social_and_travel_dates() {
     );
     sampling::complete_bootstrap(&f.s).unwrap();
     let final_plan = scouting::plan(&f.s).unwrap();
-    assert_eq!(final_plan.faces.len(), first.target * 2);
+    // Ten times the sample: within the floor and ceiling here.
+    assert_eq!(
+        final_plan.faces.len(),
+        (first.target * 10)
+            .max(first.eligible.div_ceil(2))
+            .min(first.eligible)
+    );
     assert!(final_plan.faces.starts_with(&first.faces));
     let mut moments = std::collections::BTreeMap::<_, Vec<_>>::new();
     for photo in f
@@ -291,12 +308,13 @@ fn second_face_tranche_samples_distinct_moments_on_social_and_travel_dates() {
             );
     }
     assert!(moments.len() > 70);
-    assert!(moments.values().all(|picks| picks.len() <= 4));
+    // The social and travel days are covered moment by moment: each of their
+    // four distinct moments (photos 5 or more minutes apart) is scanned.
     for day in [anchor.capture_day.as_deref().unwrap(), "2022-04-14"] {
         let mut picks = moments[day].clone();
         picks.sort_unstable();
-        assert_eq!(picks.len(), 4);
-        assert!(picks.windows(2).all(|pair| pair[1] - pair[0] >= 5));
+        picks.dedup_by(|later, earlier| *later - *earlier < 5);
+        assert_eq!(picks.len(), 4, "{day}: {:?}", moments[day]);
     }
 }
 
@@ -341,7 +359,7 @@ fn v2_freeze_omits_excluded_reserve_and_preserves_a_coherent_evidence_revision()
             first.reserve.clone()
         };
         for source in &excluded {
-            evidence::exclude(&f.s, source, true, "excluded before freeze").unwrap();
+            support::exclude(&f.s, source, true);
         }
         let sample = profile::freeze(&f.s).unwrap();
         assert_eq!(sample.selected.len(), 10 - excluded.len());
@@ -354,7 +372,7 @@ fn v2_freeze_omits_excluded_reserve_and_preserves_a_coherent_evidence_revision()
 }
 
 #[test]
-fn named_documents_are_read_beyond_the_cap_without_breaking_the_second_tranche_or_expansion() {
+fn named_documents_are_read_beyond_the_cap_and_never_sent_to_the_photo_model() {
     let mut f = Fixture::new();
     for i in 0..1000 {
         let id = f.add(
@@ -382,7 +400,7 @@ fn named_documents_are_read_beyond_the_cap_without_breaking_the_second_tranche_o
     assert!(named.iter().all(|id| initial.ocr.contains(id)));
     f.scout(&initial, true);
     let expanded = sampling::complete_bootstrap(&f.s).unwrap();
-    assert_eq!(expanded["ocr_cap"], 20);
+    assert_eq!(expanded["ocr_cap"], 50);
     let plan = scouting::plan(&f.s).unwrap();
     assert!(initial.ocr.iter().all(|id| plan.ocr.contains(id)));
     // Named documents count against one allowance across both tranches.
@@ -395,19 +413,76 @@ fn named_documents_are_read_beyond_the_cap_without_breaking_the_second_tranche_o
             json!({"ocr":[{"text":"Certificate of completion awarded to the holder"}]}),
         );
     }
+    // Documents are read by the text step from the text scan; none is sent
+    // to the photo model on top of the share.
     let sample = profile::freeze(&f.s).unwrap();
-    let documents = sample
-        .selected
-        .iter()
-        .filter(|s| s.reason == "document-always")
-        .count();
-    assert!(documents > 0 && sample.target == 10 + documents);
-    // The documents sit on top of the share, so 2% still adds ten sources.
+    assert!(
+        sample
+            .selected
+            .iter()
+            .all(|s| s.reason != "document-always")
+    );
+    assert_eq!(sample.target, 10);
     let larger = library_atlas::expansion::plan(&f.s, 2.).unwrap();
-    assert_eq!(larger.target, 20 + documents);
+    assert_eq!(larger.target, 20);
     assert_eq!(larger.allocation["added_count"], 10);
-    // The reserve follows the percentage share, not the documents, so a small
-    // step still fits beside many always-read documents.
-    assert_eq!(larger.reserve.len(), 4);
+    assert_eq!(larger.reserve.len(), 1);
     assert!(library_atlas::expansion::plan(&f.s, 1.2).is_ok());
+}
+
+#[test]
+fn second_animal_tranche_follows_up_the_dates_of_first_sightings_within_a_bound() {
+    let mut f = Fixture::new();
+    // One hundred fictional dates, eight distinct hours each.
+    for day in 0..100 {
+        let date = format!("2021-{:02}-{:02}", day / 25 + 1, day % 25 + 1);
+        for minute in 0..8 {
+            f.add(&date, None);
+            f.inv.assets.last_mut().unwrap().capture_utc = Some(format!("{date}T1{minute}:00:00Z"));
+        }
+    }
+    f.save();
+    f.s.set("fresh_pipeline",&json!({"version":library_atlas::workflow::pipeline::RUN_VERSION,"archives":[],"percent":1.0,"native_digest":"","inference_digest":"","model_digest":"","requested_max_seconds":null,"visual_max_seconds":null,"forecast":{},"stage":"freeze","state":"running","started_ms":0,"updated_ms":0,"completed":["face_review"],"outcomes":{},"error":null,"recoveries":[]}).to_string()).unwrap();
+    let first = f.plan(1.);
+    assert!(!first.animals.is_empty());
+    f.scout(&first, false);
+    let sighting = first.animals[0].clone();
+    let animal = |rows: Value| json!({"schema_version":"animal-detections-1","coordinate_space":"normalized-oriented-top-left","width":2000,"height":1500,"detector_version":"fixture-animal","animals":rows});
+    for source in &first.animals {
+        let rows = if *source == sighting {
+            json!([{"box":[0.1,0.2,0.4,0.5],"species_candidates":[{"species":"dog","score":0.9}],"detection_confidence":0.9,"scene_status":"unknown","individual_identity":"unavailable","thumbnail":""}])
+        } else {
+            json!([])
+        };
+        f.native(source, "animals", animal(rows));
+    }
+    let result = sampling::complete_bootstrap(&f.s).unwrap();
+    let plan = scouting::plan(&f.s).unwrap();
+    let face_cap = plan.faces.len();
+    assert_eq!(result["animal_cap"], face_cap + face_cap / 20);
+    assert!(plan.animals.len() <= face_cap + face_cap / 20);
+    assert_eq!(&plan.animals[..face_cap], &plan.faces[..]);
+    let day_of = |id: &String| {
+        f.inv
+            .assets
+            .iter()
+            .find(|a| &a.id == id)
+            .unwrap()
+            .capture_day
+            .clone()
+    };
+    let follow_up = &plan.animals[face_cap..];
+    let unprobed_that_day = f
+        .inv
+        .assets
+        .iter()
+        .filter(|a| a.capture_day == day_of(&sighting) && !plan.faces.contains(&a.id))
+        .count();
+    assert!(!follow_up.is_empty());
+    assert_eq!(follow_up.len(), unprobed_that_day.min(6));
+    assert!(follow_up.iter().all(|id| day_of(id) == day_of(&sighting)));
+    assert_eq!(
+        follow_up.iter().collect::<BTreeSet<_>>().len(),
+        follow_up.len()
+    );
 }

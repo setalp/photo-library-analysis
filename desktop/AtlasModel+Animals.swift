@@ -104,6 +104,12 @@ extension AtlasModel {
             "label": name.trimmingCharacters(in: .whitespacesAndNewlines),
         ])
     }
+    /// One explicit tap on a proactive hint; undoable like any other animal edit.
+    func mergeLikelyAnimal(_ group: AnimalReviewGroup, with match: AnimalReviewGroup) {
+        guard group.species == match.species, group.id != match.id else { return }
+        let plan = AnimalReviewMatches.mergePlan(group, match)
+        saveAnimalReview(keep: plan.keep.id, merging: [plan.merging.id], name: plan.name)
+    }
     func undoAnimalFeedback() { saveAnimalFeedback(["action": "undo"]) }
     private func saveAnimalFeedback(_ body: [String: Any]) {
         guard canReviewPeople, animalReview.canSave, let source = workspace,
@@ -126,10 +132,7 @@ extension AtlasModel {
                 guard source == workspace, !Task.isCancelled else { return }
                 animalToEdit = nil
                 animalReview.recentGroup = body["keep"] as? String
-                reviewNotice =
-                    snapshot?.publicationRefresh?.state == "refresh_needed"
-                    ? "Animal feedback saved. The report update is pending."
-                    : "Animal feedback saved."
+                reviewNotice = "Animal feedback saved."
                 if let snapshot, snapshot.schemaVersion == "animal-review-1" {
                     adoptAnimalReview(snapshot)
                 } else {

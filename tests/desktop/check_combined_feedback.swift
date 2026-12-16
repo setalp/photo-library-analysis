@@ -12,6 +12,8 @@ private actor FeedbackEngine: EngineCalling {
     var reading: Bool { heldRead != nil }
     var editing: Bool { heldEdit != nil }
     var continued = false
+    var noFacesFound = false
+    func setNoFacesFound(_ value: Bool) { noFacesFound = value }
     var revision = "r1"
     func setRevision(_ value: String) { revision = value }
     nonisolated func resetCancellation() {}
@@ -29,10 +31,6 @@ private actor FeedbackEngine: EngineCalling {
         } else if updatedReview {
             revision = "r3"
             let snapshot = animalFixture.replacingOccurrences(of: "r1", with: revision)
-                .replacingOccurrences(
-                    of: #""ready":true"#,
-                    with:
-                        #""ready":true,"publication_refresh":{"state":"refresh_needed"}"#)
             heldEdit?.resume(returning: Data(snapshot.utf8))
         } else {
             heldEdit?.resume(returning: Data("{}".utf8))
@@ -49,14 +47,20 @@ private actor FeedbackEngine: EngineCalling {
             return Data(animalFixture.replacingOccurrences(of: "r1", with: revision).utf8)
         case "animal-feedback": return try await withCheckedThrowingContinuation { heldEdit = $0 }
         case "publication-status":
-            return Data(#"{"legacy_available":false,"dossier_available":false}"#.utf8)
+            return Data(
+                #"{"schema_version":"publication-status-v2","publication_id":null,"dossier_available":false,"current_version":false}"#
+                    .utf8)
         case "pilot-status":
             return Data(
                 (continued
                     ? #"{"available":true,"plan":{"version":"atlas-feedback-dossier-4","state":"complete","stage":"finished","percent":2,"completed":["export"]}}"#
-                    : #"{"available":true,"identity_review_ready":true,"remaining_estimate_seconds":null,"plan":{"version":"atlas-feedback-dossier-4","state":"awaiting_face_review","stage":"face_review","percent":2,"completed":["import","scout_final"]}}"#)
+                    : #"{"available":true,"identity_review_ready":true,"no_faces_found":\#(noFacesFound),"remaining_estimate_seconds":null,"plan":{"version":"atlas-feedback-dossier-4","state":"awaiting_face_review","stage":"face_review","percent":2,"completed":["import","scout_final"]}}"#)
                     .utf8)
-        case "people": return Data("[]".utf8)
+        // Continue needs exactly one person marked "This is me".
+        case "people":
+            return Data(
+                #"[{"id":"0","label":null,"owner":true,"distinct_assets":1,"different_from":[],"faces":[{"id":"face0","asset":"asset0","thumbnail":""}]}]"#
+                    .utf8)
         case "run-pilot":
             continued = true
             return Data("{}".utf8)
@@ -90,8 +94,30 @@ private actor FeedbackEngine: EngineCalling {
         await model.refreshPipelineStatus()
         precondition(!model.canFinishFaceReview, "Continue opened before animal snapshot arrived")
         try await model.refreshAnimals()
-        precondition(model.animalReview.snapshot?.groups.count == 2 && model.canFinishFaceReview)
-        precondition(model.people.isEmpty, "Blank feedback unexpectedly required names")
+        precondition(model.animalReview.snapshot?.groups.count == 2 && model.people.isEmpty)
+        // Hiding every group found is not the same as a scan that found no
+        // face: Continue still needs someone marked ‘This is me’.
+        precondition(
+            !model.canFinishFaceReview && !model.continuesWithoutOwner,
+            "An empty list alone must not allow Continue without an owner")
+        await client.setNoFacesFound(true)
+        await model.refreshPipelineStatus()
+        precondition(model.noFacesFound && model.people.isEmpty)
+        precondition(model.canFinishFaceReview, "With no faces found there is no one to mark")
+        precondition(model.continuesWithoutOwner, "Continue without an owner is confirmed first")
+        await client.setNoFacesFound(false)
+        await model.refreshPipelineStatus()
+        precondition(!model.noFacesFound)
+        model.people = [
+            Person(
+                id: "0", label: nil, owner: false, distinctAssets: 1, faces: [], differentFrom: [])
+        ]
+        precondition(!model.canFinishFaceReview, "Continue needs one person marked ‘This is me’")
+        model.people = [
+            Person(
+                id: "0", label: nil, owner: true, distinctAssets: 1, faces: [], differentFrom: [])
+        ]
+        precondition(model.canFinishFaceReview, "Names stay optional once ‘This is me’ is chosen")
         var availabilityChanges = 0
         let availabilityObserver = model.animalReview.objectWillChange.sink {
             availabilityChanges += 1
@@ -183,6 +209,39 @@ private actor FeedbackEngine: EngineCalling {
                 [cat, manyPhotos, dog, secondCat], for: suggested, query: ""
             ).map(\.id) == [secondCat.id, manyPhotos.id])
         precondition(cat.suggestedGroups == nil, "Legacy review payload no longer decodes")
+        precondition(AnimalReviewMatches.likely(for: suggested, in: [secondCat]) == nil)
+        precondition(!AnimalReviewMatches.isStrong(secondCat, for: suggested))
+        var hinted = cat
+        hinted.suggestedGroups = [
+            .init(
+                id: manyPhotos.id, cosine: 0.2, basis: "appearance_ranking_not_identity",
+                hint: "ranked_best_by_other"),
+            .init(
+                id: secondCat.id, cosine: 0.15, basis: "appearance_ranking_not_identity",
+                hint: "best"),
+            .init(id: dog.id, cosine: 0.1, basis: "appearance_ranking_not_identity"),
+        ]
+        precondition(
+            AnimalReviewMatches.likely(for: hinted, in: [cat, manyPhotos, dog, secondCat])?.id
+                == secondCat.id, "The group's own nearest match must lead the proactive hint")
+        precondition(AnimalReviewMatches.isStrong(manyPhotos, for: hinted))
+        precondition(!AnimalReviewMatches.isStrong(dog, for: hinted))
+        let namedHinted = AnimalReviewGroup(
+            id: hinted.id, label: "Rex", species: hinted.species, sightings: 1, distinctDays: 1,
+            thumbnails: [], members: [], predecessors: [], suggestedGroups: hinted.suggestedGroups)
+        precondition(
+            AnimalReviewMatches.likely(for: namedHinted, in: [secondCat]) == nil,
+            "Named groups do not need a proactive hint")
+        let plan = AnimalReviewMatches.mergePlan(manyPhotos, namedHinted)
+        precondition(
+            plan.keep.id == namedHinted.id && plan.merging.id == manyPhotos.id
+                && plan.name == "Rex", "Hint merge must keep the named group and its name")
+        let unnamedPlan = AnimalReviewMatches.mergePlan(cat, manyPhotos)
+        precondition(unnamedPlan.keep.id == manyPhotos.id && unnamedPlan.name.isEmpty)
+        let legacySuggestion = try JSONDecoder().decode(
+            AnimalReviewSuggestion.self,
+            from: Data(#"{"id":"x","cosine":0.5,"basis":"appearance_ranking_not_identity"}"#.utf8))
+        precondition(legacySuggestion.hint == nil, "Older suggestion payloads must still decode")
         model.openAnimalReview(model.animalReview.snapshot!.groups[0], merging: ["cat-b"])
         precondition(!model.canFinishFaceReview)
         model.saveAnimalReview(keep: "cat-a", merging: ["cat-b"], name: "  Miso  ")
@@ -220,7 +279,7 @@ private actor FeedbackEngine: EngineCalling {
         let lastCommand = await client.requests.last?.first
         precondition(lastCommand == "animal-feedback")
         precondition(model.animalReview.snapshot?.revision == "r3")
-        precondition(model.reviewNotice.contains("pending"))
+        precondition(model.reviewNotice == "Animal feedback saved.")
         precondition(
             model.animalToEdit == nil && model.canFinishFaceReview
                 && model.animalReview.recentGroup == "cat-a")
@@ -238,6 +297,11 @@ private actor FeedbackEngine: EngineCalling {
         precondition(
             run.contains("--finish-identity-review") && !run.contains("--analysis-assets")
                 && !run.contains("--identity-feedback"))
+        // After Continue, people and pets are final.
+        await model.refreshPipelineStatus()
+        precondition(
+            model.pilotState != .awaitingFaceReview && !model.canReviewPeople
+                && !model.animalReview.allowed, "Review stayed editable after Continue")
         // A delayed read from the previous workspace may not populate a new run.
         model.runVersion = "atlas-feedback-dossier-3"
         precondition(!model.hasCombinedFeedback, "Older run versions are no longer supported")
