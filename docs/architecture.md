@@ -105,6 +105,41 @@ the save that replaces it deletes older reports, their findings, evidence rows a
 files. A report saved by another app version is neither read, rebuilt nor
 deleted; the app asks for a new run.
 
+## Optional AI dossier
+
+The engine stays offline. `cloud-pack` is a read-only command
+([`cloud_pack.rs`](../src/cloud_pack.rs)): it builds a filtered text pack from the
+run, with bank and card numbers and the names of possible children replaced by
+labels and schools where a possible child appears reduced to their area, and
+returns the exact request text with built-in prompts and a private legend of what
+each label stands for. The owner makes no choices: the only input after the local
+report is the Gemini key, and the engine's choices file holds just the day the
+pack is for.
+
+The app does all networking. `GeminiClient` talks only to Google's Interactions
+API; the key lives in the Keychain (`KeychainStore`) and goes only in a request
+header. `CloudJobs` saves "starting" before each paid request and the job number
+after it, keeps a job list outside the runs, and holds a lock per run, so quitting
+or a second app copy never loses a job or pays twice without asking. `CloudModel`
+is owned by the app, not a window; `CloudChecks` checks replies for children's names,
+place clues and the statement rules. Results are saved with owner-only permissions
+in the run's `cloud` folder, and Google's stored copy is deleted once saved; a
+delete that fails is noted on the job and tried again later.
+
+Building names come from Google Maps, which Gemini cannot use in the same request
+as Google Search. The engine writes one request per home and workplace, for the
+12 with the most days, in the pack's order (each with its busiest 15 m point and
+what the offline map has there); the app sends them one after another as one
+conversation (`previous_interaction_id`), then sends the dossier as the next turn
+of it.
+Each answer is one line: the building, a runner-up, street, neighbourhood and
+city. Google Maps' answers reach the dossier only as conversation history, never
+written into the pack. The dossier may repeat a building name in its own text,
+and that text is part of the later quiz request. Each Maps turn re-reads the
+earlier ones, so the chain costs more with each place: about $3 for ten.
+Their copies stay at Google until the dossier ends, then are deleted; the dossier
+window shows each answer followed by its Google Maps sources.
+
 Source-cache readers lock and hash the opened file under the cache lock, preventing
 eviction or replacement while a source is in use. Build/install scripts also stage
 complete generations before replacement. See [Releasing](releasing.md) for artifact

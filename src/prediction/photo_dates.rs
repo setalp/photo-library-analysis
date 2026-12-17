@@ -129,32 +129,42 @@ fn dated(asset: &Asset) -> Dated {
     }
 }
 
+/// Photos whose date was typed in by hand: sidecar-dated photos sharing one
+/// exact instant, `UPLOAD_BATCH` of them on any second or `TYPED_BATCH` on a
+/// whole quarter hour (old prints given "1 January" of a year). Their day is
+/// not the day of anything pictured, nor their year.
+pub fn typed_in(sources: &BTreeMap<String, Asset>) -> BTreeSet<String> {
+    let mut instants = BTreeMap::<&str, Vec<&str>>::new();
+    for asset in sources.values().filter(|a| dated(a) == Dated::Sidecar) {
+        if let Some(at) = asset.capture_utc.as_deref() {
+            instants.entry(at).or_default().push(&asset.id);
+        }
+    }
+    instants
+        .into_iter()
+        .filter(|(at, ids)| {
+            ids.len()
+                >= if whole_quarter(at) {
+                    TYPED_BATCH
+                } else {
+                    UPLOAD_BATCH
+                }
+        })
+        .flat_map(|(_, ids)| ids)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The photos the day counts use, each with whether its camera dated it:
 /// screenshots, scans and dates typed in by hand are left out.
 pub fn counted(sources: &BTreeMap<String, Asset>) -> BTreeMap<String, bool> {
-    let mut instants = BTreeMap::<&str, usize>::new();
-    for asset in sources.values().filter(|a| dated(a) == Dated::Sidecar) {
-        if let Some(at) = asset.capture_utc.as_deref() {
-            *instants.entry(at).or_default() += 1;
-        }
-    }
+    let typed = typed_in(sources);
     sources
         .values()
         .filter(|a| !a.date_conflict && a.capture_day.as_deref().and_then(parse).is_some())
         .filter_map(|asset| match dated(asset) {
             Dated::Taken => Some((asset.id.clone(), true)),
-            Dated::Sidecar
-                if asset.capture_utc.as_deref().is_none_or(|at| {
-                    let limit = if whole_quarter(at) {
-                        TYPED_BATCH
-                    } else {
-                        UPLOAD_BATCH
-                    };
-                    instants.get(at).copied().unwrap_or(0) < limit
-                }) =>
-            {
-                Some((asset.id.clone(), false))
-            }
+            Dated::Sidecar if !typed.contains(&asset.id) => Some((asset.id.clone(), false)),
             _ => None,
         })
         .collect()

@@ -2,6 +2,7 @@ pub mod allocation;
 pub mod analysis_assets;
 pub mod animals;
 mod artifacts;
+pub mod cloud_pack;
 pub mod completion;
 pub mod connected;
 pub mod evidence;

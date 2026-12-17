@@ -56,6 +56,7 @@ import SwiftUI
             pilotActivity = nil
             pilotRequestSeconds = nil
             reviewLockedByPreview = false
+            cloud.prepare(run: workspace, offered: false)
         }
     }
     @Published var people: [Person] = []
@@ -145,12 +146,15 @@ import SwiftUI
         analysisAssets.cancel()
         await modelSetup.wait()
         let running = runTask
+        await cloud.detach()
         await client.shutdown()
         await analysisAssets.wait()
         await running?.value
     }
 
     let client: any EngineCalling
+    /// The optional Gemini dossier and quiz; owned here so no window owns a paid job.
+    let cloud: CloudModel
     let runController: RunController
     let resources: EngineResources
     let modelSetup: ModelSetup
@@ -171,6 +175,7 @@ import SwiftUI
     ) {
         self.resources = EngineResources(root: resources)
         self.client = client ?? EngineClient(resources: self.resources)
+        self.cloud = CloudModel(engine: self.client.scoped())
         self.analysisAssets =
             analysisAssets
             ?? AnalysisAssetSetup(

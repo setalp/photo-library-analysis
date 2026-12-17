@@ -6,7 +6,9 @@ you: named connections and animals, places, work, education, travel and dates.
 
 Photos, names, and reports stay on your Mac. Setup downloads public dependencies
 and model weights; analysis runs offline using local face detection, OCR, and
-Gemma inference.
+Gemma inference. An [optional AI dossier](#optional-ai-dossier) sends a filtered
+text version of the report, never photos, to Google's Gemini with your own key,
+only when you ask for it.
 
 This is an [Ente toy](https://github.com/ente-toys). Findings can be incomplete or
 wrong. Check the cited photos and reported uncertainty before relying on an
@@ -105,6 +107,58 @@ Stopping preserves completed work. Reopening resumes interrupted work; an
 explicitly stopped run waits until you resume it. Runs are stored under
 `~/Library/Application Support/LibraryAtlas/Runs`.
 
+### Optional AI dossier
+
+When a run finishes with you marked as its owner, the app offers a longer dossier
+written by Google's Gemini, which researches you on the web, followed by a quiz of
+100 statements about you. It is off until you add your own Gemini API key, on a
+Google project with billing enabled; the key is the only thing you enter. It stays
+in your Keychain and is sent only to Google, in a request header. Each dossier
+costs about $3–9, including the Google Maps requests, and each quiz about
+$1–1.50, billed to that project. Nothing is sent until you press **Create my
+dossier**, which shows the cost; **See what will be sent** shows the text word for
+word first. What that text holds:
+
+- **No photos.** No photo, face crop or thumbnail leaves your Mac.
+- **Almost everything else, as written:** names, ID numbers, phone numbers,
+  emails, addresses, usernames, links and every place, with its street and the
+  names your offline maps have around it.
+- **Hidden.** Possible children's names become labels such as `P-03`, and they are
+  never researched. Bank and card numbers become labels such as `BANK-01` and
+  `CARD-01`. Both are removed word by word, so a name the app never learned or a
+  number in an unusual format can slip through. Schools where a possible child
+  appears are sent as their area only.
+- **Names and research.** You are called by your name in Photos, with its earlier
+  versions and usernames commonly made from it, for the web research to try.
+  Other adults with a full name are researched more lightly; everyone else is
+  named but not researched.
+- **Partners.** Photos a partner or a shared album brought into your library are
+  marked as someone else's, and trips seen only in your partner's photos are
+  listed as theirs, with where your own camera was on those days.
+- **Google Maps.** Before the dossier, Google Maps is asked which building is at
+  up to 12 homes and workplaces, those with the most days: each of those requests
+  sends that place's position (where your photos were taken on the most days), its
+  dates and the names your offline map has around it. The dossier shows Google
+  Maps' answers (a building and a runner-up) with their sources, and may repeat
+  them in its own text.
+- **Sensitive guesses** about your income, religion, politics, sexuality, health
+  and ethnicity or caste are included, each with its reasoning, and never made
+  about anyone else.
+- **What Google keeps.** The app deletes each stored request as soon as its result
+  is saved, and the Google Maps requests once the dossier is saved; one it could not
+  delete then is tried again later. Otherwise Google keeps it for up to 55 days.
+  Google keeps search requests for 30 days and a copy for abuse checks for 55
+  days; these can't be deleted.
+- **Limits.** Gemini is told not to work out who a child's label stands for; that
+  is an instruction, not a guarantee. The app checks the reply for children's
+  names, shows a note beside them and keeps them out of the quiz. Google's terms
+  bar using other people's personal data without the consent the law requires,
+  and this step sends other people's names and researches adults lightly.
+
+The dossier and quiz are saved privately in the run's `cloud` folder.
+**Delete AI dossier** removes them, the text that was sent and its private values
+from your Mac. The local report is never changed.
+
 Keep the previous app until its paused runs are finished: saved runs pin the
 model and worker versions used to create them. Another version shows such a run,
 including its people review, as unable to continue; reopening it with the
@@ -132,6 +186,7 @@ engineering checks from the representative prediction-quality gates still open.
 | GeoNames, Natural Earth | Offline locality lookup and map; [attribution](data/README.md). |
 | OpenStreetMap regional data, Noto Sans | Prepared detailed local maps and English labels; [pack contract](contracts/map-pack-v1.md). |
 | Rust crates | Engine dependencies; [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock). |
+| Google Gemini (optional) | The AI dossier and quiz, with your own key; [prompts](contracts/README.md). |
 
 Dependencies retain their upstream terms. Build scripts collect dependency
 notices into app bundles. This repository does not declare a project-wide license.

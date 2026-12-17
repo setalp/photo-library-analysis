@@ -372,10 +372,10 @@ fn report_from_another_build_is_refused_whole_and_kept_without_rebuild() {
     seed(&store, vec![]);
     let manifest = publication::export(&store).unwrap();
     let id = manifest["publication_id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        publication::status(&store).unwrap()["current_version"],
-        true
-    );
+    let status = publication::status(&store).unwrap();
+    assert_eq!(status["current_version"], true);
+    // The seeded report is about nobody, so no cloud dossier is offered.
+    assert_eq!(status["owner"], false);
     // A report saved by a build with another reader version.
     store
         .write(|tx| {
@@ -392,9 +392,51 @@ fn report_from_another_build_is_refused_whole_and_kept_without_rebuild() {
     // The app asks for a new run: the report is neither rebuilt nor deleted.
     let status = publication::status(&store).unwrap();
     assert_eq!(status["current_version"], false);
+    // Nor is a cloud dossier offered for it.
+    assert_eq!(status["owner"], false);
     assert_eq!(status["publication_id"], id.as_str());
     assert!(status.get("refresh_needed").is_none());
     assert!(status.get("legacy_available").is_none());
+}
+
+#[test]
+fn a_report_about_its_owner_offers_the_cloud_dossier() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let asset = Asset {
+        id: "source-with-owner".into(),
+        kind: "still".into(),
+        copies: vec![],
+        metadata: Metadata::default(),
+        capture_day: Some("2021-03-02".into()),
+        capture_utc: Some("2021-03-02T12:00:00Z".into()),
+        date_conflict: false,
+        gps: None,
+        gps_conflict: false,
+        origin: "camera".into(),
+    };
+    seed(&store, vec![asset]);
+    store.write(|tx| {
+        tx.set("scout_version", "fictional-owner")?;
+        let faces = serde_json::json!({"faces":[{"box":[0.1,0.1,0.2,0.3],"detection_confidence":1.0,"embedding":[1.0,0.0],"thumbnail":""}]});
+        tx.execute("INSERT INTO observations(request_id,asset,stage,version,status,body,attempts) VALUES('owner-face','source-with-owner','faces','fictional-owner','done',?,1)",[faces.to_string()])?;
+        Ok(())
+    }).unwrap();
+    library_atlas::scouting::freeze_identity_base(&store).unwrap();
+    let people = library_atlas::scouting::people(&store).unwrap();
+    library_atlas::scouting::feedback(&store, "owner", serde_json::json!({"person":people[0].id}))
+        .unwrap();
+    publication::export(&store).unwrap();
+    let status = publication::status(&store).unwrap();
+    assert_eq!(status["current_version"], true);
+    assert_eq!(status["owner"], true);
+    assert!(
+        publication::load(&store, None)
+            .unwrap()
+            .dossier
+            .scope
+            .is_some_and(|s| s.owner.is_some())
+    );
 }
 
 #[test]

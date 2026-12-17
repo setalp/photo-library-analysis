@@ -31,6 +31,7 @@ struct AtlasView: View {
     @ObservedObject var model: AtlasModel
     @ObservedObject var setup: ModelSetup
     @ObservedObject var assets: AnalysisAssetSetup
+    @ObservedObject var cloud: CloudModel
     @Environment(\.openWindow) private var openWindow
     @State private var sample = 1
     @State private var showingRunOptions = false
@@ -39,6 +40,7 @@ struct AtlasView: View {
         self.model = model
         self.setup = model.modelSetup
         self.assets = model.analysisAssets
+        self.cloud = model.cloud
     }
 
     /// A run blocked by changed workers or model shows why instead of a
@@ -235,7 +237,9 @@ struct AtlasView: View {
                 if !model.working { newRunButton }
             } else if model.pilotFinished {
                 VStack(spacing: 12) {
-                    if let report = model.publishedReport {
+                    if let report = model.publishedReport, cloud.stage != .hidden {
+                        CloudFinishCard(cloud: cloud, localReport: report)
+                    } else if let report = model.publishedReport {
                         Button("View report") { showReport(report) }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)

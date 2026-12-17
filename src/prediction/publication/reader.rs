@@ -9,7 +9,7 @@ pub(super) const VERSION: &str = "dossier-reader-7";
 const OFTEN_PICTURED_DAYS: usize = 5;
 const OFTEN_PICTURED_MAX: usize = 8;
 
-pub(super) fn render_owner(
+pub(crate) fn render_owner(
     entities: &[DossierEntity],
     predictions: &[Prediction],
     sources: &std::collections::BTreeMap<String, crate::model::Asset>,

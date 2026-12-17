@@ -128,6 +128,7 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
         "publication-status",
         "list-map-packs",
         "analysis-assets-status", "animal-review", "animal-review-thumbnails",
+        "cloud-pack",
     ]
     private static let independentCommands = cancellableReads.union([
         "review-change", "refine-people", "extract", "feedback", "undo",

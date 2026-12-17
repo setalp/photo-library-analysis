@@ -110,6 +110,20 @@ import UniformTypeIdentifiers
             .defaultSize(width: 1180, height: 820)
             .restorationBehavior(.disabled)
             .commandsRemoved()
+
+            Window("Set up your AI dossier", id: "cloud-setup") {
+                CloudSetupView(cloud: model.cloud)
+            }
+            .defaultSize(width: 860, height: 860)
+            .restorationBehavior(.disabled)
+            .commandsRemoved()
+
+            Window("AI dossier", id: "cloud-dossier") {
+                CloudDossierWindow(cloud: model.cloud)
+            }
+            .defaultSize(width: 1180, height: 860)
+            .restorationBehavior(.disabled)
+            .commandsRemoved()
         }
     }
 #endif

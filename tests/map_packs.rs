@@ -1050,3 +1050,64 @@ fn stopping_regional_preparation_before_any_render_queue_reports_a_durable_pause
         MapWorkState::Complete
     );
 }
+
+#[test]
+fn the_area_is_the_nearest_neighbourhood_that_is_not_a_housing_estate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = pack_source(tmp.path());
+    let file = source.join("features.geojsonl");
+    let mut features: Vec<MapFeature> = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let area = |id: &str, name: &str, lat: f64| MapFeature {
+        id: id.into(),
+        kind: FeatureKind::Neighborhood,
+        names: BTreeMap::from([("name".into(), name.into())]),
+        geometry: Geometry::Point([8., lat]),
+    };
+    // A district 600 m north, a housing estate 300 m south mapped as a
+    // neighbourhood (its towers carry its name), and a district 2.2 km off.
+    features.extend([
+        area("fernhill", "Fernhill", 42.0054),
+        area("estate", "Green Acres", 41.9973),
+        area("farside", "Farside", 42.02),
+        MapFeature {
+            id: "tower".into(),
+            kind: FeatureKind::Building,
+            names: BTreeMap::from([("name".into(), "Green Acres Tower B".into())]),
+            geometry: Geometry::Polygon(vec![vec![
+                [8.0010, 41.9970],
+                [8.0012, 41.9970],
+                [8.0012, 41.9972],
+                [8.0010, 41.9972],
+                [8.0010, 41.9970],
+            ]]),
+        },
+    ]);
+    fs::write(
+        &file,
+        features
+            .iter()
+            .map(|f| serde_json::to_string(f).unwrap() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let manifest_path = source.join("manifest.json");
+    let mut manifest: PackManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.files[0].bytes = fs::metadata(&file).unwrap().len();
+    manifest.files[0].sha256 = sha256_file(&file).unwrap();
+    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let root = tmp.path().join("packs");
+    install_pack(&source, &root).unwrap();
+    let packs = installed_packs(&root).unwrap();
+    assert_eq!(
+        nearest_area(&packs, point(42., 8.)).as_deref(),
+        Some("Fernhill")
+    );
+    // Beyond every district's reach, and outside the map.
+    assert_eq!(nearest_area(&packs, point(42.05, 8.)), None);
+    assert_eq!(nearest_area(&packs, point(10., 10.)), None);
+}

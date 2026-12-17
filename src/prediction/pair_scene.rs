@@ -798,7 +798,7 @@ pub const ADULT_STAGE: usize = 3;
 /// Index of "middle_adult", past study age.
 pub const SETTLED_ADULT_STAGE: usize = 4;
 
-fn current_rows(store: &Store, index: &EvidenceIndex) -> Result<Vec<Row>> {
+pub(crate) fn current_rows(store: &Store, index: &EvidenceIndex) -> Result<Vec<Row>> {
     let Some(owner) = index.scope.as_ref().and_then(|s| s.owner.as_ref()) else {
         return Ok(vec![]);
     };

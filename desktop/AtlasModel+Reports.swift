@@ -11,5 +11,9 @@ extension AtlasModel {
         if value["dossier_available"] as? Bool == true {
             savedReport = source.appendingPathComponent("dossier.md")
         }
+        // The AI dossier needs an owner, and a report this build can open.
+        cloud.prepare(
+            run: source,
+            offered: value["owner"] as? Bool == true && value["current_version"] as? Bool == true)
     }
 }

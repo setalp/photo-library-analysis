@@ -260,9 +260,14 @@ pub fn status(store: &Store) -> Result<Value> {
         Some(id) => saved_versions(store, id)?.is_some_and(|v| current_build(&v)),
         None => false,
     };
+    // Whether the report is about someone: the cloud dossier is offered only then.
+    let owner = match &id {
+        Some(id) if current_version => saved_owner(store, id)?,
+        _ => false,
+    };
     Ok(
         json!({"schema_version":"publication-status-v2","publication_id":id,
-        "dossier_available":id.is_some(),"current_version":current_version}),
+        "dossier_available":id.is_some(),"current_version":current_version,"owner":owner}),
     )
 }
 type Derived = (EvidenceIndex, DossierSnapshot);
@@ -1073,6 +1078,19 @@ fn saved_versions(store: &Store, id: &str) -> Result<Option<BTreeMap<String, Str
         }
         versions
     }))
+}
+/// Whether a saved report has an owner, read without decoding the report.
+fn saved_owner(store: &Store, id: &str) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let owner: Option<bool> = store
+        .snapshot()?
+        .query_row(
+            "SELECT json_extract(body,'$.dossier.scope.owner') IS NOT NULL FROM derived_plans WHERE id=? AND kind=?",
+            rusqlite::params![id, RecordKind::Publication.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(owner.unwrap_or(false))
 }
 fn current_build(versions: &BTreeMap<String, String>) -> bool {
     build_versions()
