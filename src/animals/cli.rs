@@ -303,9 +303,7 @@ fn run_configured_selection(
                 && policy.dimensions == prepared.manifest.dimensions,
             "Configured matching policy changed generation"
         );
-        let prior: Option<identity::Membership> = store
-            .get_json(super::feedback::MODEL_MEMBERSHIP)?
-            .or(identity::current(store)?);
+        let prior = super::feedback::model_membership(store)?;
         let base = identity::group(&appearances, policy, prior.as_ref())?;
         store.write(|tx| {
             tx.set(

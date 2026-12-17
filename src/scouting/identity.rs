@@ -51,28 +51,35 @@ fn apply_actions(
     actions: &[Edit],
     after: i64,
     through: i64,
-    reviewed_faces: &mut BTreeSet<String>,
+    replay: &mut feedback_replay::Replay,
 ) -> Result<()> {
     let prefix = edits_through(actions, through);
-    for (index, edit) in prefix.iter().enumerate().filter(|(_, edit)| edit.0 > after) {
+    let mut rejected = rejections(edits_through(actions, after))?;
+    for edit in prefix.iter().filter(|edit| edit.0 > after) {
         // A later explicit split/rejection must not prevent the earlier grouping
         // from existing at the point where that split addressed it.
-        feedback_replay::apply(persons, edit, &rejections(&prefix[..=index])?)?;
-        let (_, action, body) = edit;
-        let target = match action.as_str() {
-            "name" | "owner" => body["person"].as_str(),
-            "merge" | "merge_many" | "review_person" => body["keep"].as_str(),
-            _ => None,
-        };
+        let added = rejections(std::slice::from_ref(edit))?;
+        let separate = !added.is_empty();
+        rejected.extend(added);
+        let target = feedback_replay::apply(persons, edit, &rejected, replay)?;
+        if separate {
+            feedback_replay::separate_conflicts(
+                persons,
+                &rejected,
+                (edit.1 == "decision" || edit.2["version"] == 2).then_some(edit.0),
+            )?;
+        }
         if let Some(group) = target.and_then(|id| persons.iter().find(|p| p.id == id))
             && (group.label.is_some() || group.owner)
         {
             // A named or owner group is a reference only as it existed at the
             // participant edit. Automatic additions are not new exemplars.
-            reviewed_faces.extend(group.faces.iter().map(|face| face.id.clone()));
+            replay
+                .reviewed_faces
+                .extend(group.faces.iter().map(|face| face.id.clone()));
         }
     }
-    feedback_replay::separate_conflicts(persons, &rejections(prefix)?);
+
     Ok(())
 }
 
@@ -85,7 +92,13 @@ fn epoch_basis(
     references: Option<&MatchReferences>,
 ) -> Result<String> {
     let groups:Vec<_>=persons.iter().map(|p|json!({"person":p.id,"faces":p.faces.iter().map(|f|&f.id).collect::<BTreeSet<_>>()})).collect();
-    let reject_rows: Vec<_> = rejected.iter().filter(|(_, a, _)| a == "reject").collect();
+    let reject_rows: Vec<_> = rejected
+        .iter()
+        .filter(|(_, a, b)| {
+            a == "reject"
+                || (a == "decision" && b["dismissals"].as_array().is_some_and(|v| !v.is_empty()))
+        })
+        .collect();
     let mut body = json!({"version":VERSION,"groups":groups,"hidden":hidden,"quarantined":quarantined,"rejections":reject_rows,"excluded":excluded});
     if let Some(references) = references {
         body["reviewed_attachment"] = json!({
@@ -126,7 +139,12 @@ fn replay_decisions(
     Ok(())
 }
 
-pub(super) fn people(store: &Store, faces: Vec<Face>, persist: bool) -> Result<Vec<Person>> {
+pub(super) fn people(
+    store: &Store,
+    faces: Vec<Face>,
+    persist: bool,
+    replay: &mut feedback_replay::Replay,
+) -> Result<Vec<(bool, Person)>> {
     let index: BTreeMap<_, _> = faces.iter().map(|f| (f.id.clone(), f.clone())).collect();
     let excluded = evidence::excluded(store)?;
     let actions = active_edits(store)?;
@@ -213,7 +231,6 @@ pub(super) fn people(store: &Store, faces: Vec<Face>, persist: bool) -> Result<V
         .collect();
     let mut through = 0;
     let mut quarantined = BTreeSet::new();
-    let mut reviewed_faces = BTreeSet::new();
     for epoch in &history.epochs {
         ensure!(
             epoch.feedback_through >= through && epoch.feedback_through <= latest,
@@ -224,21 +241,33 @@ pub(super) fn people(store: &Store, faces: Vec<Face>, persist: bool) -> Result<V
             &actions,
             through,
             epoch.feedback_through,
-            &mut reviewed_faces,
+            replay,
         )?;
         through = epoch.feedback_through;
         let prefix = edits_through(&actions, through);
+        // Reproduce the evidence available when this batch was reviewed.
+        // Later exclusions still filter the report and all new attachments.
+        let reviewed = actions[prefix.len()..]
+            .iter()
+            .find(|(_, action, body)| {
+                action == "decision" && body["before"].as_array().is_some_and(|v| !v.is_empty())
+            })
+            .map(|(_, _, body)| {
+                serde_json::from_value::<BTreeSet<String>>(body["excluded"].clone())
+            })
+            .transpose()?;
+        let at_review = reviewed.as_ref().unwrap_or(&excluded);
         let hidden = feedback_replay::hidden_faces(prefix)?;
         let rejected = rejections(prefix)?;
         let references =
-            MatchReferences::for_policy(epoch.matching_policy, &persons, &reviewed_faces);
+            MatchReferences::for_policy(epoch.matching_policy, &persons, &replay.reviewed_faces);
         if epoch.basis
             == epoch_basis(
                 &persons,
                 &hidden,
                 &quarantined,
                 prefix,
-                &excluded,
+                at_review,
                 references.as_ref(),
             )?
         {
@@ -252,14 +281,14 @@ pub(super) fn people(store: &Store, faces: Vec<Face>, persist: bool) -> Result<V
                     index[&d.face].clone(),
                     &hidden,
                     &mut quarantined,
-                    &excluded,
+                    at_review,
                     &rejected,
                     references.as_ref(),
                 );
             }
         }
     }
-    apply_actions(&mut persons, &actions, through, latest, &mut reviewed_faces)?;
+    apply_actions(&mut persons, &actions, through, latest, replay)?;
     let hidden = feedback_replay::hidden_faces(&actions)?;
     let rejected = rejections(&actions)?;
     let pending: Vec<_> = faces
@@ -267,12 +296,13 @@ pub(super) fn people(store: &Store, faces: Vec<Face>, persist: bool) -> Result<V
         .filter(|f| !history.faces.contains_key(&f.id))
         .collect();
     if !pending.is_empty() {
-        let matching_policy = if reviewed_faces.is_empty() {
+        let matching_policy = if replay.reviewed_faces.is_empty() {
             MatchPolicy::Legacy
         } else {
             MatchPolicy::ReviewedReferences
         };
-        let references = MatchReferences::for_policy(matching_policy, &persons, &reviewed_faces);
+        let references =
+            MatchReferences::for_policy(matching_policy, &persons, &replay.reviewed_faces);
         let basis = epoch_basis(
             &persons,
             &hidden,
@@ -316,12 +346,41 @@ pub(super) fn people(store: &Store, faces: Vec<Face>, persist: bool) -> Result<V
             })?;
         }
     }
-    feedback_replay::separate_conflicts(&mut persons, &rejected);
-    persons.retain(|p| {
-        !p.faces
+    let mut seen = BTreeSet::new();
+    ensure!(
+        persons
             .iter()
-            .any(|f| hidden.contains(&f.id) || quarantined.contains(&f.id))
-    });
+            .all(|p| !p.faces.is_empty() && seen.insert(&p.id)),
+        "Duplicate or empty person"
+    );
+    let mut assigned = BTreeSet::new();
+    ensure!(
+        persons
+            .iter()
+            .flat_map(|p| &p.faces)
+            .all(|f| assigned.insert(&f.id))
+            && assigned.len() == index.len(),
+        "Inconsistent face membership"
+    );
+    ensure!(
+        persons.iter().filter(|p| p.owner).count() <= 1,
+        "Conflicting owners"
+    );
+    // A changed epoch can make a previously reviewed sighting ambiguous.
+    // Reject that replay inside the writer instead of silently dropping the
+    // participant's identity along with the ambiguous evidence.
+    for p in &persons {
+        if p.faces.iter().any(|f| quarantined.contains(&f.id)) {
+            ensure!(
+                !p.owner
+                    && p.label.is_none()
+                    && p.faces.len() == 1
+                    && !hidden.contains(&p.faces[0].id),
+                "This change would remove a reviewed person. Undo the dependent edit first."
+            );
+        }
+    }
+    persons.retain(|p| !p.faces.iter().any(|f| quarantined.contains(&f.id)));
     feedback_replay::describe_people(&mut persons, &rejected);
     persons.sort_by(|a, b| {
         b.owner
@@ -329,5 +388,8 @@ pub(super) fn people(store: &Store, faces: Vec<Face>, persist: bool) -> Result<V
             .then(b.distinct_assets.cmp(&a.distinct_assets))
             .then(a.id.cmp(&b.id))
     });
-    Ok(persons)
+    Ok(persons
+        .into_iter()
+        .map(|p| (p.faces.iter().any(|f| hidden.contains(&f.id)), p))
+        .collect())
 }

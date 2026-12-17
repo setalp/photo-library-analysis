@@ -1,4 +1,6 @@
 //! Preview identity edits are participant assertions, never physical/ownership proof.
+mod changes;
+pub(crate) mod resolution;
 mod supplement;
 use super::{
     Detection, SceneStatus, cli,
@@ -7,6 +9,10 @@ use super::{
 };
 use crate::{model::digest, store::Store};
 use anyhow::{Context, Result, ensure};
+use changes::Choices;
+pub use changes::apply;
+pub(crate) use changes::apply_mode;
+pub use resolution::{bridge, labels};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +24,18 @@ pub const VERSION: &str = "animal-review-1";
 const PREVIEW_POLICY: &str = "animal-preview-candidates-2";
 const STATE: &str = "animal-review-state-1";
 pub(crate) const MODEL_MEMBERSHIP: &str = "animal_identity_model_current";
+// Prefer the raw model evidence. The projected cache can include reviewed
+// identities and is only a fallback for libraries predating the raw cache.
+pub(crate) fn model_membership(store: &Store) -> Result<Option<Membership>> {
+    match store.get_json(MODEL_MEMBERSHIP)? {
+        Some(model) => {
+            identity::validate_revision(&model)?;
+            Ok(Some(model))
+        }
+        None => identity::current(store),
+    }
+}
+
 const MAX_REGIONS: usize = 512;
 const MAX_SUGGESTIONS: usize = 8;
 /// Strong hints per group: its own best match plus groups that rank it best.
@@ -69,6 +87,8 @@ struct State {
     groups: Vec<Group>,
     sequence: u64,
     undo: Vec<Vec<Group>>,
+    #[serde(default)]
+    choices: Choices,
     // Absence retains the previous merge threshold and exact saved JSON shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grouping: Option<PreviewPolicy>,
@@ -122,6 +142,10 @@ pub struct ReviewGroup {
     pub label: Option<String>,
     pub species: String,
     pub sightings: usize,
+    pub photo_ids: BTreeSet<String>,
+    pub incompatible_groups: BTreeSet<String>,
+    pub dismissed: BTreeSet<String>,
+    pub has_conflicting_sightings: bool,
     pub distinct_days: usize,
     pub thumbnails: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,6 +165,9 @@ pub struct Review {
     pub reason: Option<String>,
     pub groups: Vec<ReviewGroup>,
     pub can_undo: bool,
+    pub hidden: Vec<String>,
+    pub last_hidden: Option<String>,
+    pub sequence: u64,
     /// Frozen preview counters, independent of subsequent optional review.
     pub embedded: usize,
     pub total: usize,
@@ -159,6 +186,20 @@ pub enum Feedback {
         #[serde(default)]
         merging: Vec<String>,
         label: Option<String>,
+        expected_revision: String,
+    },
+    Review {
+        keep: String,
+        #[serde(default)]
+        merging: Vec<String>,
+        label: Option<String>,
+        #[serde(default)]
+        dismissed: BTreeSet<String>,
+        expected_revision: String,
+    },
+    Visibility {
+        groups: Vec<String>,
+        hidden: bool,
         expected_revision: String,
     },
     Undo {
@@ -385,6 +426,19 @@ fn add_suggestions(
     // Best compatible cross-photo neighbour per group, ties broken by group ID.
     let mut best = vec![None::<(f64, usize)>; groups.len()];
     for ((left, right), (cosine, cross)) in scores {
+        if groups[left].has_conflicting_sightings
+            || groups[right].has_conflicting_sightings
+            || groups[left].incompatible_groups.contains(&groups[right].id)
+            || [left, right].iter().any(|&i| {
+                groups[i].label.is_none()
+                    && groups[i]
+                        .members
+                        .iter()
+                        .any(|m| state.choices.hidden.contains_key(m))
+            })
+        {
+            continue;
+        }
         if !groups[left].members.iter().all(|a| {
             groups[right]
                 .members
@@ -486,6 +540,7 @@ pub(crate) fn prepare_summary(
                 groups: vec![],
                 sequence: 0,
                 undo: vec![],
+                choices: Choices::default(),
                 grouping: Some(PreviewPolicy {version:PREVIEW_POLICY.into(),matching:config.as_ref().and_then(|c|c.policy.clone())}),
                 appearance_neighbors: vec![],
             };
@@ -597,8 +652,14 @@ fn preview_summary(saved: &State) -> Value {
 }
 
 pub fn review(store: &Store) -> Result<Review> {
+    read_review(store, false)
+}
+pub fn compact_review(store: &Store) -> Result<Review> {
+    read_review(store, true)
+}
+fn read_review(store: &Store, compact: bool) -> Result<Review> {
     let _snapshot = store.snapshot()?;
-    let Some(saved) = state(store)? else {
+    let Some(mut saved) = state(store)? else {
         return Ok(Review {
             schema_version: VERSION.into(),
             revision: hash(&VERSION)?,
@@ -606,17 +667,22 @@ pub fn review(store: &Store) -> Result<Review> {
             reason: Some("Animal preview has not been prepared".into()),
             groups: vec![],
             can_undo: false,
+            hidden: vec![],
+            last_hidden: None,
+            sequence: 0,
             embedded: 0,
             total: 0,
             supplemental_observations: 0,
         });
     };
-    let detections: BTreeMap<_, _> = super::detections_for_review(store, 6 * 1024 * 1024)?
-        .into_iter()
-        .map(|d| (d.id.clone(), d))
-        .collect();
+    let detections: BTreeMap<_, _> =
+        super::detections_for_review(store, if compact { 0 } else { 6 * 1024 * 1024 })?
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
+            .collect();
     let inventory = store.inventory()?;
     let supplemental = supplement::view(store, &saved, &detections)?;
+    saved.show_aliases(&supplemental);
     let days: BTreeMap<_, _> = inventory
         .assets
         .iter()
@@ -624,7 +690,16 @@ pub fn review(store: &Store) -> Result<Review> {
         .filter_map(|a| a.capture_day.as_ref().map(|d| (a.id.clone(), d)))
         .collect();
     let mut groups = Vec::new();
+    let mut hidden = Vec::new();
+    let mut latest = None;
+    let mut covered = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut owners = BTreeMap::new();
     for group in saved.groups.iter().chain(&supplemental.groups) {
+        ensure!(
+            keys.insert(&group.id) && group.members.iter().all(|m| covered.insert(m)),
+            "Ambiguous animal membership"
+        );
         let rows: Vec<_> = group
             .members
             .iter()
@@ -650,10 +725,39 @@ pub fn review(store: &Store) -> Result<Review> {
         } else {
             vec![]
         };
+        for member in &group.members {
+            owners.insert(member, groups.len());
+        }
+        if group.label.is_none()
+            && let Some(order) = group
+                .members
+                .iter()
+                .filter_map(|m| saved.choices.hidden.get(m))
+                .max()
+        {
+            ensure!(
+                group.label.is_none()
+                    && group
+                        .members
+                        .iter()
+                        .all(|m| saved.choices.hidden.contains_key(m)),
+                "Ambiguous animal visibility"
+            );
+            hidden.push(group.id.clone());
+            if latest.is_none_or(|(n, _)| order > n) {
+                latest = Some((order, &group.id));
+            }
+        }
+        let kind = species(rows[0]);
+        let mixed_species = rows.iter().any(|d| species(d) != kind);
         groups.push(ReviewGroup {
             id: group.id.clone(),
             label: group.label.clone(),
-            species: species(rows[0]),
+            species: kind,
+            photo_ids: rows.iter().map(|d| d.source_id.clone()).collect(),
+            incompatible_groups: BTreeSet::new(),
+            dismissed: BTreeSet::new(),
+            has_conflicting_sightings: mixed_species,
             sightings: rows
                 .iter()
                 .map(|r| &r.source_id)
@@ -683,196 +787,90 @@ pub fn review(store: &Store) -> Result<Review> {
             }),
         });
     }
+    let constraints =
+        changes::Constraints::new(store, &saved, &detections, &supplemental.cannot_links)?;
+    constraints.describe(&owners, &mut groups);
     add_suggestions(&mut groups, &saved, &detections);
+    hidden.sort();
+    let last_hidden = latest
+        .filter(|(seq, _)| {
+            saved
+                .choices
+                .edits
+                .last()
+                .is_none_or(|e| **seq > e.sequence)
+        })
+        .map(|(_, id)| id.clone());
     groups.sort_by(|a, b| b.sightings.cmp(&a.sightings).then(a.id.cmp(&b.id)));
     Ok(Review {
         schema_version: VERSION.into(),
-        revision: hash(&(&saved, &groups, &supplemental.revision))?,
+        revision: hash(&(&store.run_id, &saved, &supplemental.revision))?,
         ready: saved.ready,
         reason: saved.reason,
         groups,
-        can_undo: !saved.undo.is_empty(),
+        can_undo: !saved.undo.is_empty() || !saved.choices.edits.is_empty(),
+        hidden,
+        last_hidden,
+        sequence: saved.sequence,
         embedded: saved.embedded,
         total: saved.observations.len(),
         supplemental_observations: supplemental.observations,
     })
 }
 
-pub fn apply(store: &Store, request: &Feedback) -> Result<Review> {
-    store.write(|tx| {
-        crate::workflow::pipeline::ensure_identity_review_open(store)?;
-        let current=review(store)?;
-        let expected=match request {Feedback::Edit{expected_revision,..}|Feedback::Undo{expected_revision}=>expected_revision};
-        ensure!(current.ready && &current.revision==expected,"Animal review changed; reload before editing");
-        let mut saved=state(store)?.context("Animal preview missing")?;
-        ensure!(saved.sequence<512 || matches!(request,Feedback::Undo{..}),"Animal feedback history limit reached");
-        let event=format!("animal-feedback-{}",hash(&(saved.sequence+1,&current.revision,request))?);
-        match request {
-            Feedback::Undo{..}=>saved.groups=saved.undo.pop().context("No animal feedback to undo")?,
-            Feedback::Edit{keep,merging,label,..}=> {
-                ensure!(!merging.is_empty() || label.is_some(),"Provide a name or select animals to merge");
-                ensure!(merging.len()<=MAX_REGIONS && !merging.contains(keep),"Invalid animal merge selection");
-                let mut ids:BTreeSet<_>=merging.iter().cloned().collect();
-                ensure!(ids.len()==merging.len(),"Repeated animal merge group");ids.insert(keep.clone());
-                ensure!(ids.iter().all(|id|current.groups.iter().any(|g|&g.id==id)),"Unknown or excluded animal review group");
-                if let Some(label)=label {ensure!(label.chars().count()<=120 && !label.chars().any(char::is_control),"Animal name must be at most 120 ordinary characters");}
-                let detections:BTreeMap<_,_>=super::detections(store)?.into_iter().map(|d|(d.id.clone(),d)).collect();
-                let supplemental = supplement::view(store, &saved, &detections)?;
-                let before = saved.groups.clone();
-                // Materialize only explicitly selected late groups. Keep full
-                // saved memberships (including temporarily excluded sources),
-                // not the visible subset returned by review().
-                saved.groups.extend(supplemental.groups.into_iter().filter(|g| ids.contains(&g.id)));
-                let members:BTreeSet<_>=saved.groups.iter().filter(|g|ids.contains(&g.id)).flat_map(|g|g.members.iter().cloned()).collect();
-                ensure!(!supplemental.cannot_links.iter().any(|(a,b)|members.contains(a)&&members.contains(b)),"Animal merge violates a physical cannot-link");
-                let visible:Vec<_>=members.iter().filter_map(|id|detections.get(id)).collect();
-                let duplicate_iou=duplicate_iou(store,&saved)?;
-                ensure!(visible.iter().enumerate().all(|(i,a)|visible.iter().skip(i+1).all(|b|compatible(a,b,duplicate_iou))),"Distinct animals in one source or different species cannot be merged");
-                saved.undo.push(before);
-                let mut result=saved.groups.iter().find(|g|&g.id==keep).unwrap().clone();
-                result.members=members;
-                result.label=current.groups.iter().find(|g| &g.id==keep).and_then(|g|g.label.clone());
-                if !merging.is_empty() {result.predecessors.extend(merging.iter().cloned());result.identity_assertion=Some(event.clone());}
-                if let Some(label)=label {result.label=(!label.trim().is_empty()).then(||label.trim().into());result.label_assertion=Some(event.clone());}
-                saved.groups.retain(|g|!ids.contains(&g.id));saved.groups.push(result);
+impl State {
+    // Use the same overlays in the gallery and publication, without
+    // writing imported labels into the participant's saved history.
+    fn show_aliases(&mut self, supplemental: &supplement::Supplement) {
+        for g in &mut self.groups {
+            if let Some(name) = supplemental.aliases.get(&g.id) {
+                g.label = Some(name.clone());
             }
         }
-        saved.sequence+=1;
-        let serialized=serde_json::to_string(&saved)?;
-        tx.set(&event,&json!({"schema_version":"animal-feedback-event-1","request":request,"before_revision":current.revision,"state":saved}).to_string())?;
-        tx.set(STATE,&serialized)?;
-        Ok(())
-    })?;
-    review(store)
+    }
 }
 
-/// Apply review to already physical model groups. An automatic group cannot
-/// collapse separate reviewed identities; only explicit merges may join groups.
-/// Review cannot add observations or defeat a physical cannot-link.
-pub fn bridge(store: &Store, base: &Membership) -> Result<Membership> {
-    let Some(saved) = state(store)? else {
-        return Ok(base.clone());
+fn report_state(store: &Store) -> Result<Option<State>> {
+    let Some(mut saved) = state(store)? else {
+        return Ok(None);
     };
-    if saved
-        .generation
-        .as_ref()
-        .is_some_and(|g| g != &base.generation)
+    if saved.ready
+        && store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM state WHERE key GLOB 'animal_alias:*')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
     {
-        return Ok(base.clone());
-    }
-    let mut result = base.clone();
-    let reviewed: BTreeMap<_, _> = saved
-        .groups
-        .iter()
-        .filter(|group| group.identity_assertion.is_some() || group.label.is_some())
-        .flat_map(|group| group.members.iter().map(|member| (member, &group.id)))
-        .collect();
-    result.groups.clear();
-    for group in &base.groups {
-        let mut parts: BTreeMap<Option<&String>, BTreeSet<String>> = BTreeMap::new();
-        for member in &group.members {
-            parts
-                .entry(reviewed.get(member).copied())
-                .or_default()
-                .insert(member.clone());
-        }
-        if parts.keys().filter(|review| review.is_some()).count() < 2 {
-            result.groups.push(group.clone());
-            continue;
-        }
-        // Leave unreviewed sightings unassigned to either competing identity.
-        // The unedited model membership remains available if feedback is undone.
-        for members in parts.into_values() {
-            let id = format!(
-                "AI{}",
-                hash(&("review-partition-v1", &base.generation, &group.id, &members))?
-            );
-            result.groups.push(identity::Group {
-                membership_revision: hash(&(&base.generation, &id, &members))?,
-                id,
-                generation: base.generation.clone(),
-                members,
-                predecessors: BTreeSet::from([group.membership_revision.clone()]),
-            });
-        }
-    }
-    for edited in saved.groups.iter().filter(|g| g.identity_link().is_some()) {
-        let matches: Vec<_> = result
-            .groups
-            .iter()
-            .filter(|g| !g.members.is_disjoint(&edited.members))
-            .cloned()
+        let detections = super::detections_for_review(store, 0)?
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
             .collect();
-        if matches.is_empty() {
-            continue;
-        }
-        let members: BTreeSet<_> = matches
-            .iter()
-            .flat_map(|g| g.members.iter().cloned())
-            .collect();
-        if result
-            .cannot_links
-            .iter()
-            .any(|(a, b)| members.contains(a) && members.contains(b))
-        {
-            continue;
-        }
-        let id = format!("AU{}", hash(&(&base.generation, &edited.id))?);
-        let revision = hash(&(&base.generation, &id, &members))?;
-        let predecessors = matches
-            .iter()
-            .filter(|g| g.membership_revision != revision)
-            .map(|g| g.membership_revision.clone())
-            .collect();
-        result.groups.retain(|g| g.members.is_disjoint(&members));
-        result.groups.push(identity::Group {
-            id,
-            generation: base.generation.clone(),
-            membership_revision: revision,
-            members,
-            predecessors,
-        });
+        let supplemental = supplement::view(store, &saved, &detections)?;
+        saved.show_aliases(&supplemental);
+        saved.groups.extend(
+            supplemental
+                .groups
+                .into_iter()
+                .filter(|g| g.label.is_some()),
+        );
     }
-    result.groups.sort_by(|a, b| a.id.cmp(&b.id));
-    identity::validate_revision(&result)?;
-    Ok(result)
-}
-
-pub fn labels(store: &Store, membership: &Membership) -> Result<BTreeMap<String, String>> {
-    let Some(saved) = state(store)? else {
-        return Ok(BTreeMap::new());
-    };
-    let mut labels = BTreeMap::new();
-    for edited in saved.groups.iter().filter(|g| g.label.is_some()) {
-        if let Some(group) = membership
-            .groups
-            .iter()
-            .filter(|g| !g.members.is_disjoint(&edited.members))
-            .max_by(|a, b| {
-                a.members
-                    .intersection(&edited.members)
-                    .count()
-                    .cmp(&b.members.intersection(&edited.members).count())
-                    .then(b.id.cmp(&a.id))
-            })
-        {
-            labels.insert(group.id.clone(), edited.label.clone().unwrap());
-        }
-    }
-    Ok(labels)
+    Ok(Some(saved))
 }
 
 pub fn observation_labels(store: &Store) -> Result<BTreeMap<String, String>> {
-    Ok(state(store)?
+    Ok(names_by_observation(report_state(store)?.as_ref()))
+}
+fn names_by_observation(saved: Option<&State>) -> BTreeMap<String, String> {
+    saved
         .into_iter()
-        .flat_map(|s| s.groups)
-        .filter_map(|g| g.label.map(|label| (g.members, label)))
+        .flat_map(|s| &s.groups)
+        .filter_map(|g| g.label.as_ref().map(|label| (&g.members, label)))
         .flat_map(|(members, label)| {
             members
-                .into_iter()
-                .map(move |member| (member, label.clone()))
+                .iter()
+                .map(move |member| (member.clone(), label.clone()))
         })
-        .collect())
+        .collect()
 }
 
 /// Explicit participant identity links for presentation. This reads only saved
@@ -883,28 +881,6 @@ pub(crate) struct DisplayIdentity {
     pub members: BTreeSet<String>,
     pub label: Option<String>,
     pub assertion: String,
-}
-
-pub(crate) fn display_identities(store: &Store) -> Result<Vec<DisplayIdentity>> {
-    let Some(saved) = state(store)? else {
-        return Ok(Vec::new());
-    };
-    Ok(saved
-        .groups
-        .into_iter()
-        .filter_map(|group| {
-            group
-                .identity_link()
-                .cloned()
-                .map(|assertion| DisplayIdentity {
-                    id: group.id,
-                    generation: saved.generation.clone(),
-                    members: group.members,
-                    label: group.label,
-                    assertion,
-                })
-        })
-        .collect())
 }
 
 /// Explicit merges, and names given to a group of several sightings, are the
@@ -1027,6 +1003,7 @@ mod tests {
             groups: groups.clone(),
             sequence: 0,
             undo: vec![],
+            choices: Choices::default(),
             grouping: Some(PreviewPolicy {
                 version: PREVIEW_POLICY.into(),
                 matching: Some(policy),
@@ -1039,6 +1016,10 @@ mod tests {
                 id: g.id.clone(),
                 label: None,
                 species: "dog".into(),
+                photo_ids: BTreeSet::new(),
+                incompatible_groups: BTreeSet::new(),
+                dismissed: BTreeSet::new(),
+                has_conflicting_sightings: false,
                 sightings: 1,
                 distinct_days: 1,
                 thumbnails: vec![],
@@ -1096,6 +1077,10 @@ mod tests {
                 id: g.id.clone(),
                 label: None,
                 species: "dog".into(),
+                photo_ids: BTreeSet::new(),
+                incompatible_groups: BTreeSet::new(),
+                dismissed: BTreeSet::new(),
+                has_conflicting_sightings: false,
                 sightings: g.members.len(),
                 distinct_days: 1,
                 thumbnails: vec![],
@@ -1140,6 +1125,7 @@ mod tests {
             groups: groups.clone(),
             sequence: 0,
             undo: vec![],
+            choices: Choices::default(),
             grouping: Some(PreviewPolicy {
                 version: PREVIEW_POLICY.into(),
                 matching: Some(policy),

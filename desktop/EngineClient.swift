@@ -119,7 +119,8 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
 
     /// View cancellation stops reads. Explicit stop/shutdown owns durable edits.
     private static let cancellableReads: Set<String> = [
-        "inventory", "status", "people", "suggest-people", "pilot-status",
+        "review-snapshot", "face-thumbnails", "inventory", "status", "people", "suggest-people",
+        "pilot-status",
         "evidence", "visual-status", "sample-status", "inspect",
         "published-dossier", "publication-evidence", "publication-source-evidence",
         "extract-publication-source", "animal-model-status",
@@ -129,7 +130,7 @@ final class EngineClient: EngineCalling, @unchecked Sendable {
         "analysis-assets-status", "animal-review", "animal-review-thumbnails",
     ]
     private static let independentCommands = cancellableReads.union([
-        "refine-people", "extract", "feedback", "undo",
+        "review-change", "refine-people", "extract", "feedback", "undo",
         "locate-publication-source",
         "import-map-pack", "remove-map-pack", "prepare-animal-model",
         "install-analysis-assets", "animal-feedback", "export-dossier",

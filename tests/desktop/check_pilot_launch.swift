@@ -329,7 +329,7 @@ elif command=='run-pilot':
  (work/'dossier.md').write_text('# Your dossier\n')
  result={'available':True,'plan':{'state':'complete','stage':'finished','percent':p,'completed':['export']}}
  (work/'status.json').write_text(json.dumps(result));print(json.dumps(result))
-elif command=='people':print('[]')
+elif command=='review-snapshot':print(json.dumps(dict(token="fixture",no_faces_found=False,people=dict(revision="p",sequence=0,groups=[]),animals=dict(schema_version="animal-review-1",revision="a",sequence=0,ready=True,hidden=[],can_undo=False,groups=[],embedded=0,total=0))))
 else:print('{}')
 """#
         try script.write(to:engine,atomically:true,encoding:.utf8)
@@ -411,10 +411,10 @@ else:print('{}')
         try await Task.sleep(for:.milliseconds(300))
         precondition(!fromLaunch.busy && fromLaunch.pilotState == .awaitingFaceReview,"A launch argument advanced face review")
         let draft = Person(id: "draft", label: nil, owner: false, distinctAssets: 1, faces: [], differentFrom: [])
-        fromLaunch.personToEdit = draft
+        fromLaunch.draft = ReviewDraft(.person(draft))
         precondition(!fromLaunch.canFinishFaceReview && !fromLaunch.finishFaceReview(), "Completion discarded an open face editor")
-        precondition(fromLaunch.personToEdit?.id == draft.id && !fromLaunch.busy)
-        fromLaunch.personToEdit = nil // Explicit save/discard closes the editor.
+        precondition(fromLaunch.draft?.original.key == draft.id && !fromLaunch.busy)
+        fromLaunch.cancelReview() // Explicit save/discard closes the editor.
         fromLaunch.people = [draft]
         precondition(!fromLaunch.canFinishFaceReview, "Continue needs one person marked ‘This is me’")
         fromLaunch.people = [Person(id: "me", label: nil, owner: true, distinctAssets: 1, faces: [], differentFrom: [])]

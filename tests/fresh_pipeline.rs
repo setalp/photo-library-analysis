@@ -162,9 +162,29 @@ fn combined_feedback_waits_before_source_inference_then_publishes_without_names(
         .to_string();
     assert!(refused.contains("This is me"), "{refused}");
     assert_eq!(pipeline::status(&store).unwrap()["plan"], waiting["plan"]);
+    let snapshot = library_atlas::review::snapshot(&store).unwrap();
     pipeline_fixture::mark_owner(&store);
-    let continued =
-        pipeline::run(&mut store, opts(&[], Some("freeze")), true, None, |_| {}).unwrap();
+    let stale = pipeline::run_checked(
+        &mut store,
+        opts(&[], Some("freeze")),
+        true,
+        snapshot["token"].as_str(),
+        None,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("review_changed"));
+    assert_eq!(pipeline::status(&store).unwrap()["plan"], waiting["plan"]);
+    let current = library_atlas::review::snapshot(&store).unwrap();
+    let continued = pipeline::run_checked(
+        &mut store,
+        opts(&[], Some("freeze")),
+        true,
+        current["token"].as_str(),
+        None,
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(
         continued["plan"]["outcomes"]["face_review"]["outcome"],
         "user_confirmed"

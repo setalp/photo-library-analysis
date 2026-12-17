@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 mod feedback_replay;
+mod review;
+pub use review::*;
 mod identity;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -516,30 +518,65 @@ fn active_edits(store: &Store) -> Result<Vec<Edit>> {
         .filter(|(_, a, _)| a == "undo")
         .filter_map(|(_, _, b)| b["seq"].as_i64())
         .collect();
-    Ok(edits
-        .into_iter()
-        .filter(|(seq, action, _)| action != "undo" && !undone.contains(seq))
-        .collect())
+    // A restore releases only the addressed faces of a hide. The siblings
+    // of a subsequently undone merge remain independently restorable.
+    let mut released = BTreeSet::new();
+    let mut partitions = BTreeSet::new();
+    let mut active = Vec::new();
+    for (seq, action, mut body) in edits.into_iter().rev() {
+        if action == "undo" || undone.contains(&seq) {
+            continue;
+        }
+        if action == "restore" {
+            if let Some(ids) = body.get("partitions") {
+                partitions.extend(serde_json::from_value::<Vec<i64>>(ids.clone())?);
+            }
+            released.extend(serde_json::from_value::<Vec<String>>(
+                body["faces"].clone(),
+            )?);
+            continue;
+        }
+        if action == "hide" {
+            // Keep the original boundary if selective Undo reunited a hidden
+            // sibling. Restore changes visibility without erasing that boundary.
+            body["partition"] = body["faces"].clone();
+            let faces = body["faces"].as_array_mut().context("Invalid hide")?;
+            faces.retain(|id| !released.contains(id.as_str().unwrap_or("")));
+            if faces.is_empty() {
+                if partitions.contains(&seq) {
+                    active.push((seq, "boundary".to_owned(), body));
+                }
+                continue;
+            }
+        }
+        active.push((seq, action, body));
+    }
+    active.reverse();
+    Ok(active)
 }
 
 /// Rejections bind immutable face IDs, so renaming, splitting and merging cannot
 /// silently remove a participant's different-person decision.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Rejection {
     left: BTreeSet<String>,
     right: BTreeSet<String>,
 }
 fn rejections(edits: &[Edit]) -> Result<Vec<Rejection>> {
-    edits
-        .iter()
-        .filter(|(_, action, _)| action == "reject")
-        .map(|(_, _, body)| {
-            Ok(Rejection {
+    let mut out = Vec::new();
+    for (_, action, body) in edits {
+        if action == "reject" {
+            out.push(Rejection {
                 left: serde_json::from_value(body["left_faces"].clone())?,
                 right: serde_json::from_value(body["right_faces"].clone())?,
-            })
-        })
-        .collect()
+            });
+        } else if action == "decision" {
+            out.extend(serde_json::from_value::<Vec<Rejection>>(
+                body["dismissals"].clone(),
+            )?);
+        }
+    }
+    Ok(out)
 }
 fn conflicts(a: &[Face], b: &[Face], rejected: &[Rejection]) -> bool {
     rejected.iter().any(|r| {
@@ -636,7 +673,8 @@ pub fn tag_suggestions(store: &Store, groups: &[Person]) -> Result<BTreeMap<Stri
         return Ok(BTreeMap::new());
     }
     let mut faces_per_asset = BTreeMap::<&str, usize>::new();
-    for face in groups.iter().flat_map(|group| &group.faces) {
+    let detected = faces(store)?;
+    for face in &detected {
         *faces_per_asset.entry(&face.asset).or_default() += 1;
     }
     let leader = |counts: BTreeMap<&str, usize>| {
@@ -650,7 +688,12 @@ pub fn tag_suggestions(store: &Store, groups: &[Person]) -> Result<BTreeMap<Stri
     };
     let mut suggestions = BTreeMap::new();
     for group in groups {
-        let assets: BTreeSet<&str> = group.faces.iter().map(|f| f.asset.as_str()).collect();
+        let assets: BTreeSet<&str> = group
+            .faces
+            .iter()
+            .filter(|f| !excluded.contains(&f.asset))
+            .map(|f| f.asset.as_str())
+            .collect();
         let (mut strong, mut weak) = (BTreeMap::new(), BTreeMap::new());
         for asset in &assets {
             let Some(names) = tags.get(asset) else {
@@ -696,73 +739,6 @@ pub fn people_for_review(store: &Store) -> Result<Value> {
     Ok(rows)
 }
 
-/// Similarity ranks human review candidates; it never merges or labels a face.
-/// Groups carrying the same Google Photos name as the reference come first.
-pub fn merge_suggestions(store: &Store, person: &str) -> Result<Value> {
-    let _snapshot = store.snapshot()?;
-    let excluded = crate::evidence::excluded(store)?;
-    let groups = people(store)?;
-    let names = tag_suggestions(store, &groups)?;
-    let same_name = |id: &str| {
-        names
-            .get(person)
-            .is_some_and(|name| names.get(id) == Some(name))
-    };
-    let reference = groups
-        .iter()
-        .find(|p| p.id == person)
-        .context("Unknown person")?;
-    let reference_faces: Vec<_> = reference
-        .faces
-        .iter()
-        .filter(|f| !excluded.contains(&f.asset))
-        .collect();
-    let mut candidates = Vec::new();
-    for group in &groups {
-        if group.id == person || reference.different_from.contains(&group.id) {
-            continue;
-        }
-        let mut best = None;
-        for right in group.faces.iter().filter(|f| !excluded.contains(&f.asset)) {
-            for left in &reference_faces {
-                let score = cosine(&left.embedding, &right.embedding);
-                if score.is_finite()
-                    && best.is_none_or(|(prev, l, r)| {
-                        score > prev || (score == prev && (&left.id, &right.id) < (l, r))
-                    })
-                {
-                    best = Some((score, &left.id, &right.id));
-                }
-            }
-        }
-        if let Some((score, left, right)) = best {
-            let mut row = json!({"person_id":group.id,"reference_face":left,"candidate_face":right,"similarity":score});
-            if same_name(&group.id) {
-                row["same_google_photos_name"] = json!(true);
-            }
-            candidates.push((score, &group.id, row));
-        }
-    }
-    candidates.sort_by(|a, b| {
-        same_name(b.1)
-            .cmp(&same_name(a.1))
-            .then(b.0.total_cmp(&a.0))
-            .then(a.1.cmp(b.1))
-    });
-    // Every same-name group is suggested, even past the usual twelve.
-    let named = candidates.iter().filter(|(_, id, _)| same_name(id)).count();
-    let suggestions: Vec<_> = candidates
-        .iter()
-        .take_while(|(score, id, _)| same_name(id) || *score >= 0.35)
-        .take(named.max(12))
-        .map(|(_, _, row)| row)
-        .collect();
-    let ranked: Vec<_> = candidates.iter().map(|(_, _, row)| row).collect();
-    Ok(
-        json!({"person":person,"suggestions":suggestions,"ranked":ranked,"basis":"development similarity ranking for participant review; not an identity decision"}),
-    )
-}
-
 pub fn freeze_identity_base(store: &Store) -> Result<()> {
     let tx = store.edit()?;
     people_with_base(store, true)?;
@@ -801,6 +777,21 @@ fn regrouping_feedback(merges: &[crate::face_clustering::Merge]) -> Value {
 }
 
 fn people_with_base(store: &Store, persist: bool) -> Result<Vec<Person>> {
+    Ok(catalog(store, persist)?
+        .into_iter()
+        .filter(|(p, _)| !p)
+        .map(|(_, p)| p)
+        .collect())
+}
+fn catalog(store: &Store, persist: bool) -> Result<Vec<(bool, Person)>> {
+    replay_catalog(store, persist, &mut feedback_replay::Replay::default())
+}
+
+fn replay_catalog(
+    store: &Store,
+    persist: bool,
+    replay: &mut feedback_replay::Replay,
+) -> Result<Vec<(bool, Person)>> {
     // Conservative complete-link hypotheses. This is a development policy,
     // never a validated identity claim or relationship label.
     if store.get("candidates")?.is_some() {
@@ -817,230 +808,9 @@ fn people_with_base(store: &Store, persist: bool) -> Result<Vec<Person>> {
             "Finish face scouting before reviewing identities"
         );
     }
-    identity::people(store, faces(store)?, persist)
-}
-
-pub fn feedback(store: &Store, action: &str, body: Value) -> Result<()> {
-    let tx = store.edit()?;
-    feedback_inner(&tx, action, body)?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn feedback_inner(
-    tx: &crate::store::WriteSession<'_>,
-    action: &str,
-    mut body: Value,
-) -> Result<()> {
-    let store = tx.store();
-    crate::workflow::pipeline::ensure_identity_review_open(store)?;
-    ensure!(
-        [
-            "name",
-            "owner",
-            "merge",
-            "merge_many",
-            "review_person",
-            "split",
-            "reject",
-            "hide",
-            "auto_group",
-            "undo"
-        ]
-        .contains(&action),
-        "Unsupported identity feedback"
-    );
-    let persons = people_with_base(store, true)?;
-    match action {
-        "auto_group" => {
-            let merges = refinement_plan(store, &persons)?;
-            ensure!(
-                !merges.is_empty(),
-                "No further groups meet the automatic matching safeguards"
-            );
-            body = regrouping_feedback(&merges);
-        }
-        "hide" => {
-            let ids: Vec<String> = if let Some(ids) = body.get("people") {
-                serde_json::from_value(ids.clone())?
-            } else {
-                vec![body["person"].as_str().context("Missing person")?.into()]
-            };
-            ensure!(
-                !ids.is_empty() && ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
-                "Choose distinct groups to ignore"
-            );
-            for id in ids {
-                let person = persons
-                    .iter()
-                    .find(|p| p.id == id)
-                    .context("Unknown person")?;
-                // Resolve membership from the same transaction and keep each
-                // dismissal as a separate, undoable feedback entry.
-                record_feedback(
-                    tx,
-                    action,
-                    json!({"person":id,"faces":person.faces.iter().map(|f| &f.id).collect::<Vec<_>>()}),
-                )?;
-            }
-            return Ok(());
-        }
-        "owner" if body.get("person").is_some_and(Value::is_null) => {}
-        "name" | "owner" => ensure!(
-            persons
-                .iter()
-                .any(|p| Some(p.id.as_str()) == body["person"].as_str()),
-            "Unknown person"
-        ),
-        "merge_many" | "review_person" => {
-            let keep = body["keep"].as_str().context("Missing primary group")?;
-            let remove: Vec<String> = serde_json::from_value(body["remove"].clone())?;
-            if action == "review_person" {
-                if let Some(owner) = body.get("owner") {
-                    ensure!(owner.is_boolean(), "Invalid owner selection");
-                }
-                ensure!(
-                    !remove.is_empty()
-                        || body.get("label").is_some()
-                        || body.get("owner").is_some(),
-                    "Make a change before saving the review"
-                );
-            } else {
-                ensure!(!remove.is_empty(), "Choose at least one group to merge");
-            }
-            let ids: BTreeSet<_> = std::iter::once(keep)
-                .chain(remove.iter().map(String::as_str))
-                .collect();
-            ensure!(
-                ids.len() == remove.len() + 1,
-                "Each merge group must be distinct"
-            );
-            let selected: Vec<_> = persons
-                .iter()
-                .filter(|p| ids.contains(p.id.as_str()))
-                .collect();
-            ensure!(
-                selected.len() == ids.len(),
-                "A selected group changed; refresh before merging"
-            );
-            ensure!(
-                selected
-                    .iter()
-                    .all(|p| p.different_from.iter().all(|id| !ids.contains(id.as_str()))),
-                "Selected groups were marked as different people; undo that decision before merging"
-            );
-            if let Some(label) = body.get("label") {
-                ensure!(
-                    label.is_string() && label.as_str().unwrap().chars().count() <= 120,
-                    "The name must be at most 120 characters"
-                );
-            }
-            // Merging a named group into an unnamed one with the name field
-            // left blank keeps the merged group's name: a blank field there
-            // means no name was typed, not that the name should be removed.
-            // With several different names merged, the blank stays blank.
-            let blank = body["label"].as_str().is_some_and(|l| l.trim().is_empty());
-            let keep_named = selected
-                .iter()
-                .any(|p| p.id == keep && p.label.as_deref().is_some_and(|l| !l.trim().is_empty()));
-            if blank && !remove.is_empty() && !keep_named {
-                let names: BTreeSet<&str> = selected
-                    .iter()
-                    .filter(|p| p.id != keep)
-                    .filter_map(|p| p.label.as_deref())
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                if names.len() == 1 {
-                    body["label"] = json!(names.first().unwrap());
-                }
-            }
-        }
-        "merge" => {
-            for key in ["keep", "remove"] {
-                ensure!(
-                    persons
-                        .iter()
-                        .any(|p| Some(p.id.as_str()) == body[key].as_str()),
-                    "Unknown merge identity"
-                );
-            }
-            ensure!(
-                body["keep"] != body["remove"],
-                "Cannot merge an identity with itself"
-            );
-            let left = persons
-                .iter()
-                .find(|p| Some(p.id.as_str()) == body["keep"].as_str())
-                .unwrap();
-            ensure!(
-                !left.different_from.iter().any(|id| body["remove"] == *id),
-                "These faces were marked as different people; undo that decision before merging"
-            );
-        }
-        "reject" => {
-            let left = persons
-                .iter()
-                .find(|p| Some(p.id.as_str()) == body["left"].as_str())
-                .context("Unknown left identity")?;
-            let right = persons
-                .iter()
-                .find(|p| Some(p.id.as_str()) == body["right"].as_str())
-                .context("Unknown right identity")?;
-            ensure!(
-                left.id != right.id,
-                "Split an incorrect face before marking two groups as different people"
-            );
-            ensure!(
-                !left.different_from.contains(&right.id),
-                "These groups are already marked as different people"
-            );
-            body["left_faces"] = json!(left.faces.iter().map(|f| &f.id).collect::<Vec<_>>());
-            body["right_faces"] = json!(right.faces.iter().map(|f| &f.id).collect::<Vec<_>>());
-        }
-        "split" => ensure!(
-            persons.iter().any(|p| p.faces.len() > 1
-                && p.faces
-                    .iter()
-                    .any(|f| Some(f.id.as_str()) == body["face"].as_str())),
-            "Face is not in a splittable group"
-        ),
-        "undo" => {
-            let seq = body["seq"].as_i64().context("Missing feedback sequence")?;
-            let exists: i64 = store.db.query_row(
-                "SELECT count(*) FROM feedback WHERE seq=? AND action<>'undo'",
-                [seq],
-                |r| r.get(0),
-            )?;
-            ensure!(exists == 1, "Feedback action cannot be undone");
-        }
-        _ => {}
-    }
-    record_feedback(tx, action, body)
+    identity::people(store, faces(store)?, persist, replay)
 }
 
 fn record_feedback(tx: &crate::store::WriteSession<'_>, action: &str, body: Value) -> Result<()> {
     tx.append_feedback(action, &body)
-}
-
-pub fn undo_last(store: &Store) -> Result<()> {
-    let tx = store.edit()?;
-    crate::workflow::pipeline::ensure_identity_review_open(store)?;
-    let rows: Vec<_> = store.feedback_rows()?.into_iter().rev().collect();
-    let mut undone = BTreeSet::new();
-    for (_, action, body) in &rows {
-        if action == "undo"
-            && let Some(seq) = serde_json::from_str::<Value>(body)?["seq"].as_i64()
-        {
-            undone.insert(seq);
-        }
-    }
-    let seq = rows
-        .iter()
-        .find(|(seq, action, _)| action != "undo" && !undone.contains(seq))
-        .map(|r| r.0)
-        .context("No identity edit is available to undo")?;
-    feedback_inner(&tx, "undo", json!({"seq":seq}))?;
-    tx.commit()?;
-    Ok(())
 }

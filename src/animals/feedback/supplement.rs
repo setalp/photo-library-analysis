@@ -6,6 +6,7 @@ const VERSION: &str = "animal-review-supplement-1";
 pub(super) struct Supplement {
     pub groups: Vec<Group>,
     pub revision: String,
+    pub aliases: BTreeMap<String, String>,
     pub cannot_links: BTreeSet<(String, String)>,
     pub observations: usize,
 }
@@ -30,23 +31,69 @@ pub(super) fn view(
     let model = models
         .iter()
         .find(|m| saved.generation.as_ref().is_none_or(|g| g == &m.generation));
+    // Old model aliases belong only to unedited, fully covered groups.
+    // Never use a partial overlap to name the rest of a frozen preview.
+    let mut by_member = BTreeMap::new();
+    if let Some(model) = model {
+        let mut query = store
+            .db
+            .prepare("SELECT key,value FROM state WHERE key GLOB 'animal_alias:*'")?;
+        let names = query
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        if !names.is_empty() {
+            for group in &model.groups {
+                if let Some(alias) = names
+                    .get(&format!("animal_alias:{}", group.id))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    for member in &group.members {
+                        by_member.insert(member, alias.clone());
+                    }
+                }
+            }
+        }
+    }
+    // A label restored by identity-only Undo takes precedence over a
+    // dormant hide, just as it does for a participant-entered name.
+    let mut aliases = BTreeMap::new();
+    for g in &saved.groups {
+        if g.label.is_none()
+            && g.label_assertion.is_none()
+            && g.identity_assertion.is_none()
+            && let Some(name) = g.members.first().and_then(|id| by_member.get(id))
+            && g.members.iter().all(|id| by_member.get(id) == Some(name))
+        {
+            aliases.insert(g.id.clone(), name.clone());
+        }
+    }
     let covered: BTreeSet<_> = saved.groups.iter().flat_map(|g| &g.members).collect();
     let mut remaining: BTreeSet<_> = detections
         .keys()
         .filter(|id| !covered.contains(id))
         .cloned()
         .collect();
-    let observations = detections
+    let original: BTreeSet<_> = detections
         .keys()
         .filter(|id| !saved.observations.contains(*id))
-        .count();
+        .cloned()
+        .collect();
+    // Keep the boundaries of hidden late groups. Assess an entire proposed
+    // model group before removing hidden members, otherwise a hide can make a
+    // previously invalid cluster appear valid.
+    let observations = original.len();
     let mut groups = Vec::new();
+    for group in &saved.choices.late {
+        if group.members.iter().any(|m| remaining.contains(m)) {
+            remaining.retain(|m| !group.members.contains(m));
+            groups.push(group.clone());
+        }
+    }
     let duplicate_iou = duplicate_iou(store, saved)?;
     if saved.ready {
         if let Some(model) = model {
             for group in &model.groups {
-                let members: BTreeSet<_> =
-                    group.members.intersection(&remaining).cloned().collect();
+                let members: BTreeSet<_> = group.members.intersection(&original).cloned().collect();
                 if members.is_empty()
                     || cannot_links
                         .iter()
@@ -60,10 +107,12 @@ pub(super) fn view(
                 {
                     continue;
                 }
+                let members: BTreeSet<_> = members.intersection(&remaining).cloned().collect();
+                if members.is_empty() {
+                    continue;
+                }
                 remaining.retain(|id| !members.contains(id));
-                let label = store
-                    .get(&format!("animal_alias:{}", group.id))?
-                    .filter(|s| !s.trim().is_empty());
+                let label = members.first().and_then(|id| by_member.get(id)).cloned();
                 groups.push(make_group(members, Some(&model.generation), label)?);
             }
         }
@@ -86,9 +135,20 @@ pub(super) fn view(
             )
         })
         .collect();
+    // Legacy aliases can change independently of either model cache.
+    let revision = crate::prediction::fingerprint(&(
+        VERSION,
+        base,
+        current,
+        duplicate_iou,
+        guards,
+        &groups,
+        &aliases,
+    ))?;
     Ok(Supplement {
         groups,
-        revision: crate::prediction::fingerprint(&(VERSION, base, current, duplicate_iou, guards))?,
+        aliases,
+        revision,
         cannot_links,
         observations,
     })

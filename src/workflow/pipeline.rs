@@ -662,13 +662,23 @@ pub fn run(
     o: Options<'_>,
     finish_review: bool,
     assets: Option<&Path>,
+    progress: impl FnMut(Progress),
+) -> Result<Value> {
+    run_checked(s, o, finish_review, None, assets, progress)
+}
+pub fn run_checked(
+    s: &mut Store,
+    o: Options<'_>,
+    finish_review: bool,
+    expected_review: Option<&str>,
+    assets: Option<&Path>,
     mut progress: impl FnMut(Progress),
 ) -> Result<Value> {
     let mut same_stage = None;
     let mut consecutive = 0;
     let mut last_successes = -1i64;
     loop {
-        let result = run_once(s, o, finish_review, assets, &mut progress);
+        let result = run_once(s, o, finish_review, expected_review, assets, &mut progress);
         if o.stop_after.is_some() {
             return result;
         }
@@ -740,6 +750,7 @@ fn run_once(
     s: &mut Store,
     o: Options<'_>,
     finish_review: bool,
+    expected_review: Option<&str>,
     assets: Option<&Path>,
     mut progress: impl FnMut(Progress),
 ) -> Result<Value> {
@@ -904,7 +915,18 @@ fn run_once(
         // Only a completed face scan that found no face at all leaves no one
         // to mark; that run continues without an owner. Hidden groups still
         // count as faces found.
-        let owners = scouting::people(s)?.iter().filter(|p| p.owner).count();
+        if let Some(token) = expected_review {
+            let snapshot = crate::review::snapshot(s)?;
+            ensure!(
+                snapshot["token"] == token && snapshot["animals"]["ready"] == true,
+                "review_changed: Review the updated choices before continuing."
+            );
+        }
+        let excluded = crate::evidence::excluded(s)?;
+        let owners = scouting::people(s)?
+            .iter()
+            .filter(|p| p.owner && p.faces.iter().any(|f| !excluded.contains(&f.asset)))
+            .count();
         ensure!(
             owners == 1 || (owners == 0 && scouting::no_faces_found(s)?),
             "Mark one person as \u{201c}This is me\u{201d} before continuing analysis"

@@ -3,9 +3,23 @@ import Foundation
 import SwiftUI
 
 @MainActor final class AtlasModel: ObservableObject {
-    let faceReview = FaceReviewState()
-    let animalReview = AnimalReviewState()
-    @Published var animalToEdit: AnimalReviewGroup?
+    @Published var catalog: ReviewCatalog?
+    @Published var draft: ReviewDraft?
+    @Published var showingReviewSummary = false
+    @Published var reviewNotice = ""
+    @Published var reviewFailure: String?
+    @Published var reloadRequired = false
+    @Published var inlineUndo: ReviewUndo?
+    var lastHideCount = 0
+    var inlineUndoTitle: String {
+        guard inlineUndo?.hide == true else { return "Undo save" }
+        return lastHideCount > 1 ? "Undo last hide" : "Undo hide"
+    }
+    @Published var pendingHides = Set<String>()
+    var hideQueue: [FeedbackIdentity] = []
+    var reviewWriter: Task<Void, Never>?
+    var readingReview = ReviewRequestGate()
+    var thumbnails = ReviewThumbnails()
     @Published var runVersion: String?
     @Published var etaKind: String?
     @Published var etaBasis: String?
@@ -30,10 +44,7 @@ import SwiftUI
             unobservedPhotos = 0
             powerNotice = nil
             runVersion = nil
-            animalToEdit = nil
-            preselectedAnimalMergeGroups = []
-            animalRequests.invalidate()
-            animalReview.clear()
+            resetReview()
             hasFreshPipeline = false
             pipelineResumable = false
             pipelineBlockedReason = nil
@@ -45,38 +56,20 @@ import SwiftUI
             pilotActivity = nil
             pilotRequestSeconds = nil
             reviewLockedByPreview = false
-            personToEdit = nil
-            reviewNotice = ""
-            pendingIgnores.removeAll()
-            optimisticIgnores.removeAll()
-            savingIgnores = false
-            faceReview.recentPerson = nil
         }
     }
-    @Published var people: [Person] = [] {
-        didSet {
-            faceReview.people = people
-        }
-    }
-    @Published var reviewNotice = ""
-    @Published var busy = false { didSet { syncReviewAvailability() } }
-    @Published var analysisActive = false { didSet { syncReviewAvailability() } }
-    @Published var reviewBusy = false { didSet { syncReviewAvailability() } }
+    @Published var people: [Person] = []
+    @Published var busy = false
+    @Published var analysisActive = false
+    @Published var reviewBusy = false
     @Published var refreshing = false
     var refreshQueued = false
-    @Published var savingIgnores = false {
-        didSet {
-            faceReview.savingIgnores = savingIgnores
-            syncReviewAvailability()
-        }
-    }
-    var pendingIgnores: [Person] = []
-    var optimisticIgnores = Set<String>()
+    var savingIgnores: Bool { !pendingHides.isEmpty }
     @Published private(set) var isShuttingDown = false
     var working: Bool { busy || reviewBusy || refreshing || savingIgnores || isShuttingDown }
     var canFinishFaceReview: Bool {
-        pilotState == .awaitingFaceReview && !working && personToEdit == nil
-            && animalToEdit == nil && (!hasCombinedFeedback || animalReview.ready)
+        pilotState == .awaitingFaceReview && !working && draft == nil && !reloadRequired
+            && (!hasCombinedFeedback || catalog?.snapshot.animals.ready == true)
             && !faceReviewPending && !reviewLockedByPreview && modelDirectory != nil
             && ownerChosen && pipelineBlockedReason == nil
     }
@@ -84,17 +77,28 @@ import SwiftUI
     /// engine refuses Continue without exactly one, unless a completed face
     /// scan found no face at all. Hiding everyone is not the same thing.
     var ownerChosen: Bool {
-        people.filter(\.owner).count == 1 || (noFacesFound && people.isEmpty)
+        if hasCombinedFeedback {
+            guard let snapshot = catalog?.snapshot else { return false }
+            return snapshot.people.groups.filter { $0.owner && $0.hidden != true }.count == 1
+                || (snapshot.noFacesFound && snapshot.people.groups.isEmpty)
+        }
+        return people.filter(\.owner).count == 1 || (noFacesFound && people.isEmpty)
     }
     /// Continue would make a report with no owner; the app asks first.
-    var continuesWithoutOwner: Bool { noFacesFound && people.filter(\.owner).isEmpty }
+    var continuesWithoutOwner: Bool {
+        if hasCombinedFeedback {
+            return catalog?.snapshot.noFacesFound == true
+                && catalog?.snapshot.people.groups.isEmpty == true
+        }
+        return noFacesFound && people.isEmpty
+    }
     @Published var noFacesFound = false
     var runTask: Task<Void, Never>?
     var pendingModelAction: (() -> Void)?
     var pendingAssetAction: (() -> Void)?
     var canReview: Bool { !reviewBusy && (!busy || analysisActive) }
-    @Published var faceReviewPending = false { didSet { syncReviewAvailability() } }
-    @Published var reviewLockedByPreview = false { didSet { syncReviewAvailability() } }
+    @Published var faceReviewPending = false
+    @Published var reviewLockedByPreview = false
     /// People and pets can be edited only while the run waits at the review;
     /// after Continue analysis they are final.
     var canReviewPeople: Bool {
@@ -102,16 +106,10 @@ import SwiftUI
             && !reviewLockedByPreview
     }
     @Published var overallETA: Double?
-    @Published var error: String? {
-        didSet { if faceReview.error != error { faceReview.error = error } }
-    }
+    @Published var error: String?
     @Published var percent = 1
-    @Published var personToEdit: Person?
-    var preselectedMergeGroups: Set<String> = []
-    var preselectedAnimalMergeGroups: Set<String> = []
-    @Published var excluded = Set<String>()
     @Published var modelDirectory: URL?
-    @Published var pilotState: RunState? { didSet { syncReviewAvailability() } }
+    @Published var pilotState: RunState?
     @Published var pilotPhase: PipelineStage?
     @Published var pilotPhaseFraction = 0.0
     @Published var pilotActivity: String?
@@ -127,15 +125,6 @@ import SwiftUI
     /// Why an unfinished run can never continue (for example it was started
     /// by another app version); the person starts a new run instead.
     @Published var pipelineBlockedReason: String?
-    func syncReviewAvailability() {
-        if faceReview.busy != reviewBusy { faceReview.busy = reviewBusy }
-        if faceReview.allowed != canReviewPeople { faceReview.allowed = canReviewPeople }
-        let animalsBusy = reviewBusy || savingIgnores
-        if animalReview.busy != animalsBusy { animalReview.busy = animalsBusy }
-        if animalReview.allowed != canReviewPeople { animalReview.allowed = canReviewPeople }
-    }
-    var peopleRequests = ReviewRequestGate()
-    var animalRequests = ReviewRequestGate()
     var pilotStatusRequests = ReviewRequestGate()
     var pipelineStatusError: String?
     var cancelled: Bool {
@@ -147,6 +136,8 @@ import SwiftUI
     }
     func shutdown() async {
         isShuttingDown = true
+        draft?.stopRanking()
+        await reviewWriter?.value
         runController.cancelled = true
         pendingModelAction = nil
         pendingAssetAction = nil

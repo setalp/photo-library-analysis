@@ -271,6 +271,38 @@ pub struct Projection {
     pub inputs: Vec<CropInput>,
     pub contexts: Vec<ObservedContext>,
 }
+/// Both pre-publication scope and the proof graph need the same source-bound
+/// regions. Discard stale detector coordinates before either can use them.
+pub(crate) fn observed_regions(
+    store: &Store,
+    detections: &BTreeMap<String, super::Detection>,
+) -> Result<Vec<(String, Grounded)>> {
+    let mut records = crate::visual::records(store)?;
+    records.extend(prediction::discovery::records(store)?);
+    crate::publication::apply(&mut records);
+    let mut output = Vec::new();
+    for (source, body) in records {
+        let Ok(mut grounded) = serde_json::from_value::<Grounded>(body) else {
+            continue;
+        };
+        grounded.animal_observations.retain(|observation| {
+            detections
+                .get(&observation.observation_id)
+                .is_some_and(|detection| {
+                    observation.source_id == source
+                        && observation.producer_version == VERSION
+                        && observation.detector_generation == detection.generation
+                        && observation.bbox == detection.box_normalized
+                        && detection.source_id == source
+                })
+        });
+        if !grounded.animal_observations.is_empty() {
+            output.push((source, grounded));
+        }
+    }
+    Ok(output)
+}
+
 /// Reconstruct observed scene evidence from immutable saved visual responses.
 /// No predicted residence, role or animal identity is an input.
 pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<Projection> {
@@ -278,9 +310,7 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<Projection> {
         .into_iter()
         .map(|d| (d.id.clone(), d))
         .collect();
-    let mut records = crate::visual::records(store)?;
-    records.extend(prediction::discovery::records(store)?);
-    crate::publication::apply(&mut records);
+    let records = observed_regions(store, &detections)?;
     let mut faces = BTreeMap::new();
     for person in crate::scouting::people(store)? {
         if let Some(entity) = index.entities.get(&person.id) {
@@ -308,25 +338,12 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<Projection> {
         model["contract"]
     ]))?);
     let mut result = Projection::default();
-    for (source, body) in records {
-        let Ok(grounded) = serde_json::from_value::<Grounded>(body) else {
-            continue;
-        };
+    for (source, grounded) in records {
         let Some(asset) = index.sources.get(&source).cloned() else {
             continue;
         };
         for observation in &grounded.animal_observations {
-            let Some(detection) = detections.get(&observation.observation_id) else {
-                continue;
-            };
-            if observation.source_id != source
-                || observation.producer_version != VERSION
-                || observation.detector_generation != detection.generation
-                || observation.bbox != detection.box_normalized
-                || detection.source_id != source
-            {
-                continue;
-            }
+            let detection = &detections[&observation.observation_id];
             let animal = SubjectRef {
                 kind: SubjectKind::Animal,
                 id: detection.id.clone(),
