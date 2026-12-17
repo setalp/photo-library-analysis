@@ -19,6 +19,33 @@ fn extract(lines: &[&str]) -> Value {
 }
 
 #[test]
+fn exact_printed_labels_recover_missing_citations_but_never_mix_holders() {
+    let mut body = json!({"facts":[{"kind":"identification","label":"Number","value":"X1234567",
+        "quote":"Passport number: X1234567","regions":["T2"],"subject":"Alex Morgan",
+        "subject_quote":"","document_date":"","relationship":null}]});
+    let one = packet(&["Name: Alex Morgan", "Passport number: X1234567"]);
+    let result = extraction::validate(&body, &one).unwrap();
+    assert_eq!(result["facts"][0]["subject_quote"], "Name: Alex Morgan");
+    assert_eq!(result["facts"][0]["label"], "Passport number");
+    let two = packet(&[
+        "Name: Alex Morgan",
+        "Passport number: X1234567",
+        "Name: Jamie Lee",
+    ]);
+    body["facts"][0]["subject_quote"] = json!("Name: Alex Morgan");
+    let result = extraction::checked_extraction(&body, &two).unwrap();
+    assert_eq!(result["facts"][0]["subject"], "");
+    assert_eq!(result["rejected"][0]["field"], "subject");
+    body["facts"][0]["quote"] = json!("Passport number: X1234568");
+    assert!(
+        extraction::validate(&body, &one).unwrap()["facts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn frozen_document_cases_survive_model_abstention_without_fixture_specific_values() {
     let suite: Value =
         serde_json::from_str(include_str!("fixtures/prelaunch-holdout-v1.json")).unwrap();

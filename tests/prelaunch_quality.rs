@@ -160,3 +160,65 @@ fn successful_crop_does_not_hide_a_failed_independent_crop_on_the_same_source() 
     assert_eq!(audit["stages"]["ocr-verify"]["failed"], 1);
     assert_eq!(audit["stages"]["ocr-verify"]["done"], 1);
 }
+
+#[test]
+fn readable_text_without_boxes_counts_as_coverage_and_is_never_cropped() {
+    use library_atlas::{execution, scouting, store::Store, verification, workflow::coverage};
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    execution::initialize(&store, None).unwrap();
+    let body = scouting::checked_native(
+        &store,
+        json!({"ocr":[
+            {"text":"Name: Alex","confidence":1.0,"box":[0.3,-0.055,0.4,0.85]},
+            {"text":"DOB: 1990-04-12","confidence":0.5,"box":[0.2,0.1,-1,0.3]},
+            {"text":"Printed label","confidence":0.4}
+        ]}),
+        "ocr",
+    )
+    .unwrap();
+    store
+        .seed(
+            "INSERT INTO observations VALUES('text','source','ocr','v1','done',?,NULL,1)",
+            [body.to_string()],
+        )
+        .unwrap();
+    let a = coverage::native(&store).unwrap();
+    assert_eq!(a["complete"], true);
+    assert_eq!(a["text_only_ocr_regions"], 3);
+    assert_eq!(a["ocr_sources_with_text_only_regions"], 1);
+    assert_eq!(a["unusable_ocr_sources"], 0);
+    assert_eq!(a["rejected_ocr_regions"], 0);
+    let rows = verification::records(&store).unwrap();
+    let plan = verification::make_plan(&["source".into()], &rows, "fixture".into());
+    assert!(plan.jobs.is_empty());
+    let packets = library_atlas::connected::extraction::packets_v2(&rows).0;
+    assert_eq!(packets[0].rows[1]["id"], "T2");
+    assert_eq!(packets[0].rows[1]["geometry_warning"], "unusable_box");
+    assert_eq!(packets[0].rows[1]["confidence"], 0.5);
+}
+
+#[test]
+fn partial_ocr_rejections_are_counted_but_only_total_loss_blocks_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = library_atlas::store::Store::open(dir.path()).unwrap();
+    for (id, rows, complete) in [
+        ("one", json!([{"text":"usable"}]), true),
+        ("two", json!([]), false),
+    ] {
+        let body = json!({"ocr": rows, "rejected_regions":[{},{}]});
+        s.seed(
+            "INSERT INTO observations VALUES(?,?,'ocr','v1','done',?,NULL,1)",
+            rusqlite::params![id, id, body.to_string()],
+        )
+        .unwrap();
+        let audit = library_atlas::workflow::coverage::native(&s).unwrap();
+        assert_eq!(audit["complete"], complete);
+        assert_eq!(
+            audit["ocr_sources_with_rejections"],
+            if complete { 1 } else { 2 }
+        );
+        assert_eq!(audit["unusable_ocr_sources"], usize::from(!complete));
+        assert_eq!(audit["rejected_ocr_regions"], if complete { 2 } else { 4 });
+    }
+}

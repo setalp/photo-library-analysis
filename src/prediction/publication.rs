@@ -1248,11 +1248,27 @@ pub fn evidence(store: &Store, publication: &str, prediction: &str) -> Result<Va
         .iter()
         .find(|p| p.id == prediction)
         .context("Prediction not in saved publication")?;
-    let ids: BTreeSet<_> = p
+    let mut ids: BTreeSet<_> = p
         .candidates
         .iter()
         .flat_map(|c| c.support.iter().chain(&c.opposition))
         .collect();
+    // A derived field/date no longer has the source text's feature kind.
+    // Include only its cited positionless readings in this finding's view.
+    let regions: BTreeSet<_> = ids
+        .iter()
+        .filter_map(|id| saved.dossier.evidence.get(*id))
+        .flat_map(|row| &row.sources)
+        .filter_map(|r| Some((&r.source_id, r.region_id.as_ref()?)))
+        .collect();
+    if !regions.is_empty() {
+        ids.extend(saved.dossier.evidence.iter().filter_map(|(id,row)| {
+            (matches!(&row.feature, EvidenceFeature::SourceText {source_kind,..} if source_kind=="ocr_text_only")
+                && row.sources.iter().any(|r| r.region_id.as_ref()
+                    .is_some_and(|region| regions.contains(&(&r.source_id,region)))))
+                .then_some(id)
+        }));
+    }
     let evidence: Vec<_> = ids
         .into_iter()
         .filter_map(|id| saved.dossier.evidence.get(id))

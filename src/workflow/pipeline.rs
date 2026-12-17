@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// The one supported run policy: import, regional map assets, people/pet
@@ -299,7 +299,7 @@ pub fn status_with_pins(s: &Store, pins: Pins) -> Result<Value> {
         .get("observe")
         .and_then(|o| o["unresolved_active"].as_u64());
     Ok(
-        json!({"available":true,"identity_review_ready":review_open,"no_faces_found":no_faces_found,"remaining_estimate_seconds":estimate,"remaining_estimate_kind":kind,"estimate_basis":basis,"machine_slowed":slowed,"unobserved_photos":unobserved,"resumable":resumable,"pins_changed":pins_changed,"plan":p}),
+        json!({"available":true,"checkpoint_seconds":checkpoint_seconds(&p),"identity_review_ready":review_open,"no_faces_found":no_faces_found,"remaining_estimate_seconds":estimate,"remaining_estimate_kind":kind,"estimate_basis":basis,"machine_slowed":slowed,"unobserved_photos":unobserved,"resumable":resumable,"pins_changed":pins_changed,"plan":p}),
     )
 }
 
@@ -357,7 +357,71 @@ fn save(s: &Store, p: &mut Plan) -> Result<()> {
     s.write(|tx| tx.set("fresh_pipeline", &serde_json::to_string(p)?))
 }
 
-fn open_face_review(s: &Store, p: &mut Plan, native: &Path) -> Result<Value> {
+// Only completed checkpoints contribute. Human review, pauses and downtime
+// between invocations never count as analysis time.
+fn checkpoint_seconds(plan: &Plan) -> f64 {
+    plan.outcomes
+        .values()
+        .filter_map(|value| value.get("wall_seconds")?.as_f64())
+        .sum()
+}
+
+fn scout_stage(s: &Store, native: &Path, progress: &mut impl FnMut(Progress)) -> Result<Value> {
+    let start = Instant::now();
+    let mut worker = Worker::start(native, &[])?;
+    let first = scouting::run(s, &mut worker, &mut *progress)?;
+    let failures = first["failed"].as_u64().unwrap_or_default() as usize;
+    let mut result = first.clone();
+    let mut retried = 0;
+    if failures > 0 {
+        let retry_start = Instant::now();
+        progress(Progress::step(
+            "Rechecking failed scans",
+            0,
+            failures,
+            retry_start,
+        ));
+        result = scouting::run(s, &mut worker, |p| {
+            progress(Progress {
+                stage: "Rechecking failed scans".into(),
+                completed: p.completed.saturating_sub(p.reused),
+                total: failures,
+                reused: 0,
+                failed: p.failed,
+                elapsed_seconds: retry_start.elapsed().as_secs_f64(),
+            })
+        })?;
+        retried = result["attempted"].as_u64().unwrap_or_default();
+        result["retry_seconds"] = result["elapsed_seconds"].clone();
+        let mut done = Progress::step("Rechecking failed scans", failures, failures, retry_start);
+        done.failed = result["failed"].as_u64().unwrap_or_default() as usize;
+        progress(done);
+    }
+    // A retry sees the first pass's successes as cached. They were new work
+    // in this stage, and each check counts only once toward completion.
+    result["first_pass_failed"] = json!(failures);
+    result["first_pass_seconds"] = first["elapsed_seconds"].clone();
+    result["retry_attempts"] = json!(retried);
+    result["attempted"] = json!(first["attempted"].as_u64().unwrap_or_default() + retried);
+    result["reused"] = first["reused"].clone();
+    result["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+    progress(Progress {
+        stage: "native discovery".into(),
+        completed: result["completed"].as_u64().unwrap_or_default() as usize,
+        total: result["total"].as_u64().unwrap_or_default() as usize,
+        failed: result["failed"].as_u64().unwrap_or_default() as usize,
+        reused: result["reused"].as_u64().unwrap_or_default() as usize,
+        elapsed_seconds: start.elapsed().as_secs_f64(),
+    });
+    Ok(result)
+}
+
+fn open_face_review(
+    s: &Store,
+    p: &mut Plan,
+    native: &Path,
+    progress: &mut impl FnMut(Progress),
+) -> Result<Value> {
     // Native preview work must not hold the writer while it talks to a worker.
     // Save the stage first so cancellation resumes here, before any full analysis.
     if p.state == RunState::AwaitingFaceReview {
@@ -366,7 +430,9 @@ fn open_face_review(s: &Store, p: &mut Plan, native: &Path) -> Result<Value> {
     p.stage = PipelineStage::FaceReview;
     p.state = RunState::Running;
     save(s, p)?;
+    let start = Instant::now();
     if !p.outcomes.contains_key("initial_face_grouping") {
+        progress(Progress::step("Grouping faces", 0, 1, start));
         let tx = s.edit()?;
         p.outcomes.insert(
             "initial_face_grouping".into(),
@@ -375,6 +441,9 @@ fn open_face_review(s: &Store, p: &mut Plan, native: &Path) -> Result<Value> {
         save(s, p)?;
         tx.commit()?;
     }
+    progress(Progress::step("Grouping faces", 1, 1, start));
+    let animal_start = Instant::now();
+    progress(Progress::step("Grouping pets", 0, 1, animal_start));
     let prepared = crate::animals::feedback::prepare_summary(s, native, ANIMAL_PREVIEW_SECONDS)
         .and_then(|preview| {
             ensure!(
@@ -392,7 +461,12 @@ fn open_face_review(s: &Store, p: &mut Plan, native: &Path) -> Result<Value> {
             return Err(error);
         }
     };
+    progress(Progress::step("Grouping pets", 1, 1, animal_start));
     p.outcomes.insert("initial_animal_grouping".into(), preview);
+    p.outcomes.insert(
+        "review_preparation".into(),
+        json!({"wall_seconds":start.elapsed().as_secs_f64()}),
+    );
     p.state = RunState::AwaitingFaceReview;
     p.error = None;
     save(s, p)?;
@@ -442,14 +516,30 @@ fn forecast(s: &Store, target: usize, model: &str, worker: &str, requested: Opti
             }
             let n: i64 = c
                 .query_row(
-                    "SELECT count(*) FROM visual_jobs WHERE phase='observe' AND status='done'",
+                    "SELECT count(*) FROM visual_jobs WHERE phase='observe' AND status='done' AND attempts>0",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let millis:i64=c.query_row("SELECT COALESCE(sum(elapsed_ms),0) FROM runtime_ledger WHERE phase IN ('visual-preparation','visual-preflight','visual-startup','visual-observation','visual-text-verification','visual-native-source')",[],|r|r.get(0)).unwrap_or(0);
-            if n >= 10 && millis > 0 {
-                rates.push(millis as f64 / 1000. / n as f64);
+            if n < 10 {
+                continue;
+            }
+            // A hard stop can leave only the last invocation in wall_seconds.
+            // Use durable charges from all invocations, excluding native work,
+            // interrupted reservations and preview results reused at zero cost.
+            let seconds: f64 = c
+                .query_row(
+                    "SELECT COALESCE(sum(elapsed_ms),0)/1000.0
+                 FROM runtime_ledger WHERE status='complete'
+                   AND phase IN ('visual-preparation','visual-preflight','visual-startup',
+                                 'visual-observation','visual-text-verification')
+                 HAVING count(CASE WHEN phase='visual-observation' THEN 1 END)>0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            if seconds.is_finite() && seconds > 0. {
+                rates.push(seconds / n as f64);
             }
         }
     }
@@ -635,7 +725,7 @@ pub fn run(
             total: STAGES.len(),
             reused: 0,
             failed: 0,
-            elapsed_seconds: now().saturating_sub(p.started_ms) as f64 / 1000.,
+            elapsed_seconds: checkpoint_seconds(&p),
         });
         let delay_ms = if unavailable_source {
             2_000 * consecutive
@@ -839,24 +929,27 @@ fn run_once(
         && !finish_review
         && p.state == RunState::AwaitingFaceReview
     {
-        return open_face_review(s, &mut p, o.native);
+        return open_face_review(s, &mut p, o.native, &mut progress);
     }
     p.native_digest = native;
     p.inference_digest = inference;
     p.model_digest = model;
     save(s, &mut p)?;
     if s.get("fresh_preflight")?.is_none() {
-        progress(Progress {
-            stage: "Preflight: checking archives, storage and local model".into(),
-            completed: 0,
-            total: 1,
-            reused: 0,
-            failed: 0,
-            elapsed_seconds: 0.,
-        });
-        match crate::preflight::run(s, &p.archives, o.native, o.inference, o.model) {
+        match crate::preflight::run_with_progress(
+            s,
+            &p.archives,
+            o.native,
+            o.inference,
+            o.model,
+            &mut progress,
+        ) {
             Ok(v) => {
                 s.write(|tx| tx.set("fresh_preflight", &v.to_string()))?;
+                p.outcomes.insert(
+                    "preflight".into(),
+                    json!({"wall_seconds":v["elapsed_seconds"]}),
+                );
             }
             Err(e) => {
                 p.state = RunState::NeedsAttention;
@@ -876,7 +969,7 @@ fn run_once(
     };
     for (i, stage) in order.iter().copied().enumerate().skip(begin) {
         if stage == PipelineStage::FaceReview && !finish_review {
-            return open_face_review(s, &mut p, o.native);
+            return open_face_review(s, &mut p, o.native, &mut progress);
         }
         p.stage = stage;
         p.state = RunState::Running;
@@ -888,8 +981,9 @@ fn run_once(
             total: order.len(),
             reused: 0,
             failed: 0,
-            elapsed_seconds: now().saturating_sub(p.started_ms) as f64 / 1000.,
+            elapsed_seconds: checkpoint_seconds(&p),
         });
+        let stage_start = Instant::now();
         let result = (|| -> Result<Value> {
             match stage {
                 PipelineStage::Import => {
@@ -900,12 +994,16 @@ fn run_once(
                         .and_then(|value| value.get("readable_archives"))
                         .map(|paths| serde_json::from_value::<Vec<PathBuf>>(paths.clone()))
                         .transpose()?;
+                    let mut reused = 0;
                     let inv = inventory::import(
                         s,
                         readable.as_deref().unwrap_or(&p.archives),
                         Some(&mut worker),
                         None,
-                        &mut progress,
+                        |event| {
+                            if event.stage == "inventory" {reused = event.reused;}
+                            progress(event)
+                        },
                     )?;
                     crate::report::export(s, &s.root.join("inventory.md"))?;
                     let unavailable_parts = s
@@ -917,7 +1015,9 @@ fn run_once(
                             .and_then(|value| value["unreadable_archives"].as_array())
                             .map_or(0, Vec::len);
                     Ok(
-                        json!({"assets":inv.assets.len(),"complete":inv.complete,"unreadable_archives":unreadable_archives}),
+                        json!({"assets":inv.assets.len(),"complete":inv.complete,"unreadable_archives":unreadable_archives,
+                            "reused_entries":reused, "failed_entries":inv.coverage.failed_entries,
+                            "skipped_entries":inv.coverage.skipped_videos + inv.coverage.skipped_video_sidecars + inv.coverage.skipped_unsupported_entries}),
                     )
                 }
                 PipelineStage::RegionalAssets => crate::analysis_assets::regional::prepare_for_run(s, &mut progress),
@@ -934,9 +1034,7 @@ fn run_once(
                     Ok(json!({"target":plan.target,"forecast":p.forecast}))
                 }
                 PipelineStage::ScoutBootstrap | PipelineStage::ScoutFinal => {
-                    let mut worker = Worker::start(o.native, &[])?;
-                    scouting::run(s, &mut worker, &mut progress)?;
-                    scouting::run(s, &mut worker, &mut progress)
+                    scout_stage(s, o.native, &mut progress)
                 }
                 PipelineStage::ExpandProbes => sampling::complete_bootstrap(s),
                 PipelineStage::EarlyDocuments | PipelineStage::MainDocuments => {
@@ -984,6 +1082,14 @@ fn run_once(
             if matches!(stage, PipelineStage::Observe | PipelineStage::Reconcile) {
                 payload["state"] = json!(continuation(s, stage)?);
             }
+            if payload.is_object() {
+                let prior = p.outcomes.get(stage.as_str()).and_then(|v| v["wall_seconds"].as_f64()).unwrap_or(0.);
+                payload["wall_seconds"] = json!(prior + stage_start.elapsed().as_secs_f64());
+                if stage == PipelineStage::Observe {
+                    payload["charged_seconds"] = payload["elapsed_seconds"].clone();
+                    payload["elapsed_seconds"] = payload["wall_seconds"].clone();
+                }
+            }
             PhaseOutcome::from_value(stage, payload)
         });
         match result {
@@ -1009,7 +1115,7 @@ fn run_once(
         // An explicit stop at the preview retains its existing checkpoint.
         let next = order.get(i + 1).copied().unwrap_or(PipelineStage::Finished);
         if next == PipelineStage::FaceReview && !finish_review && stop_after != Some(stage) {
-            return open_face_review(s, &mut p, o.native);
+            return open_face_review(s, &mut p, o.native, &mut progress);
         }
         p.stage = next;
         p.state = RunState::Pending;
@@ -1020,7 +1126,11 @@ fn run_once(
             return status(s);
         }
     }
-    finalize(s, p)
+    let start = Instant::now();
+    progress(Progress::step("Checking the saved report", 0, 1, start));
+    let status = finalize(s, p)?;
+    progress(Progress::step("Checking the saved report", 1, 1, start));
+    Ok(status)
 }
 
 /// Settle the run's terminal state. The checks rebuild the publication basis,
@@ -1028,6 +1138,7 @@ fn run_once(
 /// or edit landed meanwhile. After repeated contention the checks run under the
 /// lock so the run still finishes.
 fn finalize(s: &Store, p: Plan) -> Result<Value> {
+    let start = Instant::now();
     const OPTIMISTIC_ATTEMPTS: usize = 2;
     for attempt in 0..=OPTIMISTIC_ATTEMPTS {
         let mut next = p.clone();
@@ -1045,6 +1156,9 @@ fn finalize(s: &Store, p: Plan) -> Result<Value> {
             }
             tx
         };
+        if let Some(audit) = next.outcomes.get_mut("completion_audit") {
+            audit["wall_seconds"] = json!(start.elapsed().as_secs_f64());
+        }
         save(s, &mut next)?;
         tx.commit()?;
         return status(s);
@@ -1073,6 +1187,15 @@ fn settle(s: &Store, p: &mut Plan) -> Result<()> {
     }
     let mut current_visual = visual::status(s)?;
     current_visual["state"] = json!(current_observation);
+    if let Some(wall) = p
+        .outcomes
+        .get("observe")
+        .and_then(|v| v.get("wall_seconds"))
+    {
+        current_visual["charged_seconds"] = current_visual["elapsed_seconds"].clone();
+        current_visual["wall_seconds"] = wall.clone();
+        current_visual["elapsed_seconds"] = wall.clone();
+    }
     p.outcomes.insert("observe".into(), current_visual);
     let current_reconciliation = continuation(s, PipelineStage::Reconcile)?;
     if current_reconciliation == PhaseState::Pending {
@@ -1106,6 +1229,13 @@ fn settle(s: &Store, p: &mut Plan) -> Result<()> {
     {
         documents["state"] = json!("complete_with_gaps");
     }
+    if let Some(wall) = p
+        .outcomes
+        .get("documents")
+        .and_then(|v| v.get("wall_seconds"))
+    {
+        documents["wall_seconds"] = wall.clone();
+    }
     p.outcomes.insert("documents".into(), documents);
     let audit = crate::prediction::runtime::final_audit(s)?;
     p.outcomes.insert("completion_audit".into(), audit);
@@ -1137,4 +1267,33 @@ fn settle(s: &Store, p: &mut Plan) -> Result<()> {
         RunState::Complete
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restarted_observation_forecast_uses_complete_history_and_only_dispatched_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Store::open(&dir.path().join("resumed")).unwrap();
+        old.write(|tx| {
+            tx.set("visual_config", &json!({"version":"fixture","contract":"fixture","model_digest":"m","worker_digest":"w","sample":"fixture","max_tokens":1,"max_seconds":99999,"max_repairs":3,"max_batch_width":1,"max_alignment_tokens":1,"max_input_tokens":1,"mode":"fixture"}).to_string())?;
+            // Ninety completed before a hard stop. Only the last ten
+            // contributed to the measured checkpoint after restart.
+            tx.set("fresh_pipeline", &json!({"outcomes":{"observe":{"successful":100,"wall_seconds":600.0}}}).to_string())?;
+            for i in 0..100 {
+                tx.execute("INSERT INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES(?,?,'observe','fixture','done',1,'{}')",rusqlite::params![format!("job-{i}"),format!("p{i}")])?;
+                tx.execute("INSERT INTO runtime_ledger(phase,started_ms,elapsed_ms,status,detail) VALUES('visual-observation',?,60000,'complete',?)",rusqlite::params![i*60000,format!("job-{i}")])?;
+            }
+            tx.execute("INSERT INTO visual_jobs(id,asset,phase,version,status,attempts,context) VALUES('reuse','preview','observe','fixture','done',0,'{}')",[])?;
+            tx.execute("INSERT INTO runtime_ledger(phase,started_ms,elapsed_ms,status,detail) VALUES('visual-observation',0,240000,'interrupted_upper_bound','lost'),('visual-native-source',0,900000,'complete','native')",[])?;
+            Ok(())
+        }).unwrap();
+        let next = Store::open(&dir.path().join("new-run")).unwrap();
+        let f = forecast(&next, 100, "m", "w", None);
+        assert_eq!(f["matching_local_runs"], 1);
+        assert_eq!(f["seconds_per_image"], 60.0);
+        assert_eq!(f["observation_estimate_seconds"], 6000);
+    }
 }

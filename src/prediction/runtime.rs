@@ -9,7 +9,7 @@ use crate::{model::Progress, store::Store, workflow::state::PhaseState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, time::Instant};
 const LOOP_ID: &str = "dossier-loop-v1";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +113,8 @@ pub fn run(
     };
     // Both results own full source metadata. End their scopes before another
     // derive/model operation; last use alone does not release their allocations.
+    let initial_start = Instant::now();
+    progress(Progress::step("Organising findings", 0, 1, initial_start));
     let mut comparisons = {
         let (index, mut dossier) = step(store, "derive", || publication::derive(store))?;
         if components.comparison {
@@ -130,6 +132,14 @@ pub fn run(
             Default::default()
         }
     };
+    progress(Progress::step("Organising findings", 1, 1, initial_start));
+    let export_start = Instant::now();
+    progress(Progress::step(
+        "Preparing saved dossier",
+        0,
+        1,
+        export_start,
+    ));
     step(store, "export", || publication::export(store))?;
     let mut passes = vec![
         json!({"enrichment":enrichment_status,"relationship_scenes":relationship_scenes,"pair_scenes":pair_scenes,"comparison":comparisons}),
@@ -138,14 +148,12 @@ pub fn run(
         .1
         .basis_hash;
     jobs::checkpoint(store, "initial-publication", &initial_basis, true, None)?;
-    progress(Progress {
-        stage: "Preparing saved dossier".into(),
-        completed: 1,
-        total: 1,
-        reused: 0,
-        failed: 0,
-        elapsed_seconds: 0.0,
-    });
+    progress(Progress::step(
+        "Preparing saved dossier",
+        1,
+        1,
+        export_start,
+    ));
     let mut followup = ProviderState::Available {
         version: "question-discovery-v1".into(),
     };
@@ -199,6 +207,7 @@ pub fn run(
             store.write(|tx| tx.set("dossier_animal_preparation_error", &format!("{error:#}")))?;
         }
         enrichment_status = if components.enrichment {
+            jobs::open_enrichment_reserve(store)?;
             step(store, "enrichment", || {
                 enrichment::run(store, inference, model, &mut progress)
             })?
@@ -233,6 +242,13 @@ pub fn run(
         };
         drop(updated);
         passes.push(json!({"enrichment":enrichment_status,"relationship_scenes":relationship_scenes,"comparison":comparisons}));
+        let export_start = Instant::now();
+        progress(Progress::step(
+            "Preparing saved dossier",
+            0,
+            1,
+            export_start,
+        ));
         step(store, "export", || publication::export(store))?;
         let current_basis = step(store, "derive", || publication::derive(store))?
             .1
@@ -250,20 +266,19 @@ pub fn run(
                 ),
             };
         }
-        progress(Progress {
-            stage: "Preparing saved dossier".into(),
-            completed: 1,
-            total: 1,
-            reused: 0,
-            failed: 0,
-            elapsed_seconds: 0.0,
-        });
+        progress(Progress::step(
+            "Preparing saved dossier",
+            1,
+            1,
+            export_start,
+        ));
     }
     // Preserve the second half of H/J for changed evidence during discovery.
     // Once discovery is exhausted (including B=0), use any remainder on saved
     // text. An unavailable active tranche retains its reserve for restoration.
     if discovery_finished {
         enrichment_status = if components.enrichment {
+            jobs::open_enrichment_reserve(store)?;
             step(store, "enrichment", || {
                 enrichment::run(store, inference, model, &mut progress)
             })?
@@ -317,22 +332,28 @@ pub fn run(
     };
     // Last model call: a readable profile written from the final findings.
     let narrative = if discovery_finished && components.comparison {
-        progress(Progress {
-            stage: "Writing your profile".into(),
-            completed: 0,
-            total: 1,
-            reused: 0,
-            failed: 0,
-            elapsed_seconds: 0.0,
-        });
+        let start = Instant::now();
+        progress(Progress::step("Writing your profile", 0, 1, start));
         // The profile is written from lines that name places. Name them from
         // the offline map first, as export would, so the saved profile still
         // matches the report export writes. A failure is recorded by export.
         let _ = step(store, "maps-plan", || plan_available_maps(store));
         let dossier = step(store, "derive", || publication::derive(store))?.1;
-        step(store, "narrative", || {
+        let value = step(store, "narrative", || {
             Ok(super::narrative::run(store, &dossier, inference, model))
-        })?
+        })?;
+        let mut done = Progress::step("Writing your profile", 1, 1, start);
+        done.reused = usize::from(value["state"] == "reused");
+        if value["state"] == "too_few_findings" {
+            done.stage = "Profile skipped for too few findings".into();
+        } else {
+            done.failed = usize::from(!matches!(
+                value["state"].as_str(),
+                Some("written" | "reused")
+            ));
+        }
+        progress(done);
+        value
     } else {
         json!({"state":"skipped"})
     };
@@ -344,9 +365,17 @@ pub fn run(
     let mut publication = step(store, "export", || publication::export(store))?;
     // Map work has an independent cumulative allowance and can never block
     // publication of text conclusions. Its CLI writes publication checkpoints.
-    if let Err(error) = step(store, "maps", || prepare_available_maps(store)) {
+    let start = Instant::now();
+    progress(Progress::step("Building report maps", 0, 1, start));
+    let maps = step(store, "maps", || prepare_available_maps(store));
+    let mut done = Progress::step("Building report maps", 1, 1, start);
+    if let Err(error) = maps {
+        done.failed = 1;
         store.write(|tx| tx.set("dossier_map_preparation_error", &format!("{error:#}")))?;
     }
+    progress(done);
+    let save_start = Instant::now();
+    progress(Progress::step("Saving your report", 0, 1, save_start));
     if wrote_narrative
         && let Some(rewritten) = step(store, "narrative", || {
             narrative_after_maps(store, inference, model)
@@ -413,9 +442,9 @@ pub fn run(
     store.write(|tx| persistence::runtime(tx, RecordKind::Loop, LOOP_ID, &plan))?;
     let success = plan.comparison["completed"].as_u64().unwrap_or(0)
         + plan.comparison["reused"].as_u64().unwrap_or(0);
-    let planned = success
-        + plan.comparison["failed"].as_u64().unwrap_or(0)
-        + plan.comparison["fallback"].as_u64().unwrap_or(0);
+    // Failed comparison jobs already contribute to the fallback count.
+    let planned = success + plan.comparison["fallback"].as_u64().unwrap_or(0);
+    progress(Progress::step("Saving your report", 1, 1, save_start));
     Ok(
         json!({"state":state,"planned_packets":planned,"successful_packets":success,"stale":false,"plan":plan}),
     )

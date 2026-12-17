@@ -102,6 +102,32 @@ upper bound for the report's model work: the text jobs and follow-up photos the
 frozen allowance still permits, each part capped by its remaining time
 allowance. Archive import and maps are not estimated.
 
+### Reading progress and elapsed time
+
+The desktop shows the activity and its own counter. Import counts photos and
+metadata entries. The saved import outcome lists skipped, reused and failed
+entries separately. The scan counts face, text and pet checks, so one photo
+can contribute several checks. A retry counts as another attempt on the same
+check. The saved scan summary keeps the first pass's reuse and failure counts,
+the number of retry attempts and the final failures. Pair checks count saved
+answers and attempted pairs. A stopped pass leaves unattempted pairs outside
+the completed count.
+
+Stage outcomes record `wall_seconds` for the work measured in that stage.
+The status field `checkpoint_seconds` sums the saved timings. It excludes
+human review, pauses and work that has yet to reach a checkpoint.
+For a new run's forecast, Atlas uses completed visual work recorded across
+all sessions of matching runs. It excludes native checks, interrupted time
+reservations and observations reused from previews.
+Observation also records `charged_seconds` for the shared time allowance,
+which can include native work from before review. The document stages read
+the same saved jobs. Their `rule_only` and `model_completed` counts partition
+the successful chunks in each snapshot. Use the latest snapshot for totals.
+Cached passes report their reuse counts. Follow-up progress counts photos,
+and skipping profile writing for too few findings counts as zero failures.
+Completing a text pass leaves the report in progress through writing, map
+preparation and final verification.
+
 | Command | Purpose |
 | --- | --- |
 | `pilot-status` | Inspect saved phase, outcomes, and remaining work. |
@@ -184,8 +210,15 @@ random reserve. Expanding a sample later adds the
 difference between the two percentage shares. Follow-up work is sized from
 the share you chose, not the smaller focused sample: extra photos a tenth of
 it (6 to 64), comparisons a quarter (12 to 96) and detailed follow-ups a
-twentieth (4 to 24). The first pass uses half of the detailed follow-ups; the
-other half opens only once follow-up rounds add photos. After a focused first
+twentieth (4 to 24). Small libraries of up to 30 requested photos get 12
+text enrichments, all available immediately. Larger runs reserve half the
+text jobs for later passes. The reserve opens when follow-up photos have
+contributed evidence or discovery ends. Restarting with a pending selection
+keeps the reserve intact. Once discovery ends, remaining slots can go to
+eligible saved text even when no follow-up photos were added.
+Labelled fields and authored captions take priority. The engine records
+eligible sources beyond the current job limit in `outside_allowance`.
+Provider failures and deferrals still affect completion. After a focused first
 pass, follow-ups are narrow: at most one round of six photos, no broad
 reserve, and only photos of the owner with a named person in an open
 relationship question who still has fewer analysed photos with the owner
@@ -274,6 +307,36 @@ says "probably yours". The validator accepts a card's
 first name line (never a parent's or spouse's) or a receipt's payer as the
 subject.
 
+If reliable readings attributed by name give incompatible birth dates,
+ownership stays unresolved. The report retains the competing dates and their
+sources for review and withholds other personal fields from the owner. An
+uncertain reading stays visible for review without overriding stronger evidence. A model
+preference alone cannot settle this conflict. Compatible partial dates,
+such as a year and a full date within it, can still support each other.
+Animal identity predictions carry their own model generation. Text comparison
+checks its frozen worker and language model independently.
+
+OCR keeps every nonblank reading in order with its original confidence.
+Atlas clips boxes extending up to 2% beyond the image if at least 80% of the
+box remains visible. For overhangs up to 5%, at least 90% must remain visible.
+When geometry is unusable, Atlas saves the raw region for auditing and passes
+the text on without a box. The reader can show the full photo. Cropping and
+highlighting require a usable box. Coverage counts readings without positions
+separately from missing or empty text. Opening an individual finding also
+shows the warning for any cited reading that lacks a position.
+
+Text without a position and a score below 0.8, or without a score, stays
+uncertain. Personal fields such as birth dates and ID numbers read without a
+position require independent corroboration even when the OCR score is high.
+Duplicate images and repeated model readings cannot supply that corroboration.
+The document reader recognises field labels even when OCR drops punctuation.
+Any recovered holder or ID label must be present in the source. When a field
+relies on a printed holder, the name readings carry their own confidence and
+position checks, including both parts of a split passport name. Different
+holder labels or languages and text outside the model's input limit still
+count when checking for multiple people. A generic field with several
+possible holders stays unassigned.
+
 ## Desktop development
 
 Generate a fictional workspace after building the app:
@@ -335,9 +398,15 @@ alongside the archive paths and ordinary worker/model arguments. The desktop
 supplies this automatically.
 The versioned regional stage runs after import and before scouting. It selects
 fixed public grid cells locally, prepares pinned data within durable limits, and
-continues with explicit gaps if coverage cannot be prepared. It prepares up to
-24 regions, busiest first, within 512 MiB of downloads, 2 GiB installed and 20
-minutes. Unnamed building outlines are left out of a region: they were most of
+continues with explicit gaps if coverage cannot be prepared. It considers
+the busiest regions first. A neighbouring region can cover a group of photos
+when every view fits inside its padding. The run may download up to 24 regions
+and check up to 72 additional regions locally using receipts that match
+installed packs. A pack removed before planning can be selected for download
+again. A failed local-only check after planning never triggers a download.
+All regions share the same limits
+of 512 MiB downloaded, 2 GiB installed and 20 minutes. Repeated report exports
+reuse the original render queue for identical targets, packs and renderer pins. Unnamed building outlines are left out of a region: they were most of
 a city's data and no lookup uses them. No photo coordinates
 or identity information are sent in map requests. The run freezes its animal configuration and records
 initial map manifests; resume omits this flag and never follows a later global

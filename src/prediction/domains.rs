@@ -731,7 +731,7 @@ fn materialize(
                 c.compatible_with = roster
                     .iter()
                     .filter(|other| {
-                        other.id != c.id && relationships::compatible(c.predicate, other.predicate)
+                        other.id != c.id && relationships::compatible_candidates(c, other)
                     })
                     .map(|other| other.id.clone())
                     .collect();
@@ -2196,6 +2196,7 @@ fn associations(
     materialize(index, previous, nominations, model)
 }
 
+pub(super) const DISPUTED_HOLDER: &str = "conflicting_document_birth_dates";
 /// Association status of the guess that a documentary holder is the owner.
 pub const OWNER_HOLDER_GUESS: &str = "owner_guess_most_frequent_holder";
 
@@ -2335,9 +2336,15 @@ fn owner_holder_guess(
             continue;
         };
         let Some(name) = rows
-            .keys()
-            .filter(|key| key.0 == "name" && !key.1.is_empty())
-            .map(|key| key.1.clone())
+            .iter()
+            .filter(|(key, readings)| {
+                key.0 == "name"
+                    && !key.1.is_empty()
+                    && readings
+                        .iter()
+                        .any(|row| row.transcription != TranscriptionQuality::UncertainOcr)
+            })
+            .map(|(key, _)| key.1.clone())
             .min()
         else {
             continue;
@@ -2469,6 +2476,39 @@ fn owner_holder_guess(
                 .collect()
         }
     };
+    // A repeated name can belong to several people, even on one photo.
+    // Keep the conflicting dates reviewable without transferring the other
+    // holders' identifiers, addresses or employment to the owner.
+    let subjects: BTreeSet<_> = chosen.iter().collect();
+    let year = latest_year(index);
+    let dates: Vec<_> = index
+        .evidence
+        .values()
+        .filter_map(|row| match &row.feature {
+            EvidenceFeature::Date {
+                subject: Some(s),
+                role,
+                value,
+            } if subjects.contains(s)
+                && row.transcription != TranscriptionQuality::UncertainOcr
+                && role == "date_of_birth"
+                && plausible_birth(value, year) == Some(true) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .collect();
+    let disputed = dates.iter().enumerate().any(|(i, a)| {
+        dates[i + 1..]
+            .iter()
+            .any(|b| relationships::conflicting_dates(a, b))
+    });
+    let binding = if disputed {
+        BindingReliability::Ambiguous
+    } else {
+        BindingReliability::ProposedMultisignal
+    };
     for holder in chosen {
         let mut rows: Vec<_> = fields[&holder.id].values().flatten().collect();
         rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2480,7 +2520,7 @@ fn owner_holder_guess(
             polarity: Polarity::Positive,
         };
         combined.producer_version = "owner-holder-guess-v1".into();
-        combined.binding = BindingReliability::ProposedMultisignal;
+        combined.binding = binding;
         for row in rows {
             combined.sources.extend(row.sources.iter().cloned());
             combined
@@ -2501,12 +2541,17 @@ fn owner_holder_guess(
             holder,
             Some(owner.clone()),
             CandidateValue::Association {
-                status: OWNER_HOLDER_GUESS.into(),
+                status: if disputed {
+                    DISPUTED_HOLDER
+                } else {
+                    OWNER_HOLDER_GUESS
+                }
+                .into(),
             },
             Period::default(),
             BTreeSet::from([id]),
             BTreeSet::new(),
-            BindingReliability::ProposedMultisignal,
+            binding,
         )?;
     }
     Ok(())
@@ -2527,11 +2572,11 @@ fn propagate(index: &mut EvidenceIndex, links: &[Prediction]) -> Result<()> {
         }
     }
     for link in links {
-        for c in link
-            .candidates
-            .iter()
-            .filter(|c| c.binding == BindingReliability::ProposedMultisignal)
-        {
+        for c in &link.candidates {
+            let disputed = relationships::disputed_holder(c);
+            if !disputed && c.binding != BindingReliability::ProposedMultisignal {
+                continue;
+            }
             let Some(other) = &c.object else {
                 continue;
             };
@@ -2557,7 +2602,10 @@ fn propagate(index: &mut EvidenceIndex, links: &[Prediction]) -> Result<()> {
                     // Only the owner guess carries the holder's name across.
                     let owner_guess = matches!(&c.value,
                         CandidateValue::Association { status } if status == OWNER_HOLDER_GUESS);
-                    if subject != source || (field == "name" && !owner_guess) {
+                    if subject != source
+                        || (disputed && field != "date_of_birth")
+                        || (field == "name" && !owner_guess)
+                    {
                         continue;
                     }
                     let mut proposed = derived(
@@ -2571,9 +2619,7 @@ fn propagate(index: &mut EvidenceIndex, links: &[Prediction]) -> Result<()> {
                         },
                         PROPAGATED,
                     );
-                    proposed.binding = proposed
-                        .binding
-                        .min(BindingReliability::ProposedMultisignal);
+                    proposed.binding = proposed.binding.min(c.binding);
                     proposed.dependencies.insert(Dependency {
                         id: link.id.clone(),
                         revision: link.revision.clone(),
@@ -2759,6 +2805,14 @@ pub fn refresh_wording(index: &EvidenceIndex, predictions: &mut [Prediction]) {
                 .any(|d| d.kind == DependencyKind::UserCorrection)
         })
     {
+        if p.candidates.iter().any(relationships::disputed_holder) {
+            p.wording = "Document ownership unresolved".into();
+            continue;
+        }
+        if relationships::birth_conflict(p, &index.evidence) {
+            p.wording = "Date of birth unresolved. The documents give conflicting dates.".into();
+            continue;
+        }
         let slot = p.semantic_slot.clone();
         // A fact about the owner that is not bound to the owner's own source
         // (carried over from documents only guessed to be theirs) says so.

@@ -109,6 +109,24 @@ pub struct Progress {
     pub elapsed_seconds: f64,
 }
 
+impl Progress {
+    pub(crate) fn step(
+        stage: &str,
+        completed: usize,
+        total: usize,
+        start: std::time::Instant,
+    ) -> Self {
+        Self {
+            stage: stage.into(),
+            completed,
+            total,
+            reused: 0,
+            failed: 0,
+            elapsed_seconds: start.elapsed().as_secs_f64(),
+        }
+    }
+}
+
 /// Progress writer for the command line: one JSON line per stage change,
 /// failure change or finish, otherwise at most one every quarter second. Per
 /// item lines made the log 80,000 lines long for one import.

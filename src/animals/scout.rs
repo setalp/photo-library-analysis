@@ -221,6 +221,7 @@ pub(crate) fn run(
     }
     let total = face_ids.len() + ocr_ids.len() + animal_ids.len();
     let (mut completed, mut reused, mut failed) = (0, 0, 0);
+    let mut attempted = 0;
     let started = Instant::now();
     // As in single-stage scouting: after the OCR backend fails on two different
     // consecutive sources, an unattended run stops requesting OCR for the rest.
@@ -279,6 +280,7 @@ pub(crate) fn run(
         if deadline == 0 {
             break;
         }
+        attempted += pending.len();
         let asset = assets.get(source).context("Candidate asset missing")?;
         // Reserve every stage and the shared envelope deadline atomically. A crash
         // retains the full reservation, including startup/extraction time.
@@ -372,7 +374,7 @@ pub(crate) fn run(
         scouting::freeze_identity_base(store)?;
     }
     Ok(
-        json!({"protocol":PROTOCOL,"completed":completed,"reused":reused,"failed":failed,"elapsed_seconds":started.elapsed().as_secs_f64(),"animals":super::coverage(store)?}),
+        json!({"protocol":PROTOCOL,"completed":completed,"total":total,"attempted":attempted,"reused":reused,"failed":failed,"elapsed_seconds":started.elapsed().as_secs_f64(),"animals":super::coverage(store)?}),
     )
 }
 
@@ -429,6 +431,9 @@ pub(crate) fn checked_stage(store: &Store, body: &Value, stage: &str) -> Result<
         .as_array()
         .context("Missing native stage rows")?
     {
+        if stage == "ocr" && scouting::text_only(row) {
+            continue;
+        }
         let b: Vec<f64> = serde_json::from_value(row["box"].clone())?;
         ensure!(super::valid_box(&b), "Invalid native region extents");
     }
@@ -438,6 +443,28 @@ pub(crate) fn checked_stage(store: &Store, body: &Value, stage: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multistage_keeps_text_only_rows_while_requiring_geometry_for_faces() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        crate::execution::initialize(&store, None).unwrap();
+        let body = json!({"width":120, "height":90, "stages":{
+            "ocr":{"status":"complete","schema_version":"ocr-1","payload":{"ocr":[
+                {"text":"First","box":[0.1,0.1,0.2,0.2]},
+                {"text":"Edge","box":[0.65,-0.03,0.15,0.14],"confidence":0.3},
+                {"text":"Last","box":[0.2,0.5,0.3,0.1]}
+            ]}},
+            "faces":{"status":"complete","schema_version":"faces-1","payload":{"faces":[
+                {"text":"Edge","geometry_warning":"unusable_box","embedding":vec![0.;128]}
+            ]}}
+        }});
+        let result = checked_stage(&store, &body, "ocr").unwrap().unwrap();
+        assert_eq!(result["ocr"].as_array().unwrap().len(), 3);
+        assert!(scouting::text_only(&result["ocr"][1]));
+        assert_eq!(result["ocr"][2]["text"], "Last");
+        assert!(checked_stage(&store, &body, "faces").is_err());
+    }
+
     #[test]
     fn adoption_is_independent_and_cached_success_replays_without_spending_attempts() {
         let root = tempfile::tempdir().unwrap();

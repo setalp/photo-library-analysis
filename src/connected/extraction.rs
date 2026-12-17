@@ -293,7 +293,13 @@ fn all_packets(ocr: &BTreeMap<String, Value>) -> Vec<Packet> {
         if !candidate(&text){return None;}
         // All rows remain in the packet. Oversized inputs are explicitly blocked
         // by token preflight, never silently cropped to an arbitrary row count.
-        let rows:Vec<_>=original.iter().enumerate().map(|(i,r)|json!({"id":format!("T{}",i+1),"text":r["text"],"confidence":r["confidence"]})).collect();
+        let rows:Vec<_>=original.iter().enumerate().map(|(i,r)| {
+            let mut row = json!({"id":format!("T{}",i+1),"text":r["text"],"confidence":r["confidence"]});
+            if crate::scouting::text_only(r) {
+                row["geometry_warning"] = r["geometry_warning"].clone();
+            }
+            row
+        }).collect();
         Some(Packet{source:source.clone(),fingerprint:digest(body.to_string().as_bytes()),rows:json!(rows),part:None})
     }).collect()
 }
@@ -699,6 +705,20 @@ pub fn validate(body: &Value, packet: &Packet) -> Result<Value> {
         .map(|r| r["text"].as_str().unwrap_or(""))
         .collect();
     let card = super::document_policy::identity_card(&row_texts.join("\n"));
+    // Recover a missing name citation only from one unambiguous, reliable
+    // printed label. Several named holders cannot share a packet-wide binding.
+    let mut printed_holders = BTreeMap::new();
+    for row in packet.rows.as_array().into_iter().flatten() {
+        if let Some(line) = row["text"].as_str()
+            && let Some((_, name)) = super::document_policy::printed_holder(line)
+        {
+            // Weak readings can signal ambiguity, never establish a holder.
+            let quote = printed_holders.entry(name).or_insert(None);
+            if super::literal_documents::reliable(row) {
+                *quote = Some(line);
+            }
+        }
+    }
     let mut facts = Vec::new();
     let mut rejected = Vec::new();
     for (i, mut f) in response.facts.into_iter().enumerate() {
@@ -708,21 +728,27 @@ pub fn validate(body: &Value, packet: &Packet) -> Result<Value> {
             rejected.push(json!({"index":i,"field":"document_date","reason":"Unattached document date withheld; literal fact can remain"}));
             f.document_date.clear();
         }
-        let subject_label = super::document_policy::split_label_value(&f.subject_quote)
-            .map(|(label, _)| label.trim().to_lowercase());
+        let printed = printed_holders.get(f.subject.trim()).copied().flatten();
+        if printed_holders.len() == 1
+            && let Some(line) = printed
+            && (f.subject_quote.is_empty() || f.subject_quote.trim() == f.subject.trim())
+        {
+            f.subject_quote = line.into();
+        }
         let subject_valid = f.subject.is_empty() && f.subject_quote.is_empty()
             || !f.subject.trim().is_empty()
                 && full.contains(&normalized(&f.subject_quote))
                 && f.subject_quote.contains(&f.subject)
-                && (subject_label
-                    .as_deref()
-                    .is_some_and(super::document_policy::subject_label)
-                    || super::document_policy::unlabelled_subject(
-                        &row_texts,
-                        &f.subject,
-                        &f.subject_quote,
-                        &f.kind,
-                    ));
+                && (printed_holders.len() == 1
+                    && printed
+                        .is_some_and(|line| normalized(line) == normalized(&f.subject_quote))
+                    || printed_holders.is_empty()
+                        && super::document_policy::unlabelled_subject(
+                            &row_texts,
+                            &f.subject,
+                            &f.subject_quote,
+                            &f.kind,
+                        ));
         if !subject_valid {
             rejected.push(json!({"index":i,"field":"subject","reason":"Unproven document subject withheld; never assigned to a face identity"}));
             f.subject.clear();
@@ -745,7 +771,7 @@ pub fn validate(body: &Value, packet: &Packet) -> Result<Value> {
             rejected.push(json!({"index":i,"field":"relationship","reason":"Named direction is not supported by a recognized explicit statement; literal fact retained without a person edge"}));
             f.relationship = None;
         }
-        let validate_fact = || -> Result<Fact> {
+        let mut validate_fact = || -> Result<Fact> {
             ensure!(
                 [
                     "identification",
@@ -804,6 +830,16 @@ pub fn validate(body: &Value, packet: &Packet) -> Result<Value> {
                 &q
             };
             if f.kind == "identification" {
+                // Prefer the source's explicit ID label to a generic model
+                // label. Never infer an ID type from the number alone.
+                if let Some((label, value)) = super::document_policy::split_label_value(&f.quote)
+                    && super::document_policy::literal_kind(label) == Some("identification")
+                    && label.chars().count() <= 80
+                    && value.trim() == f.value.trim()
+                    && row_texts.iter().any(|row| row.trim() == f.quote.trim())
+                {
+                    f.label = label.trim().into();
+                }
                 let label = f.label.to_lowercase();
                 ensure!(
                     { super::document_policy::supports("identification", &label) },
@@ -905,6 +941,7 @@ pub fn validate(body: &Value, packet: &Packet) -> Result<Value> {
                 quote: f.quote.clone(),
                 subject: f.subject.clone(),
                 subject_quote: f.subject_quote.clone(),
+                subject_regions: vec![],
                 document_date: f.document_date.clone(),
                 confidence,
                 relationship: f.relationship.clone(),
@@ -1088,9 +1125,10 @@ fn status_for_plan(store: &Store, plan: &Plan) -> Result<Value> {
     ) = (0, 0, 0, 0, 0, 0, 0, 0);
     let mut repairs = 0;
     let mut unfinished_first = 0;
+    let mut rule_only = 0;
     for packet in &plan.packets {
-        let row:Option<(String,i64,Option<String>)>=store.db.query_row("SELECT status,attempts,body FROM visual_jobs WHERE phase='profile-extract' AND id=?",params![job_id(plan,&version,packet)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if let Some((_, n, _)) = &row {
+        let row:Option<(String,i64,Option<String>,bool)>=store.db.query_row("SELECT status,attempts,body,coalesce(json_extract(raw,'$.model_invoked'),1)=0 FROM visual_jobs WHERE phase='profile-extract' AND id=?",params![job_id(plan,&version,packet)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if let Some((_, n, _, _)) = &row {
             attempts += *n;
             repairs += (*n - 1).max(0);
         }
@@ -1107,7 +1145,10 @@ fn status_for_plan(store: &Store, plan: &Plan) -> Result<Value> {
         }
         active += 1;
         match row {
-            Some((status, n, body)) => {
+            Some((status, n, body, skipped_model)) => {
+                if status == "done" && skipped_model {
+                    rule_only += 1;
+                }
                 if let Some(body) = body {
                     let body: Value = serde_json::from_str(&body)?;
                     rejected += body["rejected"].as_array().map_or(0, Vec::len);
@@ -1158,7 +1199,7 @@ fn status_for_plan(store: &Store, plan: &Plan) -> Result<Value> {
     };
     let routing = routing_status(store, &ocr, plan)?;
     Ok(
-        json!({"routing":routing,"state":state,"successful":done,"total":active,"planned_total":plan.packets.len(),"candidate_total":plan.candidate_count.unwrap_or(plan.packets.len()),"deferred":deferred,"planned_deferred":plan.deferred_sources.len(),"unavailable_deferred":unavailable_deferred,"failed":failed,"pending":pending,"excluded":excluded_count,"changed_sources":changed,"attempts":attempts,"rejected_fields":rejected,"charged_seconds":elapsed as f64/1000.,"max_seconds":plan.max_seconds,"max_requests":plan.max_requests,"max_repairs":plan.max_repairs,"completion_first":plan.completion_first,"source_count":plan.packets.iter().map(|p|&p.source).collect::<BTreeSet<_>>().len(),"input_scope":if plan.completion_first {"all qualifying sources in the frozen native sample, source-local text chunks"} else {"bounded diverse saved-OCR candidates; remaining document coverage explicitly deferred"},"version":version}),
+        json!({"routing":routing,"state":state,"successful":done,"rule_only":rule_only,"model_completed":done-rule_only,"total":active,"planned_total":plan.packets.len(),"candidate_total":plan.candidate_count.unwrap_or(plan.packets.len()),"deferred":deferred,"planned_deferred":plan.deferred_sources.len(),"unavailable_deferred":unavailable_deferred,"failed":failed,"pending":pending,"excluded":excluded_count,"changed_sources":changed,"attempts":attempts,"rejected_fields":rejected,"charged_seconds":elapsed as f64/1000.,"max_seconds":plan.max_seconds,"max_requests":plan.max_requests,"max_repairs":plan.max_repairs,"completion_first":plan.completion_first,"source_count":plan.packets.iter().map(|p|&p.source).collect::<BTreeSet<_>>().len(),"input_scope":if plan.completion_first {"all qualifying sources in the frozen native sample, source-local text chunks"} else {"bounded diverse saved-OCR candidates; remaining document coverage explicitly deferred"},"version":version}),
     )
 }
 pub fn records(store: &Store, ocr: &BTreeMap<String, Value>) -> Result<Vec<Fact>> {
@@ -1209,6 +1250,18 @@ pub fn run(
     model: &Path,
     mut progress: impl FnMut(Progress),
 ) -> Result<Value> {
+    let start = Instant::now();
+    let mut report = |state: &Value, before: &Value| {
+        let failed = state["failed"].as_u64().unwrap_or_default() as usize;
+        progress(Progress {
+            stage: "Connected profile documents".into(),
+            completed: state["successful"].as_u64().unwrap_or_default() as usize + failed,
+            total: state["total"].as_u64().unwrap_or_default() as usize,
+            reused: before["successful"].as_u64().unwrap_or_default() as usize,
+            failed,
+            elapsed_seconds: start.elapsed().as_secs_f64(),
+        });
+    };
     let pilot = crate::workflow::pipeline::saved(store)?.context("Missing saved run")?;
     let pin = digest(
         format!(
@@ -1235,6 +1288,7 @@ pub fn run(
         );
         let complete = status(store)?;
         if terminal(&complete) && plan.packets == review_ocr {
+            report(&complete, &complete);
             return Ok(complete);
         }
     }
@@ -1324,11 +1378,11 @@ pub fn run(
         [],
     )?;
     let before = status(store)?;
+    report(&before, &before);
     if terminal(&before) {
         return Ok(before);
     }
     let mut worker: Option<Worker> = None;
-    let start = Instant::now();
     for pass in 0..2 {
         for packet in &plan.packets {
             let live_ocr = crate::verification::records(store)?;
@@ -1374,8 +1428,8 @@ pub fn run(
                     .flatten()
                     .filter_map(|r| r["text"].as_str())
                     .collect();
-                // Without a labelled line or a number-like run the model
-                // returns nothing; literal fields are kept either way.
+                // Keep fully validated literal results. A recognised field
+                // can still merit a model pass when OCR lost its colon.
                 let processing = if literal["literal_only_eligible"] == true {
                     Some("literal_fields_only")
                 } else if !super::document_policy::model_may_find_facts(&rows) {
@@ -1389,14 +1443,7 @@ pub fn run(
                     visual::save_response(store, &job, &response)?;
                     visual::save_result(store, &job, Ok(literal))?;
                     let state = status(store)?;
-                    progress(Progress {
-                        stage: "Connected profile documents".into(),
-                        completed: state["successful"].as_u64().unwrap_or(0) as usize,
-                        total: plan.packets.len(),
-                        reused: before["successful"].as_u64().unwrap_or(0) as usize,
-                        failed: state["failed"].as_u64().unwrap_or(0) as usize,
-                        elapsed_seconds: start.elapsed().as_secs_f64(),
-                    });
+                    report(&state, &before);
                     continue;
                 }
             }
@@ -1457,14 +1504,7 @@ pub fn run(
             });
             visual::save_result(store, &job, result)?;
             let state = status(store)?;
-            progress(Progress {
-                stage: "Connected profile documents".into(),
-                completed: state["successful"].as_u64().unwrap_or(0) as usize,
-                total: plan.packets.len(),
-                reused: before["successful"].as_u64().unwrap_or(0) as usize,
-                failed: state["failed"].as_u64().unwrap_or(0) as usize,
-                elapsed_seconds: start.elapsed().as_secs_f64(),
-            });
+            report(&state, &before);
             if !worker.is_alive()? {
                 return status(store);
             }

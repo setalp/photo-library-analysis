@@ -20,10 +20,75 @@ pub fn compatible(a: Predicate, b: Predicate) -> bool {
     let partner = |p| matches!(p, PartnerOf | SpouseOf);
     !(kin(a) && kin(b) || kin(a) && partner(b) || partner(a) && kin(b))
 }
+// Compare only calendar components actually given. A year can corroborate
+// a full date. A capture timestamp or UTC offset cannot settle a birth date.
+pub(super) fn conflicting_dates(a: &DateValue, b: &DateValue) -> bool {
+    fn parts(d: &DateValue) -> Option<(&str, i32, Option<u8>, Option<u8>)> {
+        match d {
+            DateValue::Day {
+                calendar,
+                year,
+                month,
+                day,
+                ..
+            } => Some((calendar, *year, Some(*month), Some(*day))),
+            DateValue::Month {
+                calendar,
+                year,
+                month,
+            } => Some((calendar, *year, Some(*month), None)),
+            DateValue::Year { calendar, year } => Some((calendar, *year, None, None)),
+            _ => None,
+        }
+    }
+    let (Some((ac, ay, am, ad)), Some((bc, by, bm, bd))) = (parts(a), parts(b)) else {
+        return false;
+    };
+    ac != bc
+        || ay != by
+        || am.zip(bm).is_some_and(|(a, b)| a != b)
+        || ad.zip(bd).is_some_and(|(a, b)| a != b)
+}
+
+fn conflicting_births(
+    a: (Predicate, &SubjectRef, &CandidateValue),
+    b: (Predicate, &SubjectRef, &CandidateValue),
+) -> bool {
+    matches!((a,b), ((Predicate::DateOfBirth, s, CandidateValue::Date {value: x}),
+                    (Predicate::DateOfBirth, t, CandidateValue::Date {value: y}))
+        if s.semantic_key() == t.semantic_key() && conflicting_dates(x,y))
+}
+
+pub(super) fn disputed_holder(c: &Candidate) -> bool {
+    c.predicate == Predicate::SameSubjectAs
+        && matches!(&c.value, CandidateValue::Association {status} if status == domains::DISPUTED_HOLDER)
+}
+
+pub(super) fn birth_conflict(p: &Prediction, evidence: &BTreeMap<String, EvidenceRecord>) -> bool {
+    // A review-only reading can remain an alternative without vetoing a
+    // credible date. Model preference never breaks a tie between documents.
+    let credible = |c: &Candidate| {
+        c.support
+            .iter()
+            .filter_map(|id| evidence.get(id))
+            .any(|r| r.transcription != TranscriptionQuality::UncertainOcr)
+    };
+    p.semantic_slot == "date_of_birth"
+        && p.candidates.iter().enumerate().any(|(i, a)| {
+            credible(a)
+                && p.candidates[i + 1..]
+                    .iter()
+                    .any(|b| credible(b) && !compatible_candidates(a, b))
+        })
+}
+
 /// Predicate compatibility alone cannot distinguish opposite directed claims.
 /// Identity membership revisions do not change the direction of an assertion.
 pub fn compatible_candidates(a: &Candidate, b: &Candidate) -> bool {
-    compatible_endpoints(
+    !conflicting_births(
+        (a.predicate, &a.subject, &a.value),
+        (b.predicate, &b.subject, &b.value),
+    ) && compatible_endpoints(
         a.predicate,
         &a.subject,
         a.object.as_ref(),
@@ -36,7 +101,10 @@ pub(crate) fn compatible_inputs(
     a: &comparison::CandidateInput,
     b: &comparison::CandidateInput,
 ) -> bool {
-    compatible_endpoints(
+    !conflicting_births(
+        (a.predicate, &a.subject, &a.value),
+        (b.predicate, &b.subject, &b.value),
+    ) && compatible_endpoints(
         a.predicate,
         &a.subject,
         a.object.as_ref(),
@@ -1885,6 +1953,7 @@ fn rank_with_roots(
     evidence: &BTreeMap<String, EvidenceRecord>,
     roots: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<()> {
+    let mut review_only = BTreeSet::new();
     for c in &mut prediction.candidates {
         let chosen_support = &c.support;
         let chosen_opposition = &c.opposition;
@@ -1928,6 +1997,19 @@ fn rank_with_roots(
             .any(|r| r.transcription == TranscriptionQuality::UncertainOcr)
         {
             c.evidence_tier = c.evidence_tier.min(1);
+            // Neither model preference nor rereading the same photo can
+            // corroborate an uncertain personal field.
+            let sensitive = c.predicate == Predicate::DateOfBirth
+                || matches!(&c.value, CandidateValue::Literal { field, .. } if policy::sensitive_field(field));
+            if sensitive
+                && (support.len() < 2
+                    || !chosen_support
+                        .iter()
+                        .filter_map(|id| evidence.get(id))
+                        .any(|row| row.transcription != TranscriptionQuality::UncertainOcr))
+            {
+                review_only.insert(c.id.clone());
+            }
         }
         c.leading = false;
     }
@@ -1956,7 +2038,8 @@ fn rank_with_roots(
         .map(|c| (c.id.clone(), visual_support_with_roots(c, evidence, roots)))
         .collect();
     let eligible = |candidate: &Candidate| {
-        !candidate.support.is_empty()
+        !review_only.contains(&candidate.id)
+            && !candidate.support.is_empty()
             && !(relationship_role(candidate.predicate)
                 && reliable_opposition(
                     candidate.predicate,
@@ -1984,10 +2067,13 @@ fn rank_with_roots(
                 ) && candidate.model_preference == Some(true))
                 || guessed(&candidate.assessment_method))
     };
+    // Even a preferred reading cannot resolve conflicting source dates.
+    // Preserve both alternatives until a correction settles the question.
+    let conflict = birth_conflict(prediction, evidence);
     let mut selected = vec![];
     for i in 0..prediction.candidates.len() {
         let c = &prediction.candidates[i];
-        if !eligible(c) {
+        if conflict || disputed_holder(c) || !eligible(c) {
             continue;
         }
         let tied_incompatible = prediction.candidates.iter().any(|other| {

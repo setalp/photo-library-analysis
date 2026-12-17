@@ -798,11 +798,7 @@ pub fn prepare_plan(
     let mut copy = index.clone();
     let mut projection = augment(store, &mut copy)?;
     let started = Instant::now();
-    let packs = maps::prepared_catalog(packs_root);
-    let (packs, error) = match packs {
-        Ok(p) => (p, None),
-        Err(e) => (vec![], Some(e.to_string())),
-    };
+    let packs = maps::prepared_catalog(packs_root)?;
     let pack_set_hash = fingerprint(&packs.iter().map(|p| &p.manifest_hash).collect::<Vec<_>>())?;
     let mut lookups = 0;
     let deadline = started + Duration::from_secs(30);
@@ -864,9 +860,6 @@ pub fn prepare_plan(
                 "A relevant local pack could not be verified; lookup remains retryable",
             );
         }
-        if let Some(error) = &error {
-            site.resolution = unavailable(&format!("Prepared map pack unavailable: {error}"));
-        }
         site.resolved_geometry = site
             .resolution
             .selected
@@ -900,14 +893,8 @@ pub fn prepare_plan(
     })?;
     let targets = map_targets(index, predictions, &projection)?;
     let target_fingerprint = fingerprint(&(VERSION, &targets))?;
-    let render_basis = fingerprint(&(
-        VERSION,
-        &targets,
-        &pack_set_hash,
-        renderer.map(|r| (&r.sha256, &r.version)),
-    ))?;
-    let queue_id = format!("geographic-maps-{render_basis}");
-    maps::plan_maps(store, &queue_id, &targets, packs_root, renderer)?;
+    let queue_id = queue_id(&targets, &pack_set_hash, renderer)?;
+    maps::plan_with_catalog(store, &queue_id, &targets, &packs, renderer)?;
     Ok(MapPlan {
         queue_id,
         geography_revision: projection.revision,
@@ -916,6 +903,20 @@ pub fn prepare_plan(
         target_count: targets.len(),
         lookup_deferred: projection.lookup_deferred,
     })
+}
+
+pub(crate) fn queue_id(
+    targets: &[MapTarget],
+    pack_set_hash: &str,
+    renderer: Option<&MapRenderer>,
+) -> Result<String> {
+    let render_basis = fingerprint(&(
+        VERSION,
+        targets,
+        pack_set_hash,
+        renderer.map(|r| (&r.sha256, &r.version)),
+    ))?;
+    Ok(format!("geographic-maps-{render_basis}"))
 }
 
 pub fn map_targets(

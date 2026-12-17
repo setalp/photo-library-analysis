@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: &str = "atlas-completion-first-1";
-pub const OCR_GEOMETRY: &str = "atlas-ocr-visible-edge-1";
+pub const OCR_GEOMETRY: &str = "atlas-ocr-text-only-3";
 pub const UNLIMITED_SECONDS: u64 = i64::MAX as u64 / 1000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Policy {

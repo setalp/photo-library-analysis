@@ -79,6 +79,28 @@ pub fn run(
     inference: &Path,
     model: &Path,
 ) -> Result<Value> {
+    run_with_progress(store, archives, native, inference, model, |_| {})
+}
+
+pub(crate) fn run_with_progress(
+    store: &Store,
+    archives: &[PathBuf],
+    native: &Path,
+    inference: &Path,
+    model: &Path,
+    mut progress: impl FnMut(crate::model::Progress),
+) -> Result<Value> {
+    let start = std::time::Instant::now();
+    let mut report = |stage: &str, completed, total, failed| {
+        progress(crate::model::Progress {
+            stage: stage.into(),
+            completed,
+            total,
+            failed,
+            reused: 0,
+            elapsed_seconds: start.elapsed().as_secs_f64(),
+        })
+    };
     let unattended = crate::execution::unattended(store)?;
     let mut photos = 0;
     let mut videos = 0;
@@ -89,7 +111,8 @@ pub fn run(
     let mut readable = vec![];
     let mut unreadable = vec![];
     let mut unavailable_error = None;
-    for path in archives {
+    for (i, path) in archives.iter().enumerate() {
+        report("Preflight archives", i, archives.len(), unreadable.len());
         let mut file = crate::inventory::open_archive(path);
         if unattended && file.is_err() {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -131,6 +154,13 @@ pub fn run(
             }
         }
     }
+    report(
+        "Preflight archives",
+        archives.len(),
+        archives.len(),
+        unreadable.len(),
+    );
+    report("Checking storage and local model", 0, 1, 0);
     if photos == 0
         && let Some(error) = unavailable_error
     {
@@ -194,7 +224,8 @@ pub fn run(
     let (inference_protocol, image_check) = check_model().map_err(|error| {
         anyhow::anyhow!("Local model preflight failed before import: {error:#}")
     })?;
+    report("Checking storage and local model", 1, 1, 0);
     Ok(
-        json!({"photos":photos,"readable_archives":readable,"unreadable_archives":unreadable,"unsupported_file_types":unsupported,"skipped_unsupported_bytes":unsupported_bytes,"sampling_denominator":"supported unique photos after import","skipped_videos":videos,"skipped_video_bytes":skipped_bytes,"largest_photo_bytes":largest,"available_workspace_bytes":available,"required_workspace_bytes":required,"native_protocol":native.version,"offline_ocr_available":native.offline_ocr_available(),"inference_protocol":inference_protocol,"model_preflight":"passed","image_runtime_check":image_check,"video_payload_reads":0}),
+        json!({"elapsed_seconds":start.elapsed().as_secs_f64(),"photos":photos,"readable_archives":readable,"unreadable_archives":unreadable,"unsupported_file_types":unsupported,"skipped_unsupported_bytes":unsupported_bytes,"sampling_denominator":"supported unique photos after import","skipped_videos":videos,"skipped_video_bytes":skipped_bytes,"largest_photo_bytes":largest,"available_workspace_bytes":available,"required_workspace_bytes":required,"native_protocol":native.version,"offline_ocr_available":native.offline_ocr_available(),"inference_protocol":inference_protocol,"model_preflight":"passed","image_runtime_check":image_check,"video_payload_reads":0}),
     )
 }

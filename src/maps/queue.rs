@@ -133,6 +133,8 @@ struct Queue {
     allowance_generation: u32,
     jobs: BTreeMap<String, Job>,
     publications: BTreeMap<String, Vec<MapCard>>,
+    #[serde(default)]
+    plan_inputs: BTreeMap<String, String>,
     latest_map_publication_id: Option<String>,
 }
 impl Default for Queue {
@@ -145,6 +147,7 @@ impl Default for Queue {
             allowance_generation: 0,
             jobs: BTreeMap::new(),
             publications: BTreeMap::new(),
+            plan_inputs: BTreeMap::new(),
             latest_map_publication_id: None,
         }
     }
@@ -265,9 +268,11 @@ pub(crate) fn saved_renderer_pin(
     store: &Store,
     publication_id: &str,
 ) -> Result<Option<(String, String)>> {
-    let q = load(store)?;
+    renderer_pin(&load(store)?, publication_id)
+}
+fn renderer_pin(q: &Queue, publication_id: &str) -> Result<Option<(String, String)>> {
     let mut pins = BTreeSet::new();
-    for key in publication_keys(&q, publication_id) {
+    for key in publication_keys(q, publication_id) {
         let job = q
             .jobs
             .get(&key)
@@ -315,14 +320,84 @@ pub fn plan_maps(
     packs_root: &Path,
     renderer: Option<&MapRenderer>,
 ) -> Result<MapWorkStatus> {
+    let packs = super::packs::map_catalog(packs_root)?;
+    plan_with_catalog(store, publication_id, targets, &packs, renderer)
+}
+
+pub(crate) fn plan_with_catalog(
+    store: &Store,
+    publication_id: &str,
+    targets: &[MapTarget],
+    packs: &[InstalledPack],
+    renderer: Option<&MapRenderer>,
+) -> Result<MapWorkStatus> {
     ensure!(
         !publication_id.is_empty()
             && publication_id.len() <= 160
             && targets.len() <= MAX_MAP_TARGETS,
         "Invalid map publication targets"
     );
-    let packs = super::packs::map_catalog(packs_root)?;
+    // Bind immutable inputs, independent of card formatting, queue capacity
+    // and render state on a later export. Paths can move without changing pins.
+    // Match geographic queue identity across JSON numeric round trips.
+    let manifests: Vec<_> = packs.iter().map(|p| &p.manifest_hash).collect();
+    let digest = crate::prediction::fingerprint(&(
+        MAP_POLICY,
+        super::VIEWPORT_POLICY,
+        targets,
+        &manifests,
+        renderer.map(|r| (&r.sha256, &r.version)),
+    ))?;
     mutate(store, |q| {
+        // 0.4.0 geographic plans already bound the complete inputs in the
+        // queue ID, before plan_inputs existed. Recompute that exact ID, then
+        // adopt the saved render inputs without refitting rounded viewports.
+        // Arbitrary publication IDs still require the full legacy card check.
+        let pinned = if let Some(saved) = q.plan_inputs.get(publication_id) {
+            ensure!(
+                saved == &digest,
+                "Map targets for a saved publication cannot change"
+            );
+            true
+        } else {
+            q.publications.contains_key(publication_id)
+                && publication_id
+                    == crate::prediction::geographic::queue_id(
+                        targets,
+                        &crate::prediction::fingerprint(&manifests)?,
+                        renderer,
+                    )?
+        };
+        if pinned {
+            if let Some((sha, version)) = renderer_pin(q, publication_id)? {
+                ensure!(
+                    renderer.is_some_and(|r| r.sha256 == sha && r.version == version),
+                    "Saved renderer differs from the map plan"
+                );
+            }
+            let cards = q
+                .publications
+                .get(publication_id)
+                .context("Missing planned map publication")?;
+            ensure!(
+                cards.len() == targets.len()
+                    && cards
+                        .iter()
+                        .zip(targets)
+                        .all(|(card, target)| card.target_id == target.id
+                            && card.site_id == target.site_id
+                            && card.render_input_hash.as_ref().is_none_or(|key| {
+                                q.jobs.get(key).is_some_and(|job| {
+                                    card.pack_manifest_hash.as_ref()
+                                        == Some(&job.input.pack_manifest_hash)
+                                        && manifests.contains(&&job.input.pack_manifest_hash)
+                                })
+                            })),
+                "Incomplete saved map plan"
+            );
+            q.plan_inputs.insert(publication_id.into(), digest);
+            return Ok(status(q, publication_id));
+        }
         let mut cards = vec![];
         for target in targets {
             let mut card = MapCard {
@@ -410,12 +485,14 @@ pub fn plan_maps(
         }
         if let Some(previous) = q.publications.get(publication_id) {
             ensure!(
-                serde_json::to_value(previous)? == serde_json::to_value(&cards)?,
+                crate::prediction::fingerprint(previous)?
+                    == crate::prediction::fingerprint(&cards)?,
                 "Map targets for a saved publication cannot change"
             );
         } else {
             q.publications.insert(publication_id.into(), cards);
         }
+        q.plan_inputs.insert(publication_id.into(), digest);
         state(q);
         Ok(status(q, publication_id))
     })
@@ -480,7 +557,8 @@ pub fn bind_map_publication(store: &Store, planned_id: &str, committed_id: &str)
             .clone();
         if let Some(existing) = q.publications.get(committed_id) {
             ensure!(
-                serde_json::to_value(existing)? == serde_json::to_value(&targets)?,
+                crate::prediction::fingerprint(existing)?
+                    == crate::prediction::fingerprint(&targets)?,
                 "Committed map publication target mismatch"
             );
         } else {

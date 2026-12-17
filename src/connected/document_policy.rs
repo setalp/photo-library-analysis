@@ -644,9 +644,30 @@ pub fn unlabelled_subject(rows: &[&str], subject: &str, subject_quote: &str, kin
             .is_some_and(|(holder, row)| holder == subject && (quote == holder || quote == row)))
         || (kind == "address" && receipt_payer(subject_quote) == Some(subject))
 }
+/// A printed holder must have a single, nonempty value. Use the same label
+/// vocabulary for model validation, literal recovery and source enrichment.
+pub(crate) fn printed_holder(line: &str) -> Option<(&str, &str)> {
+    let (label, value) = split_label_value(line).or_else(|| line.split_once(" - "))?;
+    let value = value.trim();
+    (subject_label(label) && !value.is_empty() && split_label_value(value).is_none())
+        .then_some((label.trim(), value))
+}
+
 pub fn subject_label(label: &str) -> bool {
     [
         "name",
+        "given name",
+        "first name",
+        "last name",
+        "family name",
+        "card holder",
+        "account holder",
+        "passenger",
+        "passenger name",
+        "applicant",
+        "applicant name",
+        "candidate name",
+        "insured",
         "patient name",
         "patient",
         "student name",
@@ -774,18 +795,18 @@ fn longest_number_run(text: &str) -> usize {
     best.max(current)
 }
 
-/// Whether a document text chunk has the structure any extractable fact
-/// needs. Every fact kind is either a labelled field (a label mark on some
-/// line, including a label whose value is on the next line) or carries a
-/// number-like run of at least four digits (identity numbers, dates, years,
-/// postcodes, results, doses). A chunk with neither is prose, packaging or a
-/// poster: the model returns nothing for it, so it is not sent. Purely
-/// structural, so it treats every language and script alike; literal label
-/// fields are still extracted from such a chunk without the model.
+/// These rows already passed document routing. OCR can lose the punctuation
+/// separating a printed label from a value, or split them across lines.
+/// Widen model eligibility without changing the fact validator.
 pub fn model_may_find_facts(rows: &[&str]) -> bool {
+    let text = rows.join(" ");
     rows.iter().any(|row| row.contains(LABEL_MARKS))
         || rows.iter().any(|row| longest_number_run(row) >= 4)
-        || longest_number_run(&rows.join(" ")) >= 4
+        || longest_number_run(&text) >= 4
+        || rows
+            .iter()
+            .any(|row| literal_kind(row).is_some() || subject_label(row))
+        || FIELDS.iter().any(|field| supports(field.kind, &text))
 }
 
 /// Re-photographed copies of one document are only merged when captured
@@ -975,9 +996,12 @@ mod tests {
     }
 
     #[test]
-    fn only_chunks_without_labels_or_number_runs_skip_the_model() {
+    fn document_labels_can_survive_missing_punctuation_and_split_lines() {
         for rows in [
             vec!["Name: Alex Morgan"],
+            vec!["Name", "Alex Morgan"],
+            vec!["Date of birth", "July third"],
+            vec!["Passport", "Alex Morgan"],
             vec!["पिता", "ः", "राम"],
             vec!["氏名：森"],
             vec!["SP 4821 9930"],

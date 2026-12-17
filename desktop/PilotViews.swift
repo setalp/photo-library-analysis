@@ -107,6 +107,8 @@ struct AtlasView: View {
                 state: model.pilotState,
                 running: model.busy,
                 phaseFraction: model.pilotPhaseFraction,
+                activity: model.pilotActivity,
+                requestSeconds: model.pilotRequestSeconds,
                 eta: model.overallETA,
                 etaKind: model.etaKind, etaBasis: model.etaBasis,
                 machineSlowed: model.machineSlowed,
@@ -348,6 +350,8 @@ private struct PilotProgressBar: View {
     let state: RunState?
     let running: Bool
     let phaseFraction: Double
+    let activity: String?
+    let requestSeconds: Int?
     let eta: Double?
     let etaKind: String?
     let etaBasis: String?
@@ -366,6 +370,15 @@ private struct PilotProgressBar: View {
                     Spacer()
                     Text(timeLabel).font(.callout).foregroundStyle(.secondary).monospacedDigit()
                         .help(etaBasis ?? "Time estimates improve as analysis progresses.")
+                }
+                if running && state != .awaitingFaceReview && state?.isFinished != true {
+                    if let activity {
+                        Text(activity).font(.callout).monospacedDigit()
+                    }
+                    if let seconds = requestSeconds {
+                        Text("Still processing the current request · \(seconds)s elapsed")
+                            .font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+                    }
                 }
                 if machineSlowed && running {
                     Label(
@@ -452,6 +465,9 @@ enum PilotTimeLabel {
     ) -> String {
         if state == .awaitingFaceReview { return "Waiting for your feedback" }
         if phase == .finished {
+            if state?.isFinished != true {
+                return running ? "Checking the saved report…" : "Paused"
+            }
             return state == .complete ? "Complete" : "Finished with coverage gaps"
         }
         guard running else { return phase == nil ? "Ready to start" : "Paused" }

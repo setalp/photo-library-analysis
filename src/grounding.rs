@@ -206,6 +206,8 @@ pub fn literal_fields(context: &Value) -> Vec<NativeField> {
                 confidence,
                 status: if confidence.is_some_and(|c| c < 0.8) {
                     "low_confidence_ocr_unverified"
+                } else if crate::scouting::text_only(row) {
+                    "text_only_ocr_unverified"
                 } else if row["recognition"] == "crop_agreement_unverified" {
                     "crop_agreement_unverified"
                 } else if row["recognition"] == "offline_ocr_unverified" {
@@ -224,6 +226,9 @@ pub fn context(faces: &[crate::scouting::Face], ocr: &Value) -> Value {
     let texts: Vec<_> = ocr["ocr"].as_array().into_iter().flatten().take(40).enumerate()
         .map(|(index,row)|{
             let mut text=json!({"id":format!("T{}",index+1),"text":row["text"].as_str().unwrap_or("").chars().take(350).collect::<String>(),"confidence":row["confidence"].as_f64().map(|n|(n*100.0).floor()/100.0)});
+            if crate::scouting::text_only(row) {
+                text["geometry_warning"] = row["geometry_warning"].clone();
+            }
             if row["verification"]["status"]=="crop_agreement_unverified" {text["recognition"]=json!("crop_agreement_unverified");}
             else if offline {text["recognition"]=json!("offline_ocr_unverified");}
             text
@@ -554,6 +559,9 @@ pub fn validate(body: &Value, context: &Value) -> Result<Grounded> {
             } else {
                 row.role = "unlabeled text".into();
                 field_role_status.push("no_literal_field_label".into());
+            }
+            if row.ocr_ids.iter().any(|id| context["ocr"].as_array().into_iter().flatten().any(|r| r["id"]==*id && crate::scouting::text_only(r))) {
+                warnings.push(format!("OCR in {} has no usable position. Check the full photo.",row.ocr_ids.join(", ")));
             }
             transcription_status.push(
                 if row.ocr_ids.iter().any(|id|context["ocr"].as_array().into_iter().flatten().any(|r|r["id"]==*id && r["confidence"].as_f64().is_some_and(|c|c<0.8))) {

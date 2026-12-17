@@ -38,8 +38,9 @@ const MAX_NETWORK: u64 = 512 * 1024 * 1024;
 const MAX_INSTALLED: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_WALL_MS: u64 = 1_200_000;
 const MAX_REGIONS: usize = 24;
+const MAX_CACHED_REGIONS: usize = 72;
 const DISK_RESERVE: u64 = 1024 * 1024 * 1024;
-const MAX_STATE_BYTES: usize = 512 * 1024;
+const MAX_STATE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 const VERIFY_MS: u64 = 30_000;
 
@@ -69,6 +70,10 @@ struct Task {
     /// fresh download. Progress reports only these as reused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reused: bool,
+    // A shared receipt can free a download slot for the next busiest area.
+    // If it fails verification, this task must never contact the provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cache_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,7 +113,9 @@ fn decode_plan(body: &str) -> Result<Plan> {
     );
     let plan: Plan = serde_json::from_str(body)?;
     ensure!(
-        known_policy(&plan.policy) && plan.tasks.len() <= MAX_REGIONS,
+        known_policy(&plan.policy)
+            && plan.tasks.iter().filter(|t| !t.cache_only).count() <= MAX_REGIONS
+            && plan.tasks.iter().filter(|t| t.cache_only).count() <= MAX_CACHED_REGIONS,
         "Unsupported regional preparation policy or task count"
     );
     let mut ids = std::collections::BTreeSet::new();
@@ -342,6 +349,33 @@ fn planning_status(store: &Store, state: &str) -> Result<Option<Value>> {
     }).transpose()
 }
 
+fn regional_progress(plan: &Plan) -> Progress {
+    Progress {
+        stage: format!(
+            "Preparing local maps (up to {} MiB download, {} MiB installed)",
+            MAX_NETWORK / 1024 / 1024,
+            MAX_INSTALLED / 1024 / 1024
+        ),
+        completed: plan
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "complete" | "unavailable" | "deferred"))
+            .count(),
+        total: plan.tasks.len(),
+        reused: plan
+            .tasks
+            .iter()
+            .filter(|t| t.status == "complete" && t.reused)
+            .count(),
+        failed: plan
+            .tasks
+            .iter()
+            .filter(|t| t.status == "unavailable")
+            .count(),
+        elapsed_seconds: plan.observed_wall_ms as f64 / 1000.,
+    }
+}
+
 fn adopt_cached(plan: &mut Plan, i: usize, reused: Cached, size: u64) -> Result<bool> {
     let already_selected = plan
         .base
@@ -419,7 +453,10 @@ fn create_plan_bounded(
         .get("inventory")?
         .context("Import archives before regional preparation")?;
     let packs = maps::prepared_catalog(&base.maps.directory)?;
-    let mut counts = BTreeMap::<(u16, u16), usize>::new();
+    // A receipt can outlive a removed pack. Resolve generations in the
+    // current shared catalog, never using paths supplied by a receipt.
+    let installed = maps::prepared_catalog(&base.root.join("MapPacks"))?;
+    let mut counts = BTreeMap::<(u16, u16), (usize, Option<maps::GeoBounds>)>::new();
     let (mut located, mut existing, mut unsupported) = (0usize, 0usize, 0usize);
     // SQLite returns only the small local selection inputs, never each asset's
     // large metadata tree or a coordinate in a network-facing request body.
@@ -471,30 +508,82 @@ fn create_plan_bounded(
             existing += 1;
             continue;
         }
-        *counts.entry(cell).or_default() += 1;
+        // A padded neighbouring pack may cover every view in this cell.
+        // Keep only aggregate bounds in memory. Never send these to a provider.
+        let (count, extent) = counts.entry(cell).or_default();
+        *count += 1;
+        let bounds = viewport.map(|v| v.bounds).filter(|b| b.west <= b.east);
+        *extent = match (*count, *extent, bounds) {
+            (1, _, bounds) => bounds,
+            (_, Some(a), Some(b)) => Some(maps::GeoBounds {
+                west: a.west.min(b.west),
+                east: a.east.max(b.east),
+                south: a.south.min(b.south),
+                north: a.north.max(b.north),
+            }),
+            _ => None,
+        };
     }
     let mut ranked: Vec<_> = counts.into_iter().collect();
-    ranked.sort_by(|(a, an), (b, bn)| bn.cmp(an).then(a.cmp(b)));
-    let deferred_sources = ranked.iter().skip(MAX_REGIONS).map(|(_, n)| n).sum();
-    let deferred_regions = ranked.len().saturating_sub(MAX_REGIONS);
-    let tasks = ranked
-        .into_iter()
-        .take(MAX_REGIONS)
-        .map(|((x, y), sources)| {
-            Ok(Task {
-                spec: adapter::grid_region(x, y)?,
-                sources,
-                status: "pending".into(),
-                reason: None,
-                generation: None,
-                receipt: None,
-                attempt: None,
-                installed_bytes: 0,
-                last_elapsed_ms: 0,
-                reused: false,
+    ranked.sort_by(|(a, (an, _)), (b, (bn, _))| bn.cmp(an).then(a.cmp(b)));
+    let (mut downloads, mut local) = (0, 0);
+    let (mut deferred_sources, mut deferred_regions) = (0, 0);
+    let mut tasks: Vec<Task> = Vec::new();
+    for (rank, ((x, y), (sources, bounds))) in ranked.into_iter().enumerate() {
+        if rank >= MAX_REGIONS + MAX_CACHED_REGIONS {
+            deferred_sources += sources;
+            deferred_regions += 1;
+            continue;
+        }
+        if let Some(bounds) = bounds
+            && let Some(covering) = tasks.iter_mut().find(|t| {
+                bounds
+                    .corners()
+                    .into_iter()
+                    .all(|point| t.spec.coverage.contains(point))
             })
-        })
-        .collect::<Result<_>>()?;
+        {
+            covering.sources += sources;
+            continue;
+        }
+        let spec = adapter::grid_region(x, y)?;
+        ensure!(
+            !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline,
+            "Regional planning cancelled or timed out"
+        );
+        let key = identity(&spec)?;
+        let cache_only = local < MAX_CACHED_REGIONS
+            && current_receipt(&receipt_path(&base.root, &key), &key, &spec).is_ok_and(|saved| {
+                installed.iter().any(|pack| {
+                    pack.manifest_hash == saved.generation.manifest_sha256
+                        && pack.manifest_hash == saved.receipt.pack_manifest_sha256
+                        && pack.index_sha256 == saved.generation.index_sha256
+                        && pack.directory.join("index.sqlite3").is_file()
+                })
+            });
+        if cache_only {
+            local += 1;
+        } else if downloads < MAX_REGIONS {
+            downloads += 1;
+        } else {
+            deferred_sources += sources;
+            deferred_regions += 1;
+            continue;
+        }
+        tasks.push(Task {
+            spec,
+            cache_only,
+            sources,
+            status: "pending".into(),
+            reason: None,
+            generation: None,
+            receipt: None,
+            attempt: None,
+            installed_bytes: 0,
+            last_elapsed_ms: 0,
+            reused: false,
+        });
+    }
     Ok(Plan {
         policy: POLICY.into(),
         inventory,
@@ -689,6 +778,25 @@ fn receipt_path(root: &Path, key: &str) -> std::path::PathBuf {
         .join(format!("{key}.json"))
 }
 
+/// Only current receipts qualify for local-only planning. A stale converter
+/// or a malformed receipt leaves the region eligible for normal preparation.
+fn current_receipt(path: &Path, key: &str, spec: &adapter::RegionSpec) -> Result<Cached> {
+    ensure!(
+        fs::symlink_metadata(path)?.file_type().is_file(),
+        "Invalid regional receipt file"
+    );
+    let saved: Cached = super::read_json(path)?;
+    validate_receipt(&saved.receipt)?;
+    ensure!(
+        known_policy(&saved.policy)
+            && saved.current_content()
+            && saved.spec_hash == key
+            && saved.receipt.region_id == spec.id,
+        "Regional cache receipt pin mismatch"
+    );
+    Ok(saved)
+}
+
 /// The shared receipt cache lives beside the shared `MapPacks`, so every run
 /// (and every workspace) reuses a region prepared once. A receipt is valid
 /// only while its content version matches and the installed pack still
@@ -704,15 +812,7 @@ fn cached(
     if !path.try_exists()? {
         return installed_without_receipt(root, spec, &key, deadline, cancelled);
     }
-    let saved: Cached = super::read_json(&path)?;
-    validate_receipt(&saved.receipt)?;
-    ensure!(
-        known_policy(&saved.policy)
-            && saved.current_content()
-            && saved.spec_hash == key
-            && saved.receipt.region_id == spec.id,
-        "Regional cache receipt pin mismatch"
-    );
+    let saved = current_receipt(&path, &key, spec)?;
     let pack = maps::prepared_catalog(&root.join("MapPacks"))?
         .into_iter()
         .find(|p| p.manifest_hash == saved.generation.manifest_sha256)
@@ -1089,6 +1189,7 @@ fn run_context_with_space(
         ) {
             continue;
         }
+        progress(regional_progress(&plan));
         let remaining_wall = MAX_WALL_MS.saturating_sub(plan.charged_wall_ms);
         if remaining_wall > 0 {
             let reserved = reserve_check(&mut plan, VERIFY_MS)?;
@@ -1123,6 +1224,13 @@ fn run_context_with_space(
             }
         }
         let remaining_wall = MAX_WALL_MS.saturating_sub(plan.charged_wall_ms);
+        if plan.tasks[i].cache_only {
+            plan.tasks[i].status = "deferred".into();
+            plan.tasks[i].reason =
+                Some("The shared region could not be verified within the local allowance.".into());
+            saved = Some(save_at(store, context.state, saved.as_deref(), &plan)?);
+            continue;
+        }
         let remaining_network = MAX_NETWORK.saturating_sub(plan.charged_network_bytes);
         let remaining_storage = MAX_INSTALLED.saturating_sub(plan.installed_bytes);
         if remaining_wall < 1000 || remaining_network == 0 || remaining_storage < 16 * 1024 * 1024 {
@@ -1165,26 +1273,6 @@ fn run_context_with_space(
         plan.tasks[i].attempt = Some(attempt.clone());
         plan.tasks[i].status = "running".into();
         saved = Some(save_at(store, context.state, saved.as_deref(), &plan)?);
-        progress(Progress {
-            stage: format!(
-                "Preparing local maps (up to {} MiB download, {} MiB installed)",
-                MAX_NETWORK / 1024 / 1024,
-                MAX_INSTALLED / 1024 / 1024
-            ),
-            completed: i,
-            total: plan.tasks.len(),
-            reused: plan
-                .tasks
-                .iter()
-                .filter(|t| t.status == "complete" && t.reused)
-                .count(),
-            failed: plan
-                .tasks
-                .iter()
-                .filter(|t| t.status == "unavailable")
-                .count(),
-            elapsed_seconds: plan.charged_wall_ms.saturating_sub(attempt.wall_ms) as f64 / 1000.,
-        });
         let started = Instant::now();
         let mut committed_bytes = 0;
         let prepared = prepare(
@@ -1260,6 +1348,7 @@ fn run_context_with_space(
     if cancelled.load(Ordering::Relaxed) {
         return Ok(outcome(&plan, true));
     }
+    progress(regional_progress(&plan));
     // A fully verified base already is a usable frozen selection. Exhaustion
     // must not trigger an unbudgeted final hashing/copy pass or an endless
     // automatic retry; new unadopted regions remain a precise gap.
@@ -1599,7 +1688,7 @@ pub fn catalog() -> Value {
         "source":adapter::source_pin(),
         "grid":{"id":"protomaps-grid-v1","zoom":adapter::GRID_ZOOM,"size":adapter::GRID_SIZE,"detail_zoom":15,"padding":"ceil(750m / most-polar-edge z15 tile ground width), clamped to 2..8 tiles; clipped at world boundaries","region_id":"protomaps-grid-v1-11-X-Y"},
         "resources":{"NotoSans-Regular.ttf":"b85c38ecea8a7cfb39c24e395a4007474fa5a4fc864f6ee33309eb4948d232d5","LICENSE.txt":"0dab92d0544f7b233403f14b84a663bdbfa746982eda629e7f4f9ffe1b036feb","style.json":"a5cb7ef83448156825e3fd350c2703b8ee2ff2c5c3ff86297c18b469e7928f61"},
-        "limits":{"transfer_bytes":MAX_NETWORK,"installed_bytes":MAX_INSTALLED,"wall_ms":MAX_WALL_MS,"regions":MAX_REGIONS,"disk_reserve_bytes":DISK_RESERVE,"conversion_output_bytes":adapter::Limits::default().output_bytes},
+        "limits":{"transfer_bytes":MAX_NETWORK,"installed_bytes":MAX_INSTALLED,"wall_ms":MAX_WALL_MS,"regions":MAX_REGIONS,"cache_only_regions":MAX_CACHED_REGIONS,"disk_reserve_bytes":DISK_RESERVE,"conversion_output_bytes":adapter::Limits::default().output_bytes},
         "runtime":{"network":"fixed public source ranges during preparation only","external_tool":"/usr/bin/curl","analysis_network":false,"python_required":false,"go_required":false},
         "attribution":"© OpenStreetMap contributors · Protomaps; ODbL-1.0",
         "privacy":"Regional package choices are visible to their public distributor. Private coordinates and addresses are not sent as queries."

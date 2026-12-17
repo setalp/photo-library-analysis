@@ -433,6 +433,7 @@ pub fn enrich(
         (60..=21600).contains(&max_seconds),
         "Visual budget must be 60..21600 seconds"
     );
+    let start = Instant::now();
     let sample = profile::freeze(store)?;
     let sample_id = store
         .get("visual_sample")?
@@ -589,12 +590,23 @@ pub fn enrich(
             })
             .collect()
     };
-    let unfinished = jobs(store)?
-        .into_iter()
+    let initial = jobs(store)?;
+    let reused = initial.iter().filter(|j| j.status == "done").count();
+    let unfinished = initial
+        .iter()
         .any(|j| ["queued", "failed"].contains(&j.status.as_str()) && j.attempts < 2);
     if !unfinished {
+        let failed = initial
+            .iter()
+            .filter(|j| matches!(j.status.as_str(), "failed" | "invalid_input"))
+            .count();
+        let mut done = Progress::step("visual", reused + failed, initial.len(), start);
+        done.reused = reused;
+        done.failed = failed;
+        progress(done);
         return status(store);
     }
+    drop(initial);
     if elapsed_seconds(store)? >= runtime_limit as f64 {
         // A recovered interrupted request can consume the remaining allowance.
         // Report bounded coverage so the primary workflow can still export it.
@@ -763,7 +775,6 @@ pub fn enrich(
             })?;
         }
     }
-    let start = Instant::now();
     let mut stalled = 0u32;
     let priority = people_priority(store);
     for pass in 0..2 {
@@ -977,8 +988,8 @@ pub fn enrich(
                     progress(Progress {
                         stage: "Pausing to let the Mac cool down".into(),
                         completed: current.iter().filter(|j| j.status == "done").count(),
-                        total: ids.len(),
-                        reused: 0,
+                        total: current.len(),
+                        reused,
                         failed: 0,
                         elapsed_seconds: start.elapsed().as_secs_f64(),
                     });
@@ -1009,8 +1020,8 @@ pub fn enrich(
                     .iter()
                     .filter(|j| j.status != "queued" && j.status != "running")
                     .count(),
-                total: ids.len(),
-                reused: 0,
+                total: current.len(),
+                reused,
                 failed,
                 elapsed_seconds: start.elapsed().as_secs_f64(),
             });

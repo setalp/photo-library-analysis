@@ -550,6 +550,12 @@ fn durable_map_queue_reuses_successes_and_keeps_publications_separate() {
     let worker = mock_renderer(&tmp.path().join("renderer.py"));
     let cancelled = AtomicBool::new(false);
     plan_maps(&store, "pub-a", &targets(14), &packs, Some(&worker)).unwrap();
+    bind_map_publication(&store, "pub-a", "initial").unwrap();
+    let resumed = plan_maps(&store, "pub-a", &targets(14), &packs, Some(&worker)).unwrap();
+    assert_eq!(resumed.pending, 14);
+    let mut changed = targets(14);
+    changed[0].extent.coordinate = Some(point(42.01, 8.));
+    assert!(plan_maps(&store, "pub-a", &changed, &packs, Some(&worker)).is_err());
     let first = prepare_maps(&store, "pub-a", &packs, &worker, false, &cancelled).unwrap();
     assert_eq!(
         first.terminal,
@@ -567,6 +573,8 @@ fn durable_map_queue_reuses_successes_and_keeps_publications_separate() {
     let before = map_cards(&store, "pub-a").unwrap();
     assert!(before.iter().all(|c| c.state == MapCardState::Ready));
     let remaining = second.remaining_ms;
+    let replay = plan_maps(&store, "pub-a", &targets(14), &packs, Some(&worker)).unwrap();
+    assert_eq!((replay.terminal, replay.remaining_ms), (14, remaining));
     let unchanged = prepare_maps(&store, "pub-a", &packs, &worker, false, &cancelled).unwrap();
     assert_eq!(unchanged.remaining_ms, remaining);
     plan_maps(&store, "pub-b", &targets(14), &packs, Some(&worker)).unwrap();
@@ -611,6 +619,59 @@ fn durable_map_queue_reuses_successes_and_keeps_publications_separate() {
         b"corrupt"
     );
 }
+#[test]
+#[cfg(unix)]
+fn legacy_geographic_queue_reuses_bound_jobs_even_if_card_display_changed() {
+    use library_atlas::prediction::{fingerprint, geographic};
+    let tmp = tempfile::tempdir().unwrap();
+    let packs = tmp.path().join("packs");
+    let pack = install_pack(&pack_source(tmp.path()), &packs).unwrap();
+    let store = Store::open(&tmp.path().join("run")).unwrap();
+    let worker = mock_renderer(&tmp.path().join("renderer.py"));
+    let inputs = targets(1);
+    // Reproduce the ID saved before the per-publication input digest existed.
+    let hash = fingerprint(&(
+        geographic::VERSION,
+        &inputs,
+        fingerprint(&[pack.manifest_hash]).unwrap(),
+        Some((&worker.sha256, &worker.version)),
+    ))
+    .unwrap();
+    let id = format!("geographic-maps-{hash}");
+    plan_maps(&store, &id, &inputs, &packs, Some(&worker)).unwrap();
+    let before = map_cards(&store, &id).unwrap()[0].render_input_hash.clone();
+    store
+        .write(|tx| {
+            let body: String = tx.query_row(
+                "SELECT body FROM derived_plans WHERE kind='map-work-v1'",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut queue: serde_json::Value = serde_json::from_str(&body)?;
+            queue.as_object_mut().unwrap().remove("plan_inputs");
+            queue["publications"][&id][0]["reason"] = json!("Saved queue");
+            queue["remaining_ms"] = json!(280000);
+            tx.execute(
+                "UPDATE derived_plans SET body=? WHERE kind='map-work-v1'",
+                [queue.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut changed = inputs.clone();
+    changed[0].extent.coordinate = Some(point(42.01, 8.0));
+    assert!(plan_maps(&store, &id, &changed, &packs, Some(&worker)).is_err());
+    let resumed = plan_maps(&store, &id, &inputs, &packs, Some(&worker)).unwrap();
+    assert_eq!((resumed.pending, resumed.remaining_ms), (1, 280000));
+    assert_eq!(map_cards(&store, &id).unwrap()[0].render_input_hash, before);
+    assert_eq!(
+        prepare_maps(&store, &id, &packs, &worker, false, &AtomicBool::new(false))
+            .unwrap()
+            .state,
+        MapWorkState::Complete
+    );
+}
+
 #[test]
 #[cfg(unix)]
 fn interrupted_reserved_attempt_is_charged_and_pause_requires_resume() {

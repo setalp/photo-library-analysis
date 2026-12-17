@@ -882,6 +882,27 @@ pub fn run_tranche(
         .get_json("visual_config")?
         .context("Missing frozen observation configuration")?;
     let mut worker = None;
+    let start = Instant::now();
+    let reused = plan.completed_sources.len();
+    let mut report = |plan: &Plan| {
+        let mut event = Progress::step(
+            "Dossier follow-up",
+            plan.completed_sources.len(),
+            plan.tranche.sources.len(),
+            start,
+        );
+        event.reused = reused;
+        event.failed = plan
+            .completed_sources
+            .iter()
+            .filter(|source| {
+                plan.failures.contains_key(*source)
+                    || plan.failures.contains_key(&format!("{source}/native"))
+            })
+            .count();
+        progress(event);
+    };
+    report(plan);
     for source in plan.tranche.sources.clone() {
         if plan.completed_sources.contains(&source) {
             continue;
@@ -892,12 +913,14 @@ pub fn run_tranche(
                 "Dossier selection changed; source was not dispatched".into(),
             );
             plan.completed_sources.insert(source);
+            report(plan);
             continue;
         }
         if evidence::excluded(store)?.contains(&source) {
             plan.failures
                 .insert(source.clone(), "Source excluded after selection".into());
             plan.completed_sources.insert(source);
+            report(plan);
             continue;
         }
         // Optional native refinement is independently budgeted and stage-cached.
@@ -933,14 +956,7 @@ pub fn run_tranche(
         }
         plan.completed_sources.insert(source);
         store.write(|tx| persistence::runtime(tx, RecordKind::Followup, &plan.id, plan))?;
-        progress(Progress {
-            stage: "Dossier follow-up".into(),
-            completed: plan.completed_sources.len(),
-            total: plan.tranche.sources.len(),
-            elapsed_seconds: 0.0,
-            reused: 0,
-            failed: plan.failures.len(),
-        });
+        report(plan);
     }
     plan.state = if plan.failures.is_empty() {
         "complete"

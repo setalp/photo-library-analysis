@@ -35,7 +35,18 @@ fn photo_only_skips_video_payloads_and_sidecars_even_with_invalid_crc() {
     zip(&archive);
     let mut s = Store::open(&d.path().join("run")).unwrap();
     execution::initialize(&s, None).unwrap();
-    let inv = inventory::import(&mut s, &[archive], None, None, |_| {}).unwrap();
+    let mut events = vec![];
+    let inv = inventory::import(&mut s, &[archive], None, None, |p| events.push(p)).unwrap();
+    let last = events.last().unwrap();
+    assert_eq!((last.completed, last.total, last.reused), (1, 1, 0));
+    assert!(
+        events
+            .iter()
+            .any(|p| p.stage == "Reading archive directories" && p.completed == p.total)
+    );
+    inventory::import(&mut s, &[], None, None, |p| events.push(p)).unwrap();
+    let last = events.last().unwrap();
+    assert_eq!((last.completed, last.total, last.reused), (1, 1, 1));
     assert!(inv.complete);
     assert_eq!(inv.assets.len(), 1);
     assert_eq!(inv.coverage.skipped_videos, 2);
@@ -143,20 +154,32 @@ fn verified_cache_reuses_repairs_corruption_and_rejects_changed_archive() {
     );
 }
 #[test]
-fn malformed_ocr_regions_are_isolated_without_rewriting_valid_siblings() {
+fn malformed_ocr_geometry_preserves_text_without_rewriting_valid_siblings() {
     let d = tempfile::tempdir().unwrap();
     let s = Store::open(d.path()).unwrap();
     let valid = json!({"text":"Father: Alex","box":[0.1,0.1,0.4,0.1],"confidence":0.99});
     let edge = json!({"text":"पिता","box":[-0.00000001,0.1,0.4,0.1],"confidence":0.9});
-    let invalid = json!({"text":"unusable","box":[-0.1,0.1,0.4,0.1]});
-    let body = json!({"ocr":[valid,edge,invalid]});
+    let invalid = json!({"text":"Name: Alex","box":[-0.1,0.1,0.4,0.1],"confidence":0.99});
+    let body = json!({"ocr":[valid,edge,invalid,{"text":"   "},{"text":42}]});
     assert!(scouting::checked_native(&s, body.clone(), "ocr").is_err());
     execution::initialize(&s, None).unwrap();
     let checked = scouting::checked_native(&s, body, "ocr").unwrap();
-    assert_eq!(checked["ocr"].as_array().unwrap().len(), 2);
+    assert_eq!(checked["ocr"].as_array().unwrap().len(), 3);
     assert_eq!(checked["ocr"][0], valid);
     assert_eq!(checked["normalized_regions"][0]["raw"], edge);
-    assert_eq!(checked["rejected_regions"][0]["raw"], invalid);
+    assert_eq!(checked["text_only_regions"][0]["raw"], invalid);
+    assert_eq!(checked["rejected_regions"].as_array().unwrap().len(), 2);
+    assert_eq!(checked["ocr"][2]["text"], invalid["text"]);
+    assert_eq!(checked["ocr"][2]["confidence"], invalid["confidence"]);
+    assert!(checked["ocr"][2].get("box").is_none());
+    let ctx = library_atlas::grounding::context(&[], &checked);
+    assert_eq!(ctx["ocr"][2]["id"], "T3");
+    assert_eq!(ctx["ocr"][2]["geometry_warning"], "unusable_box");
+    assert!(
+        library_atlas::grounding::literal_fields(&ctx)
+            .iter()
+            .any(|f| f.ocr_id == "T3" && f.status == "text_only_ocr_unverified")
+    );
 }
 
 #[test]
@@ -169,14 +192,20 @@ fn native_ocr_edge_overhangs_keep_text_and_record_original_geometry() {
     let rows = json!([
         {"box":[0.045222715676429694,0.8834738660365214,0.5861885150273641,0.1272859672705332],"confidence":1,"text":"»> markers = np.zeros like(coins)"},
         {"box":[0.7009265074776594,0.957377319559458,0.05981469027314257,0.04744018600786548],"confidence":1,"text":"S0Oの"},
-        {"box":[-0.03,0.1,0.4,0.1],"text":"too far outside"},
+        {"box":[-0.03,0.1,0.4,0.1],"text":"wide label"},
+        {"box":[-0.03,0.1,0.2,0.1],"text":"too far outside"},
         {"box":[-0.01,0.1,0.02,0.1],"text":"mostly outside"}
     ]);
     let checked = scouting::checked_native(&s, json!({"ocr":rows}), "ocr").unwrap();
-    assert_eq!(checked["ocr"].as_array().unwrap().len(), 2);
-    assert_eq!(checked["rejected_regions"].as_array().unwrap().len(), 2);
+    assert_eq!(checked["ocr"].as_array().unwrap().len(), 5);
+    assert_eq!(checked["text_only_regions"].as_array().unwrap().len(), 2);
+    assert!(checked.get("rejected_regions").is_none());
+    for i in 3..5 {
+        assert_eq!(checked["ocr"][i]["text"], rows[i]["text"]);
+        assert!(checked["ocr"][i].get("box").is_none());
+    }
     assert_eq!(checked["ocr_geometry_policy"], execution::OCR_GEOMETRY);
-    for i in 0..2 {
+    for i in 0..3 {
         assert_eq!(checked["ocr"][i]["text"], rows[i]["text"]);
         assert_eq!(checked["ocr"][i]["confidence"], rows[i]["confidence"]);
         assert_eq!(checked["normalized_regions"][i]["raw"], rows[i]);

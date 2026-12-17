@@ -320,6 +320,23 @@ fn saved(store: &Store, owner: &SubjectRef) -> Result<Saved> {
         }))
 }
 
+fn pair_progress(
+    start: Instant,
+    pending: usize,
+    reused: usize,
+    successful: usize,
+    failed: usize,
+) -> Progress {
+    Progress {
+        stage: "Looking at people together".into(),
+        completed: reused + successful + failed,
+        total: reused + pending,
+        reused,
+        failed,
+        elapsed_seconds: start.elapsed().as_secs_f64(),
+    }
+}
+
 /// Answers every selected photo that has no saved answer yet. Failures are
 /// counted and skipped; nothing here is fatal to the dossier.
 pub fn run(
@@ -364,19 +381,21 @@ pub fn run(
         let mut reason = None;
         let mut worker = None;
         let assets = &index.sources;
+        let mut report = |completed, failed| {
+            progress(pair_progress(
+                started,
+                pending.len(),
+                reused,
+                completed,
+                failed,
+            ))
+        };
         for target in &pending {
             let left = Duration::from_secs(total_seconds).saturating_sub(started.elapsed());
             if left.is_zero() || streak == MAX_CONSECUTIVE_FAILURES {
                 break;
             }
-            progress(Progress {
-                stage: "Looking at people together".into(),
-                completed: completed + failed,
-                total: pending.len(),
-                reused,
-                failed,
-                elapsed_seconds: started.elapsed().as_secs_f64(),
-            });
+            report(completed, failed);
             // A photo that cannot be read is that photo's problem, not the
             // worker's: count it and move on.
             let original = match assets
@@ -423,6 +442,7 @@ pub fn run(
             }
         }
         store.write(|tx| tx.set(KEY, &serde_json::to_string(&state)?))?;
+        report(completed, failed);
         let unattempted = pending.len() - completed - failed;
         let state = match (completed + reused, failed + unattempted) {
             (_, 0) => "complete",
@@ -798,6 +818,22 @@ fn current_rows(store: &Store, index: &EvidenceIndex) -> Result<Vec<Row>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_counter_includes_reuse_and_failures_without_claiming_unattempted_pairs() {
+        let full = pair_progress(Instant::now(), 77, 2, 77, 0);
+        assert_eq!((full.completed, full.total), (79, 79));
+        let stopped = pair_progress(Instant::now(), 77, 2, 3, 2);
+        assert_eq!(
+            (
+                stopped.completed,
+                stopped.total,
+                stopped.failed,
+                stopped.reused
+            ),
+            (7, 79, 2, 2)
+        );
+    }
 
     fn row(other: &str, owner: &str, theirs: &str, older: &str, relation: &str) -> Row {
         Row {
