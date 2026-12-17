@@ -252,7 +252,9 @@ fn select_evidence(
 
 /// One semantic question; role groups and stable IDs partition oversized rosters.
 pub fn packets(index: &EvidenceIndex, prediction: &Prediction) -> Result<Vec<Packet>> {
-    if !super::scope::allows_prediction(index, prediction)
+    // Pet identity and species have their own model generation and validator.
+    if prediction.domain == "animals"
+        || !super::scope::allows_prediction(index, prediction)
         || prediction
             .derivation
             .dependencies
@@ -872,7 +874,7 @@ pub(super) fn apply(packet: &Packet, output: &ComparisonOutput, prediction: &mut
 }
 
 fn fallback(predictions: &mut [Prediction], reason: &str) -> Result<()> {
-    for prediction in predictions {
+    for prediction in predictions.iter_mut().filter(|p| p.domain != "animals") {
         for candidate in &mut prediction.candidates {
             if candidate.assessment_method == "rules_fallback" {
                 candidate.assessment_reason = reason.into();
@@ -1172,9 +1174,14 @@ pub fn compare(
     mut progress: impl FnMut(Progress),
 ) -> Result<ComparisonStatus> {
     let previous = predictions.to_vec();
-    let model_version = predictions
-        .first()
-        .map(|p| p.derivation.model_version.clone())
+    let model_version = saved_pins(store)?
+        .map(|(_, model)| model)
+        .or_else(|| {
+            predictions
+                .iter()
+                .find(|p| p.domain != "animals")
+                .map(|p| p.derivation.model_version.clone())
+        })
         .unwrap_or_default();
     let revisions = cache::LiveRevisions::new(store);
     compare_with_resolver(
@@ -1256,6 +1263,14 @@ pub fn compare_with_resolver(
     replay_recorded(store, &all, &resolver)?;
     status.reused = apply_saved(store, index, predictions)?;
     if status.reused == total {
+        progress(Progress {
+            stage: "dossier_comparison".into(),
+            completed: total,
+            total,
+            reused: total,
+            failed: 0,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+        });
         return Ok(status);
     }
     // An unavailable provider consumes no job or runtime reservation.
@@ -1279,7 +1294,7 @@ pub fn compare_with_resolver(
         .is_some_and(|(w, m)| w != &worker_version || m != &model_version)
         || predictions
             .iter()
-            .any(|p| p.derivation.model_version != model_version)
+            .any(|p| p.domain != "animals" && p.derivation.model_version != model_version)
     {
         status.fallback = all.len().saturating_sub(status.reused);
         status.reasons.insert(
@@ -1501,7 +1516,7 @@ pub fn compare_with_resolver(
             }
             progress(Progress {
                 stage: "dossier_comparison".into(),
-                completed: status.completed,
+                completed: status.completed + status.reused + status.failed,
                 total,
                 reused: status.reused,
                 failed: status.failed,

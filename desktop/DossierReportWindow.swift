@@ -540,6 +540,10 @@ private struct DossierEvidenceView: View {
                                 Text(
                                     "\(row.binding.rawValue.replacingOccurrences(of: "_", with: " ")) · \(row.transcription.rawValue.replacingOccurrences(of: "_", with: " "))"
                                 ).font(.caption).foregroundStyle(.secondary)
+                                if row.feature.sourceKind == "ocr_text_only" {
+                                    Text("Text position unavailable. Check the full photo.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                             .padding()

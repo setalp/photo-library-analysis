@@ -9,8 +9,15 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 fn fixture() -> (tempfile::TempDir, Store, Vec<String>) {
+    fixture_with_policy(false)
+}
+
+fn fixture_with_policy(completion_first: bool) -> (tempfile::TempDir, Store, Vec<String>) {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
+    if completion_first {
+        library_atlas::execution::initialize(&store, None).unwrap();
+    }
     let inventory = Inventory {
         format: FORMAT.into(),
         run_id: store.run_id.clone(),
@@ -74,6 +81,225 @@ fn owner(store: &Store, id: &str) {
 }
 fn name(store: &Store, id: &str, label: &str) {
     scouting::feedback(store, "name", json!({"person":id,"label":label})).unwrap();
+}
+
+#[test]
+fn unlocated_readings_stay_searchable_without_asserting_an_uncorroborated_id() {
+    use library_atlas::prediction::{EvidenceFeature, TranscriptionQuality, domains};
+    let (_root, store, _) = fixture_with_policy(true);
+    let body = scouting::checked_native(
+        &store,
+        json!({"ocr":[
+            {"text":"Name: Alex Morgan","box":[0.1,0.1,0.4,0.1],"confidence":1.0},
+            {"text":"Passport number: X1234567","box":[0.08,0.23,0.73,0.85],"confidence":1.0},
+            {"text":"Date of birth: 1990-04-12","box":[0.42,0.9424,0.08,0.0736],"confidence":0.5},
+            {"text":"Job title: Fictional Position","box":null,"confidence":0.6}
+        ]}),
+        "ocr",
+    )
+    .unwrap();
+    store.write(|tx| {
+        tx.execute("INSERT INTO observations VALUES('ocr','source-0','ocr','scope-fixture','done',?,NULL,1)",[body.to_string()])?;
+        Ok(())
+    }).unwrap();
+    let mut idx = index::build(&store).unwrap();
+    let mut raw = 0;
+    for row in idx.evidence.values() {
+        if matches!(&row.feature,EvidenceFeature::SourceText{source_kind,..} if source_kind=="ocr_text_only")
+        {
+            assert!(row.sources[0].bbox.is_none());
+            let quality = match row.sources[0].region_id.as_deref() {
+                Some("T2") => TranscriptionQuality::SupportedOcr,
+                Some("T3" | "T4") => TranscriptionQuality::UncertainOcr,
+                _ => panic!("unexpected region"),
+            };
+            assert_eq!(row.transcription, quality);
+            raw += 1;
+        }
+    }
+    assert_eq!(raw, 3);
+    assert!(idx.evidence.values().any(|r| {
+        matches!(&r.feature, EvidenceFeature::LiteralField {literal,..} if literal=="Fictional Position")
+            && r.transcription == TranscriptionQuality::UncertainOcr
+    }));
+    let predictions = domains::derive(&mut idx, &[], "fixture").unwrap();
+    for slot in ["date_of_birth", "identifier_value"] {
+        let question = predictions
+            .iter()
+            .find(|p| p.semantic_slot.starts_with(slot))
+            .unwrap();
+        assert!(question.candidates.iter().all(|c| !c.leading));
+        assert!(
+            question.candidates[0]
+                .support
+                .iter()
+                .all(|id| idx.evidence[id].transcription == TranscriptionQuality::UncertainOcr)
+        );
+    }
+}
+
+fn save_document(store: &Store, lines: serde_json::Value) {
+    let body = scouting::checked_native(store, json!({"ocr":lines}), "ocr").unwrap();
+    store.write(|tx| {
+        tx.execute("INSERT INTO observations VALUES('ocr','source-0','ocr','scope-fixture','done',?,NULL,1)",[body.to_string()])?;
+        Ok(())
+    }).unwrap();
+}
+
+fn printed(text: &str) -> serde_json::Value {
+    json!({"text":text,"confidence":1.0,"box":[0.1,0.1,0.4,0.1]})
+}
+
+#[test]
+fn both_passport_name_components_must_support_owner_attribution() {
+    for position in [None, Some(0), Some(1)] {
+        for confidence in [0.23, 1.0] {
+            let (_root, store, ids) = fixture_with_policy(true);
+            owner(&store, &ids[0]);
+            name(&store, &ids[0], "Alex Morgan");
+            let mut lines = json!([
+                printed("Given names: Alex"),
+                printed("Surname: Morgan"),
+                printed("Date of birth: 1980-05-12"),
+                printed("Passport number: X1234567")
+            ]);
+            if let Some(i) = position {
+                lines[i]["box"] = json!(null);
+                lines[i]["confidence"] = json!(confidence);
+            }
+            save_document(&store, lines);
+            let (idx, doc) = publication::derive(&store).unwrap();
+            for slot in ["date_of_birth", "identifier_value"] {
+                let leading = doc
+                    .predictions
+                    .iter()
+                    .filter(|p| p.semantic_slot.starts_with(slot))
+                    .any(|p| p.candidates.iter().any(|c| c.leading));
+                assert_eq!(
+                    leading,
+                    position.is_none(),
+                    "{slot}, missing {position:?}, {confidence}"
+                );
+                if let Some(i) = position {
+                    let records:Vec<_>=idx.evidence.values().filter(|row| matches!(&row.feature,
+                        library_atlas::prediction::EvidenceFeature::LiteralField{field,..} if field==slot)).collect();
+                    assert!(!records.is_empty());
+                    for r in records {
+                        assert_eq!(
+                            r.transcription,
+                            library_atlas::prediction::TranscriptionQuality::UncertainOcr
+                        );
+                        assert!(
+                            r.sources
+                                .iter()
+                                .any(|s| s.region_id == Some(format!("T{}", i + 1)))
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_clear_passport_corroborates_an_unlocated_name_component() {
+    let (_root, store, ids) = fixture_with_policy(true);
+    owner(&store, &ids[0]);
+    name(&store, &ids[0], "Alex Morgan");
+    let mut lines = json!([
+        printed("Given names: Alex"),
+        printed("Surname: Morgan"),
+        printed("Date of birth: 1980-05-12"),
+        printed("Passport number: X1234567")
+    ]);
+    let clear = scouting::checked_native(&store, json!({"ocr":lines}), "ocr").unwrap();
+    lines[0]["box"] = json!(null);
+    save_document(&store, lines);
+    store.write(|tx| {
+        tx.execute("INSERT INTO observations VALUES('ocr2','source-1','ocr','scope-fixture','done',?,NULL,1)",[clear.to_string()])?;
+        Ok(())
+    }).unwrap();
+    let (_, doc) = publication::derive(&store).unwrap();
+    for slot in ["date_of_birth", "identifier_value"] {
+        assert!(
+            doc.predictions.iter().any(
+                |p| p.semantic_slot.starts_with(slot) && p.candidates.iter().any(|c| c.leading)
+            ),
+            "{slot}"
+        );
+    }
+}
+
+#[test]
+fn mixed_holder_labels_cannot_assign_a_shared_date_to_the_owner() {
+    for second in [
+        "Full name: Riley Park",
+        "Name - Riley Park",
+        "姓名：Riley Park",
+        "नामः Riley Park",
+    ] {
+        let (_root, store, ids) = fixture_with_policy(true);
+        owner(&store, &ids[0]);
+        name(&store, &ids[0], "Alex Morgan");
+        save_document(
+            &store,
+            json!([
+                printed("Name: Alex Morgan"),
+                printed(second),
+                printed("Date of birth: 1980-05-12")
+            ]),
+        );
+        let (_, doc) = publication::derive(&store).unwrap();
+        assert!(
+            !doc.predictions
+                .iter()
+                .any(|p| p.semantic_slot == "date_of_birth"),
+            "{second}"
+        );
+    }
+}
+
+#[test]
+fn weak_conflicting_date_is_reviewable_without_hiding_reliable_owner_fields() {
+    let (_root, store, ids) = fixture_with_policy(true);
+    owner(&store, &ids[0]);
+    name(&store, &ids[0], "Alex Morgan");
+    save_document(
+        &store,
+        json!([
+            printed("Name: Alex Morgan"),printed("Date of birth: 1980-05-12"),
+            printed("Passport number: X1234567"),
+            {"text":"Date of birth: 1988-05-12","confidence":0.15},
+            {"text":"Unrelated text","confidence":1.0}
+        ]),
+    );
+    publication::export(&store).unwrap();
+    let saved = publication::load(&store, None).unwrap();
+    let predictions = &saved.dossier.predictions;
+    let dob = predictions
+        .iter()
+        .find(|p| p.semantic_slot == "date_of_birth")
+        .unwrap();
+    assert!(dob.wording.contains("1980-05-12"));
+    assert_eq!(dob.candidates.len(), 2);
+    assert_eq!(dob.candidates.iter().filter(|c| c.leading).count(), 1);
+    let id = predictions
+        .iter()
+        .find(|p| p.semantic_slot.starts_with("identifier_value"))
+        .unwrap();
+    assert!(id.candidates.iter().any(|c| c.leading));
+    for (p, expected) in [(dob, vec!["Date of birth: 1988-05-12"]), (id, vec![])] {
+        let response =
+            publication::evidence(&store, &saved.manifest.publication_id, &p.id).unwrap();
+        let unlocated: Vec<_> = response["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["feature"]["source_kind"] == "ocr_text_only")
+            .map(|r| r["feature"]["literal"].as_str().unwrap())
+            .collect();
+        assert_eq!(unlocated, expected);
+    }
 }
 
 #[test]

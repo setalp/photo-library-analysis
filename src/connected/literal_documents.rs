@@ -8,9 +8,7 @@ pub const METHOD: &str = "atlas-literal-document-fields-3; explicit printed labe
 /// An OCR row read confidently enough to be used. The proposer and the
 /// validator read a document's layout from the same rows.
 pub(crate) fn reliable(row: &Value) -> bool {
-    row["confidence"]
-        .as_f64()
-        .is_some_and(|c| (crate::prediction::policy::OCR_USABLE_CONFIDENCE..=1.).contains(&c))
+    crate::prediction::policy::reliable_ocr(row)
 }
 pub struct Proposals {
     pub facts: Vec<Value>,
@@ -26,10 +24,7 @@ pub fn propose(packet: &Packet) -> Proposals {
             covered.insert(i);
         }
         if reliable(row)
-            && let Some((label, value)) = policy::split_label_value(text)
-            && policy::subject_label(label)
-            && !value.trim().is_empty()
-            && !value.contains([':', '：', 'ः'])
+            && let Some((_, value)) = policy::printed_holder(text)
         {
             subjects.insert((value.trim().to_owned(), text.to_owned()));
             covered.insert(i);

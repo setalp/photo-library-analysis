@@ -232,7 +232,16 @@ fn conflicting_literals_never_concatenate_and_capture_is_not_effective_time() {
         .find(|p| p.semantic_slot == "date_of_birth")
         .unwrap();
     assert_eq!(dob.candidates.len(), 2);
-    assert!(dob.wording.contains("1990-05-12") && dob.wording.contains("1991-05-12"));
+    assert!(dob.wording.contains("unresolved"));
+    assert!(
+        dob.candidates
+            .iter()
+            .all(|c| !c.leading && c.compatible_with.is_empty())
+    );
+    let mut preferred = dob.clone();
+    preferred.candidates[0].model_preference = Some(true);
+    library_atlas::prediction::relationships::rank(&mut preferred, &index.evidence).unwrap();
+    assert!(preferred.candidates.iter().all(|c| !c.leading));
 }
 
 #[test]
@@ -1566,6 +1575,44 @@ fn two_fuller_names_need_twice_the_documents_to_be_the_owners() {
 }
 
 #[test]
+fn uncertain_personal_fields_need_an_independent_reliable_reading() {
+    for (slot, value) in [
+        ("date_of_birth", "1985-03-09"),
+        ("identifier_value", "X1234567"),
+    ] {
+        let mut index = empty();
+        let who = person("Alex");
+        add_entity(&mut index, &who, EntityOrigin::Documentary);
+        for (source, uncertain) in [("photo", true), ("copy", false), ("independent", false)] {
+            let id = field(&mut index, source, &who, slot, value, "holder");
+            let mut r = index.evidence.remove(&id).unwrap();
+            if uncertain {
+                r.transcription = TranscriptionQuality::UncertainOcr;
+            }
+            if source == "copy" {
+                r.copy_units = BTreeSet::from(["copy/photo".into()]);
+            }
+            index.insert(r).unwrap();
+            let mut full = index.clone();
+            let mut question = run(&mut full, &[])
+                .into_iter()
+                .find(|p| p.semantic_slot.starts_with(slot))
+                .unwrap();
+            for c in &mut question.candidates {
+                c.assessment = Assessment::Supported;
+                c.model_preference = Some(true);
+            }
+            relationships::rank(&mut question, &full.evidence).unwrap();
+            assert_eq!(
+                question.candidates.iter().any(|c| c.leading),
+                source == "independent",
+                "{slot} at {source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_recorded_date_from_a_guessed_document_is_worded_as_probably_yours() {
     let mut index = empty();
     let me = person("me");
@@ -1596,6 +1643,33 @@ fn a_recorded_date_from_a_guessed_document_is_worded_as_probably_yours() {
         owner_document_source_ids: BTreeSet::new(),
         relevant_source_ids: BTreeSet::new(),
     });
+    let mut disputed = index.clone();
+    field(
+        &mut disputed,
+        "certificate",
+        &holder,
+        "date_of_birth",
+        "1986-08-01",
+        "holder",
+    );
+    field(
+        &mut disputed,
+        "certificate",
+        &holder,
+        "identifier_value",
+        "X1234567",
+        "holder",
+    );
+    let uncertain = run(&mut disputed, &[]);
+    let owner_dates = uncertain
+        .iter()
+        .find(|p| p.subjects.contains(&me) && p.semantic_slot == "date_of_birth")
+        .unwrap();
+    assert!(owner_dates.wording.contains("unresolved"));
+    assert!(owner_dates.candidates.iter().all(|c| !c.leading));
+    assert!(!uncertain.iter().any(|p| p.subjects.contains(&me)
+        && (p.semantic_slot.starts_with("identifier_value")
+            || p.wording.contains("Probably your"))));
     let predictions = run(&mut index, &[]);
     for (predicate, label) in [
         (Predicate::WeddingDate, "2010-05-08"),

@@ -316,6 +316,17 @@ private actor FeedbackEngine: EngineCalling {
         precondition(
             model.animalReview.snapshot == nil && !model.animalReview.loading
                 && model.runVersion == nil)
+        model.pilotPhase = .reconcile
+        model.updatePilotProgress("Looking at people together", count: 79, total: 79, reused: 2, failed: 1)
+        precondition(model.pilotActivity == "Looking at people together · 79 of 79 · 2 reused · 1 failed")
+        model.updatePilotProgress("dossier_enrichment", count: 8, total: 8, reused: 0, failed: 0)
+        precondition(model.pilotPhaseFraction == 0)
+        model.updatePilotProgress("Dossier follow-up", count: 1, total: 2, reused: 1, failed: 0)
+        precondition(model.pilotActivity == "Analysing follow-up photos · 1 of 2 · 1 reused")
+        model.updatePilotProgress("Profile skipped for too few findings", count: 1, total: 1, reused: 0, failed: 0)
+        precondition(model.pilotActivity == "Profile skipped for too few findings")
+        precondition(model.pilotPhaseFraction == 0)
+        precondition(PilotTimeLabel.text(phase: .finished, state: .pending, running: true, eta: nil, kind: nil) == "Checking the saved report…")
         precondition(
             PilotTimeLabel.text(phase: .import, state: .running, running: true, eta: nil, kind: nil)
                 == "Reading archives…")

@@ -151,6 +151,9 @@ pub struct EnrichmentStatus {
     pub reused: usize,
     pub failed: usize,
     pub deferred: usize,
+    /// Eligible sources outside this pass's frozen job count.
+    #[serde(default)]
+    pub outside_allowance: usize,
     /// Sources the pre-check found no name-like text or label in; never sent.
     #[serde(default)]
     pub skipped: usize,
@@ -394,37 +397,25 @@ fn text_of(row: &EvidenceRecord) -> &str {
 fn clauses(text: &str) -> impl Iterator<Item = &str> {
     text.split(['\n', ';']).flat_map(|line| line.split(". "))
 }
-fn explicit_field(packet: &Packet, mention: &Mention, subject: &Mention) -> bool {
+/// A possessive label identifies its own subject. A generic label needs
+/// one unambiguous printed holder, with the rows that establish that role.
+fn field_support<'a>(
+    packet: &'a Packet,
+    mention: &Mention,
+    subject: &Mention,
+    omitted: impl Iterator<Item = &'a EvidenceRecord>,
+) -> Option<Vec<&'a EvidenceRecord>> {
     let field = mention.field.as_deref().unwrap_or("");
     let row = packet
         .aliases
         .get(&mention.span)
-        .and_then(|id| packet.spans.iter().find(|r| &r.id == id));
-    let Some(row) = row else {
-        return false;
-    };
+        .and_then(|id| packet.spans.iter().find(|r| &r.id == id))?;
     let matching = clauses(text_of(row))
-        .filter_map(|line| line.split_once([':', '：']))
+        .filter_map(crate::connected::document_policy::split_label_value)
         .filter(|(_, value)| value.trim() == mention.quote)
-        .map(|(label, _)| label.trim())
-        .collect::<Vec<_>>();
-    let holder_labels = [
-        "name",
-        "holder name",
-        "employee name",
-        "student name",
-        "patient name",
-        "नाम",
-    ];
-    let named: BTreeSet<_> = packet
-        .spans
-        .iter()
-        .flat_map(|r| clauses(text_of(r)))
-        .filter_map(|line| line.split_once([':', '：']))
-        .filter(|(label, _)| holder_labels.contains(&label.trim().to_lowercase().as_str()))
-        .map(|(_, value)| value.trim())
-        .collect();
-    matching.iter().any(|label| {
+        .map(|(label, _)| label.trim());
+    let mut generic = false;
+    for label in matching {
         let lower = label.to_lowercase();
         let forbidden = [
             "issuer",
@@ -441,12 +432,12 @@ fn explicit_field(packet: &Packet, mention: &Mention, subject: &Mention) -> bool
                 "issuer" | "employer" | "recipient"
             )
         {
-            return false;
+            continue;
         }
         let specific = lower.strip_prefix(&format!("{}'s ", subject.quote.to_lowercase()));
         if matches!(field, "phone" | "email") && specific.is_none() && !lower.starts_with("holder ")
         {
-            return false; // An unqualified footer contact is not a holder contact.
+            continue; // An unqualified footer contact is not a holder contact.
         }
         let bare = specific
             .unwrap_or(&lower)
@@ -462,15 +453,37 @@ fn explicit_field(packet: &Packet, mention: &Mention, subject: &Mention) -> bool
                         | "pan number"
                         | "aadhaar number"
                 );
-        supported_label
-            && (specific.is_some()
-                || named.len() == 1
-                    && named.contains(subject.quote.as_str())
-                    && matches!(
-                        mention.document_role.as_str(),
-                        "holder" | "employee" | "student" | "named_person"
-                    ))
-    })
+        if supported_label {
+            if specific.is_some() {
+                return Some(vec![]);
+            }
+            generic = true;
+        }
+    }
+    if !generic
+        || !matches!(
+            mention.document_role.as_str(),
+            "holder" | "employee" | "student" | "named_person"
+        )
+    {
+        return None;
+    }
+    let mut supporting = Vec::new();
+    for row in packet.spans.iter().chain(omitted) {
+        let mut printed = false;
+        for (_, value) in
+            clauses(text_of(row)).filter_map(crate::connected::document_policy::printed_holder)
+        {
+            if value != subject.quote {
+                return None;
+            }
+            printed = true;
+        }
+        if printed {
+            supporting.push(row);
+        }
+    }
+    (!supporting.is_empty()).then_some(supporting)
 }
 
 /// The model can find paraphrases, but a typed explicit edge requires a checked
@@ -1390,7 +1403,13 @@ fn validate_statements(packet: &Packet, raw: &Value, drop_unsupported: bool) -> 
                         "Field subject is not a named source entity"
                     );
                     ensure!(
-                        explicit_field(packet, mention, mentions[subject.as_str()]),
+                        field_support(
+                            packet,
+                            mention,
+                            mentions[subject.as_str()],
+                            std::iter::empty()
+                        )
+                        .is_some(),
                         "Field label or subject/document role is not explicitly supported"
                     );
                 }
@@ -1508,6 +1527,12 @@ fn cited(
     version: &str,
 ) -> EvidenceRecord {
     let mut row = base.clone();
+    // Preserve the same review requirement as direct document extraction.
+    if matches!(&base.feature, EvidenceFeature::SourceText {source_kind,..} if source_kind=="ocr_text_only")
+        && matches!(&feature, EvidenceFeature::LiteralField {field,..} if policy::sensitive_field(field))
+    {
+        row.transcription = TranscriptionQuality::UncertainOcr;
+    }
     row.id.clear();
     row.feature = feature;
     row.producer_version = version.into();
@@ -1605,7 +1630,7 @@ pub fn adopt(
             mention.end,
             &mention.quote,
         )?;
-        index.insert(cited(
+        let mut record = cited(
             base,
             EvidenceFeature::LiteralField {
                 field: mention.field.clone().unwrap(),
@@ -1617,7 +1642,54 @@ pub fn adopt(
             mention.start,
             mention.end,
             version,
-        ))?;
+        );
+        // The holder may have been read on a different row. A reliable
+        // value alone cannot establish whose personal field this is.
+        let holder = output
+            .mentions
+            .iter()
+            .find(|m| Some(&m.id) == mention.subject.as_ref())
+            .context("Missing field holder")?;
+        let name = source_row(
+            packet,
+            &holder.span,
+            holder.start,
+            holder.end,
+            &holder.quote,
+        )?;
+        // A second holder can be beyond the model's span or token limit.
+        // Keep the other mentions when a field cannot be safely attributed.
+        let omitted = packet
+            .omitted_spans
+            .iter()
+            .filter_map(|id| index.evidence.get(id));
+        let Some(printed) = field_support(packet, mention, holder, omitted) else {
+            continue;
+        };
+        for support in std::iter::once(name).chain(printed.into_iter().filter(|r| r.id != name.id))
+        {
+            if support.id == base.id {
+                continue;
+            }
+            if support.transcription == TranscriptionQuality::UncertainOcr
+                || (policy::sensitive_field(mention.field.as_deref().unwrap_or_default())
+                    && matches!(&support.feature, EvidenceFeature::SourceText{source_kind,..} if source_kind=="ocr_text_only"))
+            {
+                record.transcription = TranscriptionQuality::UncertainOcr;
+            }
+            record
+                .sources
+                .extend(support.sources.iter().cloned().map(|mut r| {
+                    r.utf8_span = (support.id == name.id).then_some([holder.start, holder.end]);
+                    r
+                }));
+            record.dependencies.insert(Dependency {
+                id: support.id.clone(),
+                revision: support.id.clone(),
+                kind: DependencyKind::Observed,
+            });
+        }
+        index.insert(record)?;
         count += 1;
     }
     for statement in &output.statements {
@@ -2001,11 +2073,34 @@ pub fn run_index_with_resolver(
     replay_recorded(store, &packets, &resolver)?;
     status.reused = apply_saved(store, index)?;
     if total == status.reused {
+        if total > 0 {
+            let mut done = Progress::step("dossier_enrichment", total, total, started);
+            done.reused = total;
+            progress(done);
+        }
         return Ok(status);
     }
     // Saved answers for any source stay applied above; only new requests are
     // limited to sources whose text can carry a printed name or label.
-    let packets: Vec<_> = packets.into_iter().filter(worth_asking).collect();
+    let mut packets: Vec<_> = packets.into_iter().filter(worth_asking).collect();
+    // Prefer labelled fields and authored context over isolated OCR words.
+    // Stable sorting preserves source ID order within each priority.
+    packets.sort_by_cached_key(|packet| {
+        let mut labelled = false;
+        let mut authored = false;
+        for row in &packet.spans {
+            if let EvidenceFeature::SourceText {
+                literal,
+                source_kind,
+            } = &row.feature
+            {
+                labelled |= crate::connected::document_policy::split_label_value(literal)
+                    .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty());
+                authored |= matches!(source_kind.as_str(), "caption" | "description");
+            }
+        }
+        (!labelled, !authored)
+    });
     status.skipped = total - packets.len();
     let total = packets.len();
     if !inference.is_file() || !model.join("config.json").is_file() {
@@ -2025,20 +2120,41 @@ pub fn run_index_with_resolver(
         status.reason = Some("Enrichment provider differs from frozen pins".into());
         return Ok(status);
     }
-    let total = jobs::shown_total(
-        store,
-        policy::EFFORT,
-        TaskKind::Enrichment,
-        total,
-        status.reused,
-    )?;
-    let mut worker = None;
+    let mut slots =
+        jobs::text_jobs_left(store, policy::EFFORT, TaskKind::Enrichment)?.unwrap_or(total);
+    let mut scheduled = Vec::new();
     for packet in packets {
         let input = input(&packet, &worker_pin, &model_pin, &contract)?;
         let id = input.id()?;
-        if jobs::load(store, &id)?.is_some_and(|j| success(&j, &packet).is_ok()) {
-            continue;
+        match jobs::load(store, &id)? {
+            Some(job) if success(&job, &packet).is_ok() => continue,
+            Some(job) if job.status != JobStatus::Pending => {
+                // A terminal job from a previous pass cannot be tried again.
+                status.deferred += 1;
+                continue;
+            }
+            None if slots == 0 => {
+                status.outside_allowance += 1;
+                continue;
+            }
+            None => slots -= 1,
+            Some(_) => {}
         }
+        scheduled.push((packet, input, id));
+    }
+    let total = scheduled.len() + status.reused + status.failed;
+    let mut worker = None;
+    if total > 0 {
+        progress(Progress {
+            stage: "dossier_enrichment".into(),
+            completed: status.reused,
+            total,
+            reused: status.reused,
+            failed: 0,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+        });
+    }
+    for (packet, input, id) in scheduled {
         loop {
             let prior = jobs::load(store, &id)?;
             if prior
@@ -2135,7 +2251,7 @@ pub fn run_index_with_resolver(
             }
             progress(Progress {
                 stage: "dossier_enrichment".into(),
-                completed: status.completed,
+                completed: status.completed + status.reused + status.failed,
                 total,
                 reused: status.reused,
                 failed: status.failed,

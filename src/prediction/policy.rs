@@ -34,6 +34,30 @@ pub const COMPARISON_PASS_MS: u64 = 1_200_000;
 /// OCR at or above this recognizer score is used as an ordinary reading.
 /// Guess-first default; lower scores stay marked uncertain.
 pub const OCR_USABLE_CONFIDENCE: f64 = 0.5;
+/// A reading without a box cannot go through the low-confidence crop check.
+pub(crate) fn reliable_ocr(row: &serde_json::Value) -> bool {
+    let minimum = if crate::scouting::text_only(row) {
+        0.8
+    } else {
+        OCR_USABLE_CONFIDENCE
+    };
+    row["confidence"]
+        .as_f64()
+        .is_some_and(|c| (minimum..=1.).contains(&c))
+}
+
+pub(crate) fn sensitive_field(field: &str) -> bool {
+    matches!(
+        field,
+        "date_of_birth"
+            | "identifier_value"
+            | "bank_account"
+            | "payment_card"
+            | "phone"
+            | "email"
+            | "documentary_address"
+    )
+}
 pub const MAX_ATTEMPTS: usize = 2;
 pub const TRANCHE: usize = 6;
 pub const MODEL_DEADLINE_MS: u64 = 360_000;

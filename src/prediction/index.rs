@@ -769,17 +769,19 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
                 &index.sources[source],
                 EvidenceFeature::SourceText {
                     literal: literal.into(),
-                    source_kind: "ocr".into(),
+                    source_kind: if scouting::text_only(text) {
+                        "ocr_text_only"
+                    } else {
+                        "ocr"
+                    }
+                    .into(),
                 },
                 "saved-ocr-v1",
                 &units,
                 BindingReliability::SourceBound,
             );
             record.sources[0].region_id = Some(format!("T{}", i + 1));
-            record.transcription = if text["confidence"]
-                .as_f64()
-                .is_some_and(|c| c >= policy::OCR_USABLE_CONFIDENCE)
-            {
+            record.transcription = if policy::reliable_ocr(text) {
                 TranscriptionQuality::SupportedOcr
             } else {
                 TranscriptionQuality::UncertainOcr
@@ -788,12 +790,9 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
                 .get("box")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             // Older OCR records may omit geometry. Invalid geometry is never adopted.
-            if record.sources[0]
+            record.sources[0].bbox = record.sources[0]
                 .bbox
-                .is_some_and(|b| b.iter().any(|n| !n.is_finite()))
-            {
-                record.sources[0].bbox = None;
-            }
+                .filter(|b| crate::animals::valid_box(b));
             index.insert(record)?;
         }
     }
@@ -803,9 +802,40 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
         let Some(asset) = index.sources.get(&fact.source).cloned() else {
             continue;
         };
-        let transcription = if fact
-            .confidence
-            .is_some_and(|c| c >= policy::OCR_USABLE_CONFIDENCE)
+        let field = super::domains::canonical_field(&fact.kind, &fact.label);
+        let readings = &ocr[&fact.source]["ocr"];
+        let reading = |id: &String| {
+            let i = id
+                .strip_prefix('T')?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)?;
+            readings.get(i)
+        };
+        let holder_uncertain = fact
+            .subject_regions
+            .iter()
+            .any(|id| !reading(id).is_some_and(policy::reliable_ocr));
+        let needs_review = holder_uncertain
+            || fact
+                .regions
+                .iter()
+                .chain(&fact.subject_regions)
+                .filter_map(reading)
+                .any(|r| {
+                    scouting::text_only(r)
+                        && (!policy::reliable_ocr(r) || policy::sensitive_field(&field))
+                });
+        let region = |id: &String| SourceRegion {
+            source_id: fact.source.clone(),
+            region_id: Some(id.clone()),
+            bbox: None,
+            utf8_span: None,
+        };
+        let transcription = if !needs_review
+            && fact
+                .confidence
+                .is_some_and(|c| (policy::OCR_USABLE_CONFIDENCE..=1.).contains(&c))
         {
             TranscriptionQuality::SupportedOcr
         } else {
@@ -816,7 +846,7 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
             let mut record = row(
                 &asset,
                 EvidenceFeature::LiteralField {
-                    field: super::domains::canonical_field(&fact.kind, &fact.label),
+                    field,
                     literal: fact.value.clone(),
                     normalized: None,
                     subject: holder.clone(),
@@ -829,12 +859,12 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
             record.sources = fact
                 .regions
                 .iter()
-                .map(|id| SourceRegion {
-                    source_id: fact.source.clone(),
-                    region_id: Some(id.clone()),
-                    bbox: None,
-                    utf8_span: None,
-                })
+                .chain(
+                    fact.subject_regions
+                        .iter()
+                        .filter(|id| !fact.regions.contains(id)),
+                )
+                .map(region)
                 .collect();
             record.transcription = transcription;
             if record.sources.is_empty() {
@@ -880,7 +910,16 @@ pub fn build(store: &Store) -> Result<EvidenceIndex> {
                     &units,
                     BindingReliability::SourceBound,
                 );
-                name.transcription = transcription;
+                if !fact.subject_regions.is_empty() {
+                    name.sources = fact.subject_regions.iter().map(region).collect();
+                }
+                name.transcription = if fact.subject_regions.is_empty() {
+                    transcription
+                } else if holder_uncertain {
+                    TranscriptionQuality::UncertainOcr
+                } else {
+                    TranscriptionQuality::SupportedOcr
+                };
                 index.insert(name)?;
             }
             if let Some(entity) = index.entities.get_mut(&holder.id) {

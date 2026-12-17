@@ -155,6 +155,7 @@ fn run_pools(
     let mut completed = 0;
     let mut reused = 0;
     let mut failed = 0;
+    let mut attempted = 0;
     let start = Instant::now();
     let completing = crate::execution::enabled(store)?;
     let mut last_ocr_outage = None;
@@ -211,6 +212,7 @@ fn run_pools(
         if unattended && !worker.is_alive()? {
             worker.restart(std::time::Duration::from_secs(10))?;
         }
+        attempted += 1;
         let asset = inv
             .assets
             .iter()
@@ -294,7 +296,7 @@ fn run_pools(
         freeze_identity_base(store)?;
     }
     Ok(
-        json!({"completed":completed,"reused":reused,"failed":failed,"elapsed_seconds":start.elapsed().as_secs_f64()}),
+        json!({"completed":completed,"total":total,"attempted":attempted,"reused":reused,"failed":failed,"elapsed_seconds":start.elapsed().as_secs_f64()}),
     )
 }
 
@@ -310,6 +312,11 @@ pub(crate) fn block_request(
     Ok(())
 }
 
+/// The recognizer read text, but its rectangle is unsafe to crop or display.
+pub(crate) fn text_only(row: &Value) -> bool {
+    row["geometry_warning"] == "unusable_box" && row.get("box").is_none()
+}
+
 pub(crate) fn validate(body: &Value, stage: &str) -> Result<()> {
     if stage == "animals" {
         return crate::animals::validate(body);
@@ -319,6 +326,16 @@ pub(crate) fn validate(body: &Value, stage: &str) -> Result<()> {
         .as_array()
         .context("Missing native evidence array")?;
     for entry in entries {
+        if stage == "ocr"
+            && body["ocr_geometry_policy"] == crate::execution::OCR_GEOMETRY
+            && text_only(entry)
+        {
+            ensure!(
+                entry["text"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "OCR text missing"
+            );
+            continue;
+        }
         let b = entry["box"].as_array().context("Missing source region")?;
         ensure!(
             b.len() == 4
@@ -343,12 +360,11 @@ pub(crate) fn validate(body: &Value, stage: &str) -> Result<()> {
     Ok(())
 }
 
-/// Preserve every raw rejected OCR region, but don't discard valid sibling rows.
-/// Fresh runs also clip small Vision text-box overhangs at the image boundary.
-/// The original geometry stays recorded; text and confidence are never rewritten.
+/// Keep the native reading order. Only usable rectangles may leave this
+/// boundary as a box. The audit retains the unmodified recognizer output.
 pub fn checked_native(store: &Store, mut body: Value, stage: &str) -> Result<Value> {
     if stage == "ocr" && crate::execution::enabled(store)? {
-        let margin = 0.02;
+        let margin = 0.05;
         let original = body["ocr"]
             .as_array()
             .context("Missing native OCR array")?
@@ -356,7 +372,13 @@ pub fn checked_native(store: &Store, mut body: Value, stage: &str) -> Result<Val
         let mut accepted = vec![];
         let mut rejected = vec![];
         let mut adjusted = vec![];
+        let mut unlocated = vec![];
         for (index, row) in original.into_iter().enumerate() {
+            if !row["text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                rejected
+                    .push(json!({"index":index,"raw":row,"reason":"Missing or empty OCR text"}));
+                continue;
+            }
             let mut next = row.clone();
             let coords = row["box"]
                 .as_array()
@@ -371,12 +393,18 @@ pub fn checked_native(store: &Store, mut body: Value, stage: &str) -> Result<Val
                     && b[0] + b[2] <= 1. + margin
                     && b[1] + b[3] <= 1. + margin
             });
-            if let Some(b) = valid.filter(|_| row["text"].is_string()) {
+            if let Some(b) = valid {
                 let x = b[0].clamp(0., 1.);
                 let y = b[1].clamp(0., 1.);
                 let w = (b[0] + b[2]).clamp(0., 1.) - x;
                 let h = (b[1] + b[3]).clamp(0., 1.) - y;
-                if w > 0. && h > 0. && w * h >= 0.8 * b[2] * b[3] {
+                // Wide labels can overhang by more than 2% while nearly
+                // all their text still lies on the image. Require a higher
+                // visible fraction when clipping that larger overhang.
+                let near_edge =
+                    b[0] >= -0.02 && b[1] >= -0.02 && b[0] + b[2] <= 1.02 && b[1] + b[3] <= 1.02;
+                let minimum = if near_edge { 0.8 } else { 0.9 };
+                if w > 0. && h > 0. && w * h >= minimum * b[2] * b[3] {
                     if b[0] < 0. || b[1] < 0. || b[0] + b[2] > 1. || b[1] + b[3] > 1. {
                         next["box"] = json!([x, y, w, h]);
                     }
@@ -387,7 +415,10 @@ pub fn checked_native(store: &Store, mut body: Value, stage: &str) -> Result<Val
                     continue;
                 }
             }
-            rejected.push(json!({"index":index,"raw":row,"reason":"Malformed OCR source region; valid sibling regions retained"}));
+            next.as_object_mut().unwrap().remove("box");
+            next["geometry_warning"] = json!("unusable_box");
+            unlocated.push(json!({"index":index,"raw":row,"reason":"Text retained without a usable bounding box"}));
+            accepted.push(next);
         }
         body["ocr"] = json!(accepted);
         body["ocr_geometry_policy"] = json!(crate::execution::OCR_GEOMETRY);
@@ -396,6 +427,9 @@ pub fn checked_native(store: &Store, mut body: Value, stage: &str) -> Result<Val
         }
         if !adjusted.is_empty() {
             body["normalized_regions"] = json!(adjusted);
+        }
+        if !unlocated.is_empty() {
+            body["text_only_regions"] = json!(unlocated);
         }
     }
     validate(&body, stage)?;

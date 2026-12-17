@@ -184,24 +184,54 @@ extension AtlasModel {
         ["pilot-status", "--native-worker", native.path, "--inference-worker", inference.path]
             + (modelDirectory.map { ["--model", $0.path] } ?? [])
     }
-    func updatePilotProgress(_ activity: String, fraction: Double) {
-        let phases: Set<PipelineStage>
-        var fraction = fraction
+    func updatePilotProgress(_ activity: String, count: Int, total: Int, reused: Int, failed: Int) {
+        guard total > 0, count >= 0, count <= total else { return }
+        var label = activity
+        var phases: Set<PipelineStage> = []
+        var fraction = Double(count) / Double(total)
         switch activity {
+        case "Preflight archives": label = "Checking archives"
         case "Reading archive directories":
-            // Listing comes before the entry scan; it fills only the start.
             phases = [.import]
             fraction *= 0.05
-        case "inventory": phases = [.import]
-        case "native discovery": phases = [.scoutBootstrap, .scoutFinal]
+        case "inventory":
+            label = "Reading photos and metadata"
+            phases = [.import]
+            fraction = 0.05 + fraction * 0.95
+        case "native discovery":
+            label = "Face, pet and text checks"
+            phases = [.scoutBootstrap, .scoutFinal]
         case "Previewing photos before face review", "Analyzing preview photos": phases = [.preview]
-        case "visual", "Pausing to let the Mac cool down": phases = [.observe]
+        case "visual":
+            label = "Analysing photos"
+            phases = [.observe]
         case "Connected profile documents":
+            label = "Checking document sections"
             phases = [.earlyDocuments, .mainDocuments, .documents]
-        case "reconciliation", "dossier_comparison", "dossier_enrichment":
-            phases = [.reconcile]
+        case let name where name.hasPrefix("Preparing local maps"):
+            label = "Checking map regions"
+            phases = [.regionalAssets]
+        // These counters describe separate passes within report preparation.
+        // The phase itself completes only at its saved checkpoint.
+        case "Dossier follow-up": label = "Analysing follow-up photos"
+        case "Profile skipped for too few findings":
+            pilotActivity = activity
+            return
+        case "dossier_comparison": label = "Comparing evidence"
+        case "dossier_enrichment": label = "Reading source text"
+        case "Preparing saved dossier": label = "Saving findings"
+        case "reconciliation": label = "Connecting evidence"
+        case "Checking storage and local model", "Rechecking failed scans", "Grouping faces",
+            "Grouping pets", "Pausing to let the Mac cool down", "Looking at people together",
+            "Relationship scene observations", "Writing your profile", "Checking the saved report",
+            "Building report maps", "Organising findings", "Saving your report":
+            break
         default: return
         }
+        var details = [label, "\(count) of \(total)"]
+        if reused > 0 { details.append("\(reused) reused") }
+        if failed > 0 { details.append("\(failed) failed") }
+        pilotActivity = details.joined(separator: " · ")
         guard let phase = pilotPhase, phases.contains(phase) else { return }
         pilotPhaseFraction = max(pilotPhaseFraction, min(1, fraction))
     }
@@ -230,6 +260,8 @@ extension AtlasModel {
             runVersion = "atlas-feedback-dossier-4"
         }
         busy = true
+        pilotActivity = nil
+        pilotRequestSeconds = nil
         analysisActive = true
         cancelled = false
         error = nil
@@ -237,6 +269,8 @@ extension AtlasModel {
             let poll = pollAnalysis()
             defer {
                 poll.cancel()
+                pilotActivity = nil
+                pilotRequestSeconds = nil
                 analysisActive = false
                 busy = false
                 runTask = nil

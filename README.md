@@ -88,7 +88,8 @@ its own automatically framed local map when regional coverage is available.
 Rendering and place lookup remain offline. English labels are used. Downloading
 map regions does reveal roughly where your photos were taken: the requests name
 the public map areas around them (up to 24 areas per run, busiest first), never
-photos, coordinates or names.
+photos, coordinates or names. Atlas can also reuse verified regions already
+on this Mac without making extra network requests.
 See [regional map preparation](docs/regional-map-preparation.md) for source pins,
 coverage and resource limits. Missing coverage leaves the location and sources readable.
 

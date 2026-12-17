@@ -42,6 +42,8 @@ import SwiftUI
             pilotPhase = nil
             completedPilotPhases = []
             pilotPhaseFraction = 0
+            pilotActivity = nil
+            pilotRequestSeconds = nil
             reviewLockedByPreview = false
             personToEdit = nil
             reviewNotice = ""
@@ -112,6 +114,8 @@ import SwiftUI
     @Published var pilotState: RunState? { didSet { syncReviewAvailability() } }
     @Published var pilotPhase: PipelineStage?
     @Published var pilotPhaseFraction = 0.0
+    @Published var pilotActivity: String?
+    @Published var pilotRequestSeconds: Int?
     @Published var completedPilotPhases: Set<PipelineStage> = []
     @Published var restoringRun = false
 

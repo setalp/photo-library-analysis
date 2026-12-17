@@ -30,6 +30,9 @@ for line in sys.stdin:
  if 'operation' in r:
   if r['operation']=='verify-ocr' and log.with_suffix('.crop-unavailable').exists():
    print(json.dumps({'error':'Cannot check crop','error_domain':'TextRecognition.CRImageReaderError'}),flush=True);continue
+  if r.get('ocr') and log.with_suffix('.retry-once').exists():
+   log.with_suffix('.retry-once').unlink()
+   print(json.dumps({'error':'One failed read'}),flush=True);continue
   if r.get('ocr') and log.with_suffix('.ocr-unavailable').exists():
    print(json.dumps({'error':'Cannot read text','error_domain':'TextRecognition.CRImageReaderError'}),flush=True);continue
   body={'values':[],'warnings':[],'extraction':'fixture'} if r['operation']=='metadata' else {'faces':[],'ocr':[]}
@@ -728,11 +731,35 @@ fn reviewed_pilot_waits_for_explicit_confirmation_and_publishes_focused_findings
         stop_after: None,
     };
     let mut store = Store::open(&work).unwrap();
+    fs::write(worker.with_extension("retry-once"), "").unwrap();
     let mut through_scouting = opts(true);
     through_scouting.stop_after = Some("scout_final");
-    let before_preview =
-        pipeline::run(&mut store, through_scouting, false, Some(&assets), |_| {}).unwrap();
+    let mut events = vec![];
+    let before_preview = pipeline::run(&mut store, through_scouting, false, Some(&assets), |p| {
+        events.push(p)
+    })
+    .unwrap();
     assert_eq!(before_preview["identity_review_ready"], false);
+    assert!(
+        events
+            .iter()
+            .any(|p| p.stage == "Preflight archives" && p.completed == 1 && p.total == 1)
+    );
+    let scout = &before_preview["plan"]["outcomes"]["scout_bootstrap"];
+    assert_eq!(scout["reused"], 0);
+    assert_eq!(scout["first_pass_failed"], 1);
+    assert_eq!(scout["retry_attempts"], 1);
+    assert_eq!(scout["failed"], 0);
+    assert_eq!(scout["completed"], scout["total"]);
+    assert_eq!(
+        scout["attempted"].as_u64().unwrap(),
+        scout["completed"].as_u64().unwrap() + 1
+    );
+    assert!(scout["attempted"].as_u64().unwrap() > 0);
+    assert!(
+        scout["elapsed_seconds"].as_f64().unwrap() >= scout["first_pass_seconds"].as_f64().unwrap()
+    );
+    assert!(scout["wall_seconds"].as_f64().unwrap() >= scout["elapsed_seconds"].as_f64().unwrap());
     let denied =
         library_atlas::scouting::feedback(&store, "auto_group", serde_json::json!({})).unwrap_err();
     assert_eq!(
@@ -767,10 +794,50 @@ fn reviewed_pilot_waits_for_explicit_confirmation_and_publishes_focused_findings
     );
     assert_eq!(fs::read(worker.with_extension("requests")).unwrap(), before);
     pipeline_fixture::mark_owner(&store);
-    let final_status = pipeline::run(&mut store, opts(false), true, Some(&assets), |_| {}).unwrap();
+    let final_status = pipeline::run(&mut store, opts(false), true, Some(&assets), |p| {
+        events.push(p)
+    })
+    .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|p| p.stage == "Profile skipped for too few findings" && p.failed == 0)
+    );
+    assert!(events.iter().any(|p| p.stage == "Dossier follow-up"
+        && p.completed == p.total
+        && p.elapsed_seconds > 0.));
+    assert!(
+        events
+            .iter()
+            .any(|p| p.stage == "visual" && (p.completed, p.total, p.reused) == (1, 1, 1))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|p| p.stage == "Connected profile documents"
+                && p.total > 0
+                && p.completed == p.total
+                && p.reused == p.total)
+    );
     assert_eq!(final_status["plan"]["stage"], "finished", "{final_status}");
     assert_eq!(final_status["plan"]["state"], "complete", "{final_status}");
     assert_eq!(final_status["plan"]["outcomes"]["preview"]["done"], 1);
+    let observe = &final_status["plan"]["outcomes"]["observe"];
+    assert!(observe["wall_seconds"].as_f64().unwrap() > 0.);
+    assert!(observe["charged_seconds"].is_number());
+    let checkpoint_seconds = final_status["checkpoint_seconds"].as_f64().unwrap();
+    assert!(checkpoint_seconds > observe["wall_seconds"].as_f64().unwrap());
+    assert!(
+        final_status["plan"]["outcomes"]["completion_audit"]["wall_seconds"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
+    let docs = &final_status["plan"]["outcomes"]["early_documents"];
+    assert_eq!(
+        docs["successful"].as_u64().unwrap(),
+        docs["rule_only"].as_u64().unwrap() + docs["model_completed"].as_u64().unwrap()
+    );
     assert!(
         final_status["plan"]["outcomes"]["early_documents"]["successful"]
             .as_u64()

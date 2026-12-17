@@ -718,7 +718,7 @@ fn progress_counts_only_real_reuse_and_fresh_regions_are_not_reused() {
         &store,
         &context,
         &AtomicBool::new(false),
-        |p| reported.push(p.reused),
+        |p| reported.push((p.completed, p.total, p.reused)),
         |root, task, _, _, _, committed| {
             let (cached, size) = prepare_cached(root, &task.spec);
             *committed = size;
@@ -730,7 +730,7 @@ fn progress_counts_only_real_reuse_and_fresh_regions_are_not_reused() {
     assert_eq!(result["completed_regions"], 1);
     assert_eq!(result["reused_regions"], 0);
     // The fresh region was announced before it ran, with nothing reused.
-    assert_eq!(reported, vec![0]);
+    assert_eq!(reported, vec![(0, 1, 0), (1, 1, 0)]);
     let saved = decode_plan(&store.get(STATE).unwrap().unwrap()).unwrap();
     assert!(!saved.tasks[0].reused);
     drop(root);
@@ -748,7 +748,7 @@ fn a_second_run_reuses_the_shared_receipt_without_downloading() {
 
 #[test]
 fn receipts_survive_budget_policy_changes_but_not_content_changes() {
-    let (root, _store, plan) = fixture();
+    let (root, store, plan) = fixture();
     let spec = &plan.tasks[0].spec;
     let (mut saved, _) = prepare_cached(root.path(), spec);
     let path = receipt_path(root.path(), &identity(spec).unwrap());
@@ -775,6 +775,8 @@ fn receipts_survive_budget_policy_changes_but_not_content_changes() {
     saved.content = Some("fictional-older-converter".into());
     fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     assert!(cached(root.path(), spec, deadline(), &no).is_err());
+    let base = store.get_json(REGIONAL_BASE).unwrap().unwrap();
+    assert!(!create_plan(&store, &base).unwrap().tasks[0].cache_only);
 }
 
 #[test]
@@ -900,4 +902,71 @@ fn only_unreferenced_superseded_regional_generations_are_pruned() {
     fs::write(root.path().join("RegionalMaps/receipts/broken.json"), b"{").unwrap();
     assert!(prune_superseded_packs(root.path()).is_err());
     assert!(again.directory.is_dir());
+}
+
+#[test]
+fn cached_regions_free_slots_without_permitting_extra_network_requests() {
+    let (root, store, old) = fixture();
+    let base = store.get_json(REGIONAL_BASE).unwrap().unwrap();
+    prepare_cached(root.path(), &old.tasks[0].spec);
+    let assets: Vec<_> = (0..=MAX_REGIONS)
+        .map(|n| json!({"gps":[12.,77. + n as f64],"gps_conflict":false,"origin":"camera"}))
+        .collect();
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE snapshots SET body=? WHERE id='fictional-inventory'",
+                [json!({"assets":assets}).to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut plan = create_plan(&store, &base).unwrap();
+    assert_eq!(plan.tasks.len(), MAX_REGIONS + 1);
+    assert_eq!(
+        plan.tasks.iter().filter(|t| !t.cache_only).count(),
+        MAX_REGIONS
+    );
+    plan.tasks.retain(|t| t.cache_only);
+    // Even if a stale receipt is damaged, no fallback download is allowed.
+    let path = receipt_path(root.path(), &identity(&plan.tasks[0].spec).unwrap());
+    std::fs::write(path, "damaged").unwrap();
+    save(&store, None, &plan).unwrap();
+    let result = run_with(&store, &AtomicBool::new(false), |_| {}, no_work).unwrap();
+    assert_eq!(result["deferred_regions"], 1);
+    assert_eq!(result["charged_transfer_bytes"], 0);
+}
+
+#[test]
+fn padding_covers_nearby_photos_across_a_grid_boundary_once() {
+    let (_root, store, _) = fixture();
+    let base = store.get_json(REGIONAL_BASE).unwrap().unwrap();
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE snapshots SET body=? WHERE id='fictional-inventory'",
+                [json!({"assets":[{"gps":[12.,-0.0001]},{"gps":[12.,0.0001]}]}).to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let plan = create_plan(&store, &base).unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].sources, 2);
+    assert_eq!(plan.deferred_sources, 0);
+}
+
+#[test]
+fn pack_removed_before_planning_is_eligible_for_a_normal_download_slot() {
+    let (root, store, old) = fixture();
+    let base = store.get_json(REGIONAL_BASE).unwrap().unwrap();
+    let (cached, _) = prepare_cached(root.path(), &old.tasks[0].spec);
+    let maps = root.path().join("MapPacks");
+    assert!(create_plan(&store, &base).unwrap().tasks[0].cache_only);
+    remove_pack(&maps, &cached.generation.manifest_sha256).unwrap();
+    assert!(receipt_path(root.path(), &cached.spec_hash).is_file());
+    let plan = create_plan(&store, &base).unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert!(!plan.tasks[0].cache_only);
+    assert_eq!(plan.deferred_regions, 0);
 }

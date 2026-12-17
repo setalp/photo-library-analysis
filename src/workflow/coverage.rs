@@ -123,6 +123,10 @@ pub fn native(store: &Store) -> Result<Value> {
     }
     let mut errors = vec![];
     let mut rejected_regions = 0;
+    let mut text_only_regions = 0;
+    let mut text_only_sources = 0;
+    let mut affected_sources = 0;
+    let mut unusable_sources = 0;
     for (source, stage, request) in required {
         let c = counts.get_mut(&stage).unwrap();
         if excluded.contains(&source) {
@@ -146,7 +150,26 @@ pub fn native(store: &Store) -> Result<Value> {
                     && let Some(body) = row.and_then(|r| r.1.as_ref())
                 {
                     let body: Value = serde_json::from_str(body)?;
-                    rejected_regions += body["rejected_regions"].as_array().map_or(0, Vec::len);
+                    let unlocated = body["ocr"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|r| crate::scouting::text_only(r))
+                        .count();
+                    text_only_regions += unlocated;
+                    text_only_sources += usize::from(unlocated > 0);
+                    let rejected = body["rejected_regions"].as_array().map_or(0, Vec::len);
+                    rejected_regions += rejected;
+                    if rejected > 0 {
+                        affected_sources += 1;
+                        if !body["ocr"].as_array().is_some_and(|rows| {
+                            rows.iter()
+                                .any(|r| r["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
+                        }) {
+                            unusable_sources += 1;
+                            errors.push(json!({"source":source,"stage":stage,"request":request,"status":"all_text_rejected"}));
+                        }
+                    }
                 }
             }
             Some("blocked")
@@ -175,9 +198,16 @@ pub fn native(store: &Store) -> Result<Value> {
             errors.push(json!({"source":source,"stage":stage,"request":request,"status":status}));
         }
     }
-    Ok(
-        json!({"complete":counts.values().all(|c|c.failed+c.pending+c.unchecked+c.unavailable==0)&&rejected_regions==0,"stages":counts,"rejected_ocr_regions":rejected_regions,"errors":errors}),
-    )
+    Ok(json!({
+        "complete": counts.values().all(|c| c.failed+c.pending+c.unchecked+c.unavailable==0) && unusable_sources==0,
+        "stages":counts,
+        "text_only_ocr_regions":text_only_regions,
+        "ocr_sources_with_text_only_regions":text_only_sources,
+        "rejected_ocr_regions":rejected_regions,
+        "ocr_sources_with_rejections":affected_sources,
+        "unusable_ocr_sources":unusable_sources,
+        "errors":errors
+    }))
 }
 
 /// Same final contract used by the controller and the external rehearsal audit.

@@ -835,6 +835,22 @@ fn recorded_comparison_replays_without_provider_or_new_attempt_after_crash() {
 }
 
 #[test]
+fn animal_generation_does_not_block_or_receive_text_comparisons() {
+    let h = Harness::new("success");
+    let mut index = index(contested("s"));
+    let mut p = predictions(&mut index, &h.model_pin);
+    let mut pet = p[0].clone();
+    pet.id = "animal".into();
+    pet.domain = "animals".into();
+    pet.derivation.model_version = "pet-embedding-generation".into();
+    p.insert(0, pet);
+    let status = h.compare(&index, &mut p);
+    assert_eq!((status.completed, status.fallback), (1, 0));
+    assert_eq!(h.jobs().len(), 1);
+    assert_eq!(h.compare(&index, &mut p).reused, 1);
+}
+
+#[test]
 fn changed_worker_pin_does_not_dispatch_or_reuse_a_previous_success() {
     let h = Harness::new("success");
     let mut index = index(contested("s"));
@@ -888,12 +904,10 @@ fn real_baseline_text_only_contract_smoke() {
             )
         })
         .unwrap();
-    let mut index = index(vec![row(
-        "fictional-source",
-        Predicate::FriendOf,
-        Polarity::Positive,
-    )]);
+    // A single unopposed role is settled by rules and never calls the worker.
+    let mut index = index(contested("fictional-source"));
     let mut p = predictions(&mut index, &model_pin);
+    assert_eq!(packets(&index, &p[0]).unwrap().len(), 1);
     let result = compare_with_resolver(
         &store,
         &index,

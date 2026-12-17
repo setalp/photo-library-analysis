@@ -236,19 +236,31 @@ pub fn import(
         }
         tx.commit()?;
     }
+    progress(Progress {
+        stage: "Reading archive directories".into(),
+        completed: paths.len(),
+        total: paths.len(),
+        reused: known.len(),
+        failed: unavailable.len(),
+        elapsed_seconds: started.elapsed().as_secs_f64(),
+    });
     let total: usize = store.db.query_row(
-        "SELECT count(*) FROM entries WHERE kind<>'directory'",
+        "SELECT count(*) FROM entries WHERE kind<>'directory' AND status<>'skipped'",
         [],
         |r| r.get::<_, i64>(0),
     )? as usize;
     let reused: usize = store.db.query_row(
-        "SELECT count(*) FROM entries WHERE kind<>'directory' AND status<>'queued'",
+        "SELECT count(*) FROM entries WHERE kind<>'directory' AND status='done'",
         [],
         |r| r.get::<_, i64>(0),
     )? as usize;
-    let mut completed = reused;
+    let mut failed: usize = store.db.query_row(
+        "SELECT count(*) FROM entries WHERE kind<>'directory' AND status='failed'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+    let mut completed = reused + failed;
     let mut processed = 0;
-    let mut failed = 0;
     'archives: for path in &paths {
         if unavailable.contains(path) {
             continue;
@@ -456,6 +468,16 @@ pub fn import(
         tx.commit()?;
     }
     let inventory = assemble(store)?;
+    if processed == 0 || failed != inventory.coverage.failed_entries {
+        progress(Progress {
+            stage: "inventory".into(),
+            completed: total.saturating_sub(inventory.coverage.queued_entries),
+            total,
+            reused,
+            failed: inventory.coverage.failed_entries,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+        });
+    }
     let tx = store.edit()?;
     tx.save_inventory(&inventory)?;
     tx.commit()?;

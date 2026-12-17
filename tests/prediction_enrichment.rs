@@ -172,6 +172,158 @@ fn validation_rejects_wrong_utf8_spans_invented_digits_unbound_pronouns_and_new_
 }
 
 #[test]
+fn text_only_enrichment_keeps_the_reading_but_needs_corroboration_for_sensitive_values() {
+    let text = "Name: Riley Park. Identifier: AB12345. Date of birth: 04/05/1990";
+    let mut index = index(text);
+    let (_, mut span) = index.evidence.pop_first().unwrap();
+    span.feature = EvidenceFeature::SourceText {
+        literal: text.into(),
+        source_kind: "ocr_text_only".into(),
+    };
+    span.transcription = TranscriptionQuality::SupportedOcr;
+    index.insert(span).unwrap();
+    let packet = packets(&index).remove(0);
+    let value = json!({
+        "mentions":[
+            mention("M1","person",None,None,"Riley Park",text),
+            mention("M2","field",Some("identifier_value"),Some("M1"),"AB12345",text),
+            mention("M3","field",Some("date_of_birth"),Some("M1"),"04/05/1990",text)
+        ],
+        "statements":[],"dates":[{"mention":"M3","role":"date_of_birth"}],"normalizations":[]
+    });
+    let out = validate(&packet, &value).unwrap();
+    adopt(&mut index, &packet, &out, "fixture").unwrap();
+    let predictions = domains::derive(&mut index, &[], "baseline").unwrap();
+    for slot in ["date_of_birth", "identifier_value"] {
+        let question = predictions
+            .iter()
+            .find(|p| p.semantic_slot.starts_with(slot))
+            .unwrap();
+        assert!(question.candidates.iter().all(|c| !c.leading));
+    }
+}
+
+#[test]
+fn enrichment_checks_all_printed_holders_and_their_own_ocr_rows() {
+    let text = "Name: Alex Morgan";
+    let dob = "Date of birth: 1980-05-12";
+    for (holder_kind, second) in [
+        ("ocr", None),
+        ("ocr_text_only", None),
+        ("ocr", Some("Full name: Riley Park")),
+        ("ocr_text_only", Some("姓名：Riley Park")),
+    ] {
+        let mut idx = index(text);
+        let (_, mut row) = idx.evidence.pop_first().unwrap();
+        for (i, literal) in [Some(text), Some(dob), second]
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            row.id.clear();
+            row.feature = EvidenceFeature::SourceText {
+                literal: literal.into(),
+                source_kind: if i == 0 { holder_kind } else { "ocr" }.into(),
+            };
+            row.transcription = TranscriptionQuality::SupportedOcr;
+            row.sources[0].region_id = Some(format!("T{}", i + 1));
+            idx.insert(row.clone()).unwrap();
+        }
+        let packet = packets(&idx).remove(0);
+        let mut field = mention(
+            "M2",
+            "field",
+            Some("date_of_birth"),
+            Some("M1"),
+            "1980-05-12",
+            dob,
+        );
+        field["span"] = json!("S2");
+        let reply = json!({"mentions":[mention("M1","person",None,None,"Alex Morgan",text),field],
+            "statements":[],"dates":[{"mention":"M2","role":"date_of_birth"}],"normalizations":[]});
+        let result = validate(&packet, &reply);
+        if second.is_some() {
+            assert!(result.is_err());
+            // Token trimming can hide the conflicting holder from the model.
+            let mut trimmed = packet;
+            trimmed
+                .omitted_spans
+                .insert(trimmed.spans.pop().unwrap().id);
+            trimmed.aliases.remove("S3");
+            let answer = validate(&trimmed, &reply).unwrap();
+            assert_eq!(adopt(&mut idx, &trimmed, &answer, "fixture").unwrap(), 1);
+            assert!(!idx.evidence.values().any(|r|
+                matches!(&r.feature, EvidenceFeature::LiteralField { field, .. } if field == "date_of_birth")));
+            continue;
+        }
+        adopt(&mut idx, &packet, &result.unwrap(), "fixture").unwrap();
+        let predictions = domains::derive(&mut idx, &[], "fixture").unwrap();
+        let date = predictions
+            .iter()
+            .find(|p| p.semantic_slot == "date_of_birth")
+            .unwrap();
+        assert_eq!(date.candidates[0].leading, holder_kind == "ocr");
+        let source = &idx.evidence[date.candidates[0].support.first().unwrap()];
+        assert!(
+            source
+                .sources
+                .iter()
+                .any(|r| r.region_id.as_deref() == Some("T1"))
+        );
+        assert!(
+            source
+                .sources
+                .iter()
+                .any(|r| r.region_id.as_deref() == Some("T2"))
+        );
+    }
+}
+
+#[test]
+fn a_name_in_a_caption_cannot_replace_the_printed_holders_ocr_quality() {
+    let text = "Alex Morgan";
+    let mut idx = index(text);
+    let mut row = idx.evidence.values().next().unwrap().clone();
+    let dob = "Date of birth: 1980-05-12";
+    for (id, literal, kind) in [
+        ("T2", "Name: Alex Morgan", "ocr_text_only"),
+        ("T3", dob, "ocr"),
+    ] {
+        row.id.clear();
+        row.feature = EvidenceFeature::SourceText {
+            literal: literal.into(),
+            source_kind: kind.into(),
+        };
+        row.transcription = TranscriptionQuality::SupportedOcr;
+        row.sources[0].region_id = Some(id.into());
+        idx.insert(row.clone()).unwrap();
+    }
+    let packet = packets(&idx).remove(0);
+    let mut field = mention(
+        "M2",
+        "field",
+        Some("date_of_birth"),
+        Some("M1"),
+        "1980-05-12",
+        dob,
+    );
+    field["span"] = json!("S3");
+    let reply = json!({"mentions":[mention("M1","person",None,None,text,text),field],
+        "statements":[],"dates":[{"mention":"M2","role":"date_of_birth"}],"normalizations":[]});
+    let answer = validate(&packet, &reply).unwrap();
+    adopt(&mut idx, &packet, &answer, "fixture").unwrap();
+    let record = idx.evidence.values().find(|row|
+        matches!(&row.feature, EvidenceFeature::LiteralField {field,..} if field=="date_of_birth")).unwrap();
+    assert_eq!(record.transcription, TranscriptionQuality::UncertainOcr);
+    assert!(
+        record
+            .sources
+            .iter()
+            .any(|r| r.region_id.as_deref() == Some("T2"))
+    );
+}
+
+#[test]
 fn fields_preserve_partial_literals_and_date_normalization_stays_engine_owned() {
     let text = "Name: Riley Park. Identifier: AB12…. Date of birth: 04/05/1990";
     let mut index = index(text);

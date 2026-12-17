@@ -228,6 +228,33 @@ pub fn authorize_tranche(store: &Store, tranche: Tranche) -> Result<()> {
         persistence::runtime(tx, RecordKind::Ledger, LEDGER_ID, &budget)
     })
 }
+// The initial publication precedes discovery. Re-entering the initial pass
+// after a crash must not consume the jobs set aside for newly read sources.
+const ENRICHMENT_READY: &str = "followup-enrichment-ready";
+
+fn reserve_open(budget: &Ledger, task: TaskKind) -> bool {
+    budget.initial_complete
+        && (task != TaskKind::Enrichment
+            || budget.policy.additional_sources == 0
+            || budget.checkpoints.contains(ENRICHMENT_READY))
+}
+
+/// Called after a successful follow-up or once discovery is exhausted.
+/// This checkpoint changes neither the frozen caps nor any prior charges.
+pub(crate) fn open_enrichment_reserve(store: &Store) -> Result<()> {
+    store.write(|tx| {
+        let mut budget = ledger(store)?.context("Missing dossier allowance")?;
+        ensure!(
+            budget.initial_complete,
+            "Initial publication must precede follow-up enrichment"
+        );
+        if budget.checkpoints.insert(ENRICHMENT_READY.into()) {
+            persistence::runtime(tx, RecordKind::Ledger, LEDGER_ID, &budget)?;
+        }
+        Ok(())
+    })
+}
+
 /// New text jobs of `task` the frozen allowance still permits in the current
 /// pass (the first pass uses the initial share). None without a ledger.
 pub fn text_jobs_left(
@@ -257,14 +284,6 @@ pub fn text_jobs_left(
         initial_cap
     };
     Ok(Some(cap.saturating_sub(used)))
-}
-
-/// Whether a text task may use its full allowance rather than the first
-/// pass's share. The reserved half of the text-fact allowance is for what
-/// follow-up photos add: with none added it would only read lower-ranked
-/// saved text, which on a real run took minutes and changed no finding.
-fn reserve_open(budget: &Ledger, task: TaskKind) -> bool {
-    budget.initial_complete && (task != TaskKind::Enrichment || !budget.visual_sources.is_empty())
 }
 
 /// The number of items a text stage reports as its total: every candidate,
