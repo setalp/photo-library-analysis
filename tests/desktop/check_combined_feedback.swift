@@ -1,332 +1,617 @@
 import AppKit
-import Combine
 import Foundation
 
-private let animalFixture =
-    #"{"schema_version":"animal-review-1","revision":"r1","ready":true,"reason":null,"can_undo":true,"embedded":3,"total":3,"groups":[{"id":"cat-a","label":null,"species":"cat","sightings":2,"distinct_days":2,"thumbnails":[],"members":["a","b"],"predecessors":[]},{"id":"cat-b","label":null,"species":"cat","sightings":1,"distinct_days":1,"thumbnails":[],"members":["c"],"predecessors":[]}]}"#
+// Deliberately publish the write before acknowledging it. The editor must
+// never rank an old revision in the gap between those two events.
 private actor FeedbackEngine: EngineCalling {
+    enum Delay { case reply, ranking, read, failWrite, failRead, lostReply }
+    var delay: Delay?
+    var gate: CheckedContinuation<Void, Never>?
+    var waiting: Bool { gate != nil }
     var requests: [[String]] = []
-    var holdRead = false
-    var heldRead: CheckedContinuation<Data, Error>?
-    var heldEdit: CheckedContinuation<Data, Error>?
-    var reading: Bool { heldRead != nil }
-    var editing: Bool { heldEdit != nil }
-    var continued = false
-    var noFacesFound = false
-    func setNoFacesFound(_ value: Bool) { noFacesFound = value }
-    var revision = "r1"
-    func setRevision(_ value: String) { revision = value }
+    var receipts: [String: Data] = [:]
+    var peopleRevision = 0
+    var petRevision = 0
+    var hidden = Set<String>()
+    var named: [String: String] = [:]
+    var finished = false
+    var replace = ""
+    var owner = "a"
+    var noFaces = false
+    var block = false
+    var rejectedBeforeCut = false
+    func rejectUntilCut() { rejectedBeforeCut = true }
+    var separateCandidates = false
+    func markCandidatesDifferent() { separateCandidates = true }
+    var quit = false
+    var photoRequests = 0
+    var petRequests = 0
+    var races = 0
+    var token: String { "p\(peopleRevision)-a\(petRevision)" }
     nonisolated func resetCancellation() {}
     nonisolated func cancel() {}
-    func shutdown() async {}
-    func setHoldRead() { holdRead = true }
-    func finishRead() {
-        heldRead?.resume(returning: Data(animalFixture.utf8))
-        heldRead = nil
-        holdRead = false
+    func shutdown() async { quit = true }
+    func hold(_ action: Delay) { delay = action }
+    func release() {
+        gate?.resume()
+        gate = nil
     }
-    func finishEdit(fails: Bool, updatedReview: Bool = false) {
-        if fails {
-            heldEdit?.resume(throwing: CocoaError(.fileWriteUnknown))
-        } else if updatedReview {
-            revision = "r3"
-            let snapshot = animalFixture.replacingOccurrences(of: "r1", with: revision)
-            heldEdit?.resume(returning: Data(snapshot.utf8))
-        } else {
-            heldEdit?.resume(returning: Data("{}".utf8))
+    func pause() async {
+        delay = nil
+        await withCheckedContinuation { gate = $0 }
+    }
+    func externalChange(_ id: String = "", person: Bool = true) {
+        if person { peopleRevision += 1 } else { petRevision += 1 }
+        replace = id
+    }
+    func setOwner(_ id: String) {
+        owner = id
+        peopleRevision += 1
+    }
+    func empty(_ settled: Bool) {
+        noFaces = settled
+        peopleRevision += 1
+    }
+    func setConflict() {
+        block = true
+        peopleRevision += 1
+    }
+    func data(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value) }
+    func snapshot() throws -> Data {
+        var people: [[String: Any]] = []
+        for (i, id) in ["a", "b", "c", "d"].enumerated() where !noFaces {
+            let photos = i == 0 ? ["p1", "p2", "p3"] : ["p2"]
+            let faces = photos.map {
+                ["id": (replace == id ? "new" : id) + $0, "asset": $0, "thumbnail": ""]
+            }
+            var person: [String: Any] = [
+                "id": id, "owner": owner == id, "hidden": hidden.contains(id),
+                "distinct_assets": photos.count, "different_from": [], "faces": faces,
+            ]
+            if id == "b" { person["suggested_name"] = "Alex" }
+            if id == "a" { person["suggested_name"] = "Taylor" }
+            if rejectedBeforeCut && ["a", "b"].contains(id) {
+                person["different_from"] = [id == "a" ? "b" : "a"]
+            }
+            if separateCandidates && ["b", "c"].contains(id) {
+                person["different_from"] = [id == "b" ? "c" : "b"]
+            }
+            person["label"] = named[id]
+            people.append(person)
         }
-        heldEdit = nil
+        var pets: [[String: Any]] = []
+        for (i, id) in ["cat", "kitten", "new", "dog"].enumerated() {
+            let photos = i == 0 ? ["p4", "p5"] : ["p4"]
+            var pet: [String: Any] = [
+                "id": id, "species": id == "dog" ? "dog" : "cat", "sightings": photos.count,
+                "photo_ids": photos, "incompatible_groups": [], "has_conflicting_sightings": false,
+                "distinct_days": 1, "thumbnails": [], "members": [replace == id ? "other" : id],
+                "predecessors": [],
+            ]
+            if separateCandidates && ["kitten", "new"].contains(id) {
+                pet["incompatible_groups"] = [id == "kitten" ? "new" : "kitten"]
+            }
+            if id == "cat" {
+                pet["suggested_groups"] = [
+                    ["id": "kitten", "cosine": 0.4, "hint": "mutual_best", "basis": "appearance"],
+                    ["id": "new", "cosine": 0.2, "basis": "appearance"],
+                ]
+            }
+            pet["label"] = named[id]
+            pets.append(pet)
+        }
+        let p: [String: Any] = [
+            "revision": "p\(peopleRevision)", "sequence": peopleRevision,
+            "undo_sequence": peopleRevision,
+            "undo_action": hidden.contains("c") ? "hide" : "decision", "groups": people,
+        ]
+        var a: [String: Any] = [
+            "revision": "a\(petRevision)", "sequence": petRevision,
+            "schema_version": "animal-review-1", "hidden": Array(hidden), "ready": true,
+            "groups": pets, "can_undo": true, "embedded": 2, "total": 4,
+        ]
+        if hidden.contains("new") { a["last_hidden"] = "new" }
+        return try data(["people": p, "animals": a, "token": token, "no_faces_found": noFaces])
     }
-    func call(workspace: URL, arguments: [String], onProgress: @escaping @Sendable (String) -> Void)
-        async throws -> Data
-    {
-        requests.append(arguments)
-        switch arguments[0] {
-        case "animal-review":
-            if holdRead { return try await withCheckedThrowingContinuation { heldRead = $0 } }
-            return Data(animalFixture.replacingOccurrences(of: "r1", with: revision).utf8)
-        case "animal-feedback": return try await withCheckedThrowingContinuation { heldEdit = $0 }
+    func failure(_ message: String) -> EngineFailure {
+        .init(
+            command: "review-change", status: 1, termination: .exit, diagnostics: message, log: nil)
+    }
+    func call(
+        workspace: URL, arguments args: [String], onProgress: @escaping @Sendable (String) -> Void
+    ) async throws -> Data {
+        requests.append(args)
+        switch args[0] {
         case "publication-status":
             return Data(
-                #"{"schema_version":"publication-status-v2","publication_id":null,"dossier_available":false,"current_version":false}"#
-                    .utf8)
+                #"{"publication_id":null,"dossier_available":false,"current_version":false}"#.utf8)
         case "pilot-status":
-            return Data(
-                (continued
-                    ? #"{"available":true,"plan":{"version":"atlas-feedback-dossier-4","state":"complete","stage":"finished","percent":2,"completed":["export"]}}"#
-                    : #"{"available":true,"identity_review_ready":true,"no_faces_found":\#(noFacesFound),"remaining_estimate_seconds":null,"plan":{"version":"atlas-feedback-dossier-4","state":"awaiting_face_review","stage":"face_review","percent":2,"completed":["import","scout_final"]}}"#)
-                    .utf8)
-        // Continue needs exactly one person marked "This is me".
-        case "people":
-            return Data(
-                #"[{"id":"0","label":null,"owner":true,"distinct_assets":1,"different_from":[],"faces":[{"id":"face0","asset":"asset0","thumbnail":""}]}]"#
-                    .utf8)
+            let plan: [String: Any] = [
+                "version": "atlas-feedback-dossier-4",
+                "state": finished ? "complete" : "awaiting_face_review",
+                "stage": finished ? "finished" : "face_review", "completed": [], "percent": 2,
+            ]
+            return try data([
+                "available": true, "identity_review_ready": true, "resumable": false, "plan": plan,
+                "no_faces_found": noFaces,
+            ])
+        case "review-snapshot":
+            let value = try snapshot()
+            if delay == .read { await pause() }
+            if delay == .failRead {
+                delay = nil
+                throw failure("Read failed")
+            }
+            return value
+        case "suggest-people":
+            if delay == .ranking {
+                await pause()
+                throw failure("Delayed failure")
+            }
+            if args[3] != "p\(peopleRevision)" {
+                races += 1
+                throw failure("People changed")
+            }
+            let cuts = try JSONDecoder().decode([String].self, from: Data(args[5].utf8))
+            let pair: [String: Any] = [
+                "person_id": "b", "reference_face": cuts.contains("ap1") ? "ap3" : "ap1",
+                "candidate_face": "bp2", "strong": cuts.isEmpty, "same_google_photos_name": true,
+            ]
+            let suggestion: Any =
+                cuts.count > 1 ? NSNull() : (cuts.isEmpty ? "Taylor" : "Casey") as Any
+            return try data([
+                "suggested_name": suggestion,
+                "revision": args[3], "person": args[1],
+                "different_from": block ? ["c"] : (rejectedBeforeCut && cuts.isEmpty ? ["b"] : []),
+                "suggestions": [pair], "ranked": [pair],
+            ])
+        case "review-change":
+            let request =
+                try JSONSerialization.jsonObject(with: Data(args[2].utf8)) as! [String: Any]
+            let id = request["id"] as! String
+            if let receipt = receipts[id] { return receipt }
+            let person = (request["domain"] as! String) == "person"
+            let body = request["body"] as! [String: Any]
+            let revision = person ? "p\(peopleRevision)" : "a\(petRevision)"
+            guard body["expected_revision"] as! String == revision else {
+                throw failure("Review changed")
+            }
+            if delay == .failWrite {
+                await pause()
+                throw failure("Write failed")
+            }
+            let action = (person ? request["action"] : body["action"]) as! String
+            if action == "visibility" || action == "hide" || action == "restore" {
+                let ids = (person ? body["people"] : body["groups"]) as! [String]
+                if action == "hide" || body["hidden"] as? Bool == true {
+                    hidden.formUnion(ids)
+                } else {
+                    hidden.subtract(ids)
+                }
+            } else if action == "undo" {
+                if person { hidden.remove("c") } else { named["cat"] = nil }
+            } else if let key = body["keep"] as? String {
+                named[key] = body["label"] as? String
+            }
+            if person { peopleRevision += 1 } else { petRevision += 1 }
+            let reply = try data([
+                "sequence": person ? peopleRevision : petRevision,
+                "revision": person ? "p\(peopleRevision)" : "a\(petRevision)",
+            ])
+            receipts[id] = reply
+            if delay == .reply { await pause() }
+            if delay == .lostReply {
+                delay = nil
+                throw CocoaError(.fileReadUnknown)
+            }
+            return reply
+        case "face-thumbnails":
+            let ids = try JSONDecoder().decode([String: String].self, from: Data(args[2].utf8))
+            precondition(ids.count <= 24)
+            photoRequests += 1
+            return try data(ids.mapValues { _ in "" })
+        case "animal-review-thumbnails":
+            let ids = try JSONDecoder().decode([[String: String]].self, from: Data(args[2].utf8))
+            precondition(ids.count <= 3)
+            petRequests += 1
+            return try data(["thumbnails": ids.map { _ in "" }])
         case "run-pilot":
-            continued = true
+            guard args.suffix(2) == ["--expected-review", token] else {
+                throw failure("review_changed")
+            }
+            finished = true
             return Data("{}".utf8)
-        default: return Data("{}".utf8)
+        default: throw failure("Unexpected command")
         }
     }
 }
-@main struct CheckCombinedFeedback {
-    @MainActor static func wait(_ predicate: () async -> Bool) async throws {
+
+@main struct Combined {
+    @MainActor static func wait(_ condition: @MainActor () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(10)
-        while !(await predicate()) {
-            precondition(Date() < deadline, "Feedback request stalled")
-            try await Task.sleep(for: .milliseconds(10))
+        while !(await condition()) {
+            precondition(Date() < deadline, "Review did not settle")
+            try await Task.sleep(for: .milliseconds(8))
         }
     }
     @MainActor static func main() async throws {
-        let client = FeedbackEngine()
         let root = URL(fileURLWithPath: "/fictional/combined-feedback")
-        let suite = "LibraryAtlas.combined.\(UUID().uuidString)"
+        let suite = "feedback-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let model = AtlasModel(
-            resources: root, loadArguments: false, pilotDefaults: defaults,
-            client: client, modelSetup: ModelSetup(installer: nil, requirementError: nil))
-        model.workspace = root
-        model.modelDirectory = root
-        await model.refreshPipelineStatus()
-        precondition(model.hasCombinedFeedback && model.showingFaceFeedback)
-        model.runVersion = "atlas-feedback-dossier-4"
-        precondition(model.hasCombinedFeedback)
-        await model.refreshPipelineStatus()
-        precondition(!model.canFinishFaceReview, "Continue opened before animal snapshot arrived")
-        try await model.refreshAnimals()
-        precondition(model.animalReview.snapshot?.groups.count == 2 && model.people.isEmpty)
-        // Hiding every group found is not the same as a scan that found no
-        // face: Continue still needs someone marked ‘This is me’.
-        precondition(
-            !model.canFinishFaceReview && !model.continuesWithoutOwner,
-            "An empty list alone must not allow Continue without an owner")
-        await client.setNoFacesFound(true)
-        await model.refreshPipelineStatus()
-        precondition(model.noFacesFound && model.people.isEmpty)
-        precondition(model.canFinishFaceReview, "With no faces found there is no one to mark")
-        precondition(model.continuesWithoutOwner, "Continue without an owner is confirmed first")
-        await client.setNoFacesFound(false)
-        await model.refreshPipelineStatus()
-        precondition(!model.noFacesFound)
-        model.people = [
-            Person(
-                id: "0", label: nil, owner: false, distinctAssets: 1, faces: [], differentFrom: [])
-        ]
-        precondition(!model.canFinishFaceReview, "Continue needs one person marked ‘This is me’")
-        model.people = [
-            Person(
-                id: "0", label: nil, owner: true, distinctAssets: 1, faces: [], differentFrom: [])
-        ]
-        precondition(model.canFinishFaceReview, "Names stay optional once ‘This is me’ is chosen")
-        var availabilityChanges = 0
-        let availabilityObserver = model.animalReview.objectWillChange.sink {
-            availabilityChanges += 1
+        func create(_ client: FeedbackEngine) -> AtlasModel {
+            let model = AtlasModel(
+                resources: root, loadArguments: false, pilotDefaults: defaults, client: client,
+                modelSetup: ModelSetup(installer: nil, requirementError: nil))
+            model.workspace = root
+            model.modelDirectory = root
+            return model
         }
-        model.syncReviewAvailability()
-        model.syncReviewAvailability()
-        model.reviewLockedByPreview = false
-        precondition(
-            availabilityChanges == 0, "Unchanged pipeline availability invalidated the unified grid"
-        )
-        availabilityObserver.cancel()
-        var snapshotChanges = 0
-        let snapshotObserver = model.animalReview.$snapshot.dropFirst().sink { _ in
-            snapshotChanges += 1
+        do {
+            let client = FeedbackEngine()
+            await client.rejectUntilCut()
+            let model = create(client)
+            await model.refresh()
+            let a = model.catalog!.byID["person/a"]!
+            model.openReview(a)
+            let draft = model.draft!
+            try await wait { !draft.ranking }
+            precondition(draft.matches.likely.isEmpty)
+            draft.toggleFace(a.faces[0])
+            model.updateDraft()
+            try await wait { !draft.ranking }
+            let match = draft.matches.possible.first!
+            draft.toggle(match)
+            draft.dismiss(match)
+            draft.toggleFace(a.faces[1])
+            model.updateDraft()
+            precondition(draft.ranking && !draft.canSave)
+            draft.undoDismissal()
+            try await wait { !draft.ranking }
+            precondition(draft.canSave && draft.selected == [match] && draft.dismissed.isEmpty)
         }
-        try await model.refreshAnimals()
-        precondition(snapshotChanges == 0, "An unchanged animal snapshot was republished")
-        snapshotObserver.cancel()
 
-        // One collection must keep ID namespaces, owner status and merge types separate.
-        let cat = model.animalReview.snapshot!.groups[0]
-        let secondCat = model.animalReview.snapshot!.groups[1]
-        let person = Person(
-            id: cat.id, label: "Alex", owner: true, distinctAssets: 5, faces: [], differentFrom: [])
-        let secondPerson = Person(
-            id: "another-person", label: nil, owner: false, distinctAssets: 2, faces: [],
-            differentFrom: [])
-        let differentPerson = Person(
-            id: "different", label: nil, owner: false, distinctAssets: 1, faces: [],
-            differentFrom: [person.id])
-        let dog = AnimalReviewGroup(
-            id: "dog", label: "Miso", species: "dog", sightings: 3, distinctDays: 2, thumbnails: [],
-            members: [], predecessors: [])
-        let identities = FeedbackIdentity.prioritized(
-            people: [person, secondPerson], animals: [cat, dog])
+        // The notice counts every successful hide, but Undo restores only the last one.
+        for person in [true, false] {
+            let client = FeedbackEngine()
+            let model = create(client)
+            await model.refresh()
+            let first = model.catalog!.byID[person ? "person/b" : "animal/kitten"]!
+            let last = model.catalog!.byID[person ? "person/c" : "animal/new"]!
+            model.hide(first)
+            model.hide(last)
+            await model.reviewWriter?.value
+            precondition(model.reviewNotice == "2 groups hidden.")
+            precondition(model.inlineUndoTitle == "Undo last hide")
+            model.undoReview(model.inlineUndo!)
+            await model.reviewWriter?.value
+            precondition(model.catalog!.hidden.map(\.id) == [first.id])
+            precondition(last.sameSubject(as: model.catalog!.byID[last.id]))
+        }
+
+        for person in [true, false] {
+            let client = FeedbackEngine()
+            let model = create(client)
+            await model.refresh()
+            let a = model.catalog!.byID[person ? "person/a" : "animal/cat"]!
+            let b = model.catalog!.byID[person ? "person/b" : "animal/kitten"]!
+            let c = model.catalog!.byID[person ? "person/c" : "animal/new"]!
+            await client.hold(.failWrite)
+            model.hide(b)
+            try await wait { await client.waiting }
+            model.hide(c)
+            await client.release()
+            await model.reviewWriter?.value
+            precondition(model.reviewFailure != nil && !model.reviewNotice.isEmpty)
+            precondition(model.catalog!.byID[b.id] != nil && model.catalog!.byID[c.id] == nil)
+            let undo = model.inlineUndo!
+            precondition(undo.hide && undo.domain == a.domain)
+            model.undoReview(undo)
+            await model.reviewWriter?.value
+            precondition(model.catalog!.byID[c.id] != nil)
+            model.openReview(a)
+            let draft = model.draft!
+            try await wait { !draft.ranking }
+            draft.toggle(b)
+            draft.dismiss(b)
+            precondition(draft.selected.isEmpty && draft.dismissed == [b])
+            draft.undoDismissal()
+            precondition(draft.selected == [b] && draft.dismissed.isEmpty)
+            draft.dismiss(b)
+            await client.externalChange(b.key, person: person)
+            try await model.refreshPeople()
+            try await wait { !draft.ranking }
+            let replacement = model.catalog!.byID[b.id]!
+            precondition(!b.sameSubject(as: replacement) && draft.changed)
+            draft.changed = false
+            draft.dismiss(replacement)
+            precondition(draft.dismissed == [replacement])
+            draft.undoDismissal()
+            precondition(draft.selected.isEmpty && draft.dismissed.isEmpty)
+            draft.toggle(b)
+            draft.dismiss(b)
+            precondition(draft.selected.isEmpty && draft.dismissed.isEmpty && draft.changed)
+            precondition(!draft.canSave)
+            model.cancelReview()
+        }
+
+        for person in [true, false] {
+            let client = FeedbackEngine()
+            let model = create(client)
+            await client.markCandidatesDifferent()
+            await model.refresh()
+            let primary = model.catalog!.byID[person ? "person/a" : "animal/cat"]!
+            let b = model.catalog!.byID[person ? "person/b" : "animal/kitten"]!
+            let c = model.catalog!.byID[person ? "person/c" : "animal/new"]!
+            precondition(!b.canMerge(with: c))
+            for dismissFirst in [true, false] {
+                model.openReview(primary)
+                let draft = model.draft!
+                try await wait { !draft.ranking }
+                if dismissFirst { draft.dismiss(c) }
+                draft.toggle(b)
+                if !dismissFirst { draft.dismiss(c) }
+                try await model.refreshPeople()
+                try await wait { !draft.ranking }
+                precondition(draft.canSave && draft.selected == [b] && draft.dismissed == [c])
+                precondition(draft.body["dismissed"] as? [String] == [c.key])
+                draft.undoDismissal()
+                precondition(draft.dismissed.isEmpty && draft.selected == [b])
+                model.cancelReview()
+            }
+
+            // One of two rapid hides is stale. Never hide its replacement,
+            // and make the other successful hide individually undoable.
+            await client.externalChange(b.key, person: person)
+            model.hide(b)
+            model.hide(c)
+            await model.reviewWriter?.value
+            let hidden = await client.hidden
+            precondition(
+                hidden == [c.key] && model.catalog!.hidden.count == 1
+                    && c.sameSubject(as: model.catalog!.hidden.first))
+            precondition(model.reviewNotice.contains("changed") && model.reviewFailure == nil)
+            precondition(model.inlineUndo?.hide == true && model.pendingHides.isEmpty)
+            precondition(model.inlineUndoTitle == "Undo hide")
+            precondition(!b.sameSubject(as: model.catalog!.byID[b.id]))
+        }
+
+        for person in [true, false] {
+            for fail in [true, false] {
+                let client = FeedbackEngine()
+                let model = create(client)
+                await model.refreshPipelineStatus()
+                precondition(model.showingFaceFeedback && !model.canFinishFaceReview)
+                try await model.refreshPeople()
+                let candidate = model.catalog!.byID[person ? "person/c" : "animal/new"]!
+                let primary = model.catalog!.byID[person ? "person/a" : "animal/cat"]!
+                await client.hold(fail ? .failWrite : .reply)
+                model.hide(candidate)
+                try await wait { await client.waiting }
+                model.openReview(primary)
+                let draft = model.draft!
+                func present() -> Bool {
+                    (draft.matches.others + draft.matches.possible).contains(candidate)
+                }
+                precondition(!present() && !model.canFinishFaceReview)
+                await client.release()
+                try await wait { !model.savingIgnores && !draft.ranking }
+                precondition(fail == present())
+                try await model.refreshPeople()
+                try await wait { !draft.ranking }
+                precondition(fail == present() && draft.rankingError == nil)
+                let races = await client.races
+                precondition(races == 0, "Ranking used a pre-hide revision")
+                model.cancelReview()
+                if fail {
+                    precondition(model.reviewFailure != nil)
+                } else {
+                    let undo = model.inlineUndo!
+                    precondition(undo.domain == primary.domain && undo.hide)
+                    model.undoReview(undo)
+                    await model.reviewWriter?.value
+                    precondition(model.catalog!.byID[candidate.id] != nil)
+                }
+            }
+        }
+
+        let client = FeedbackEngine()
+        let model = create(client)
+        await model.refresh()
+        func row(_ id: String) -> FeedbackIdentity { model.catalog!.byID[id]! }
+        let a = row("person/a")
+        let b = row("person/b")
+        let c = row("person/c")
+        let cat = row("animal/cat")
+        let kitten = row("animal/kitten")
+        let dog = row("animal/dog")
+        precondition(model.catalog!.visible.prefix(2).map(\.id) == [a.id, cat.id])
+        precondition(!cat.canMerge(with: dog) && !cat.canMerge(with: a) && b.matches("Alex"))
+        model.openReview(cat, merging: [dog])
+        precondition(model.draft == nil)
+        model.openReview(cat)
+        let pet = model.draft!
+        precondition(pet.matches.likely == [kitten] && pet.matches.possible.map(\.key) == ["new"])
+        precondition(!pet.showsOwner && !model.canFinishFaceReview)
+        pet.toggle(kitten)
+        precondition(pet.count == 2)
+        pet.name = "  Milo "
+        await client.hold(.failWrite)
+        model.saveReview(pet)
+        try await wait { await client.waiting }
+        precondition(model.reviewBusy)
+        await client.release()
+        await model.reviewWriter?.value
         precondition(
-            identities.count == 4 && Set(identities.map(\.id)).count == 4, "People/pet ID collision"
-        )
-        precondition(identities.filter { $0.matches("cat") }.map(\.id) == ["animal/cat-a"])
-        precondition(identities.filter { $0.matches("You") }.map(\.id) == ["person/cat-a"])
+            model.draft === pet && pet.name == "  Milo " && pet.selected == [kitten]
+                && model.reviewFailure != nil)
+        await client.externalChange(person: false)
+        try await model.refreshPeople()
+        precondition(pet.revision == "a1" && pet.canSave)
+        await client.hold(.lostReply)
+        model.saveReview(pet)
+        await model.reviewWriter?.value
+        let writes = await client.requests.filter { $0.first == "review-change" }
+        precondition(writes.count == 3 && writes[1] == writes[2])
+        let petUndo = model.inlineUndo!
+        precondition(model.inlineUndoTitle == "Undo save")
+        precondition(petUndo.domain == .animal && model.draft == nil && row(cat.id).label == "Milo")
+        model.openReview(kitten, merging: [row(cat.id)])
+        let inherited = model.draft!
+        precondition(inherited.name == "Milo")
+        inherited.toggle(row(cat.id))
+        precondition(inherited.name == "")
+        inherited.name = "New name"
+        inherited.toggle(row(cat.id))
+        precondition(inherited.name == "New name")
+        inherited.name = ""
+        precondition(inherited.name.isEmpty && inherited.body["label"] as? String == "")
+        await client.externalChange("kitten", person: false)
+        try await model.refreshPeople()
+        precondition(inherited.invalid && !inherited.canSave)
+        model.cancelReview()
+        precondition(ReviewUndo(.animal, in: model.catalog!.snapshot) != petUndo)
+        model.undoReview(petUndo)
+        precondition(!model.reviewBusy)
+        let currentPetUndo = ReviewUndo(.animal, in: model.catalog!.snapshot)!
+        model.openReview(b)
+        precondition(!model.draft!.showsOwner)
+        model.cancelReview()
+        model.openReview(a)
+        let draft = model.draft!
+        try await wait { !draft.ranking }
+        precondition(draft.matches.likely == [b])
+        precondition(draft.primary.suggestion == "Taylor")
+        draft.toggle(b)
+        draft.dismiss(c)
+        draft.name = "Sam"
+        for face in a.faces.prefix(2) {
+            draft.toggleFace(face)
+            model.updateDraft()
+            precondition(!draft.canSave && draft.primary.suggestion == nil)
+            try await wait { !draft.ranking }
+            precondition(draft.primary.suggestion == (draft.separate.count == 1 ? "Casey" : nil))
+            precondition(draft.name == "Sam")
+            precondition(draft.selected == [b] && draft.dismissed == [c] && draft.canSave)
+        }
+        draft.toggleFace(a.faces[2])
+        precondition(draft.separate.count == 2 && draft.count == 2)
+        precondition(draft.matches.likely.isEmpty && draft.matches.possible == [b])
+        await client.externalChange()
+        try await model.refreshPeople()
+        try await wait { !draft.ranking }
         precondition(
-            FeedbackIdentity.named(identities, recentPerson: nil, recentAnimal: dog.id).map(\.id)
-                == ["person/cat-a", "animal/dog"])
-        precondition(!FeedbackIdentity.person(person).canMerge(with: .animal(cat)))
-        precondition(!FeedbackIdentity.animal(cat).canMerge(with: .animal(dog)))
-        precondition(!FeedbackIdentity.person(person).canMerge(with: .person(differentPerson)))
-        model.openFeedbackMerge([.person(person), .animal(cat)])
-        model.openFeedbackMerge([.animal(cat), .animal(dog)])
-        model.openFeedbackMerge([.person(person), .person(differentPerson)])
-        precondition(model.personToEdit == nil && model.animalToEdit == nil)
-        model.openFeedbackMerge([.person(secondPerson), .person(person)])
+            draft.selected == [b] && draft.dismissed == [c] && draft.canSave && draft.owner)
+        await client.setConflict()
+        try await model.refreshPeople()
+        try await wait { !draft.ranking }
+        precondition(draft.changed && draft.dismissed.isEmpty && draft.selected == [b])
+        model.cancelReview()
+        model.openReview(a)
+        let changed = model.draft!
+        changed.name = "Draft"
+        await client.externalChange("a")
+        try await model.refreshPeople()
+        precondition(changed.invalid && !changed.canSave)
+        model.cancelReview()
+        await client.hold(.ranking)
+        model.openReview(row("person/a"))
+        try await wait { await client.waiting }
+        model.draft!.name = "Sam"
+        model.saveReview(model.draft!)
+        await model.reviewWriter?.value
+        await client.release()
+        try await Task.sleep(for: .milliseconds(30))
         precondition(
-            model.personToEdit?.id == person.id && model.preselectedMergeGroups == [secondPerson.id]
-        )
-        model.personToEdit = nil
-        model.openFeedbackMerge([.animal(secondCat), .animal(cat)])
-        precondition(
-            model.animalToEdit?.id == cat.id && model.preselectedAnimalMergeGroups == [secondCat.id]
-        )
-        model.openAnimalReview(cat)
-        precondition(
-            model.preselectedAnimalMergeGroups.isEmpty,
-            "Previous merge selection leaked into another edit")
-        let namedCat = AnimalReviewGroup(
-            id: "named-cat", label: "Miso", species: "cat", sightings: 1, distinctDays: 1,
-            thumbnails: [], members: [], predecessors: [])
-        var animalName = AnimalNameDraft()
-        animalName.update(primary: cat, merging: [namedCat])
-        precondition(
-            animalName.value == "Miso",
-            "Merging into an unnamed animal discarded the selected animal's name")
-        animalName.update(primary: cat, merging: [])
-        precondition(animalName.value.isEmpty, "Deselection retained a different animal's name")
-        animalName.edit("New name")
-        animalName.update(primary: cat, merging: [namedCat])
-        precondition(animalName.value == "New name")
-        animalName.edit("")
-        animalName.update(primary: cat, merging: [namedCat])
-        precondition(animalName.value.isEmpty, "Intentional name removal was overwritten")
-        var suggested = cat
-        suggested.suggestedGroups = [
-            .init(id: secondCat.id, cosine: 0.7, basis: "appearance_ranking_not_identity")
-        ]
-        let manyPhotos = AnimalReviewGroup(
-            id: "cat-many", label: nil, species: "cat", sightings: 10, distinctDays: 3,
-            thumbnails: [], members: [], predecessors: [])
-        precondition(
-            AnimalReviewMatches.ranked(
-                [cat, manyPhotos, dog, secondCat], for: suggested, query: ""
-            ).map(\.id) == [secondCat.id, manyPhotos.id])
-        precondition(cat.suggestedGroups == nil, "Legacy review payload no longer decodes")
-        precondition(AnimalReviewMatches.likely(for: suggested, in: [secondCat]) == nil)
-        precondition(!AnimalReviewMatches.isStrong(secondCat, for: suggested))
-        var hinted = cat
-        hinted.suggestedGroups = [
-            .init(
-                id: manyPhotos.id, cosine: 0.2, basis: "appearance_ranking_not_identity",
-                hint: "ranked_best_by_other"),
-            .init(
-                id: secondCat.id, cosine: 0.15, basis: "appearance_ranking_not_identity",
-                hint: "best"),
-            .init(id: dog.id, cosine: 0.1, basis: "appearance_ranking_not_identity"),
-        ]
-        precondition(
-            AnimalReviewMatches.likely(for: hinted, in: [cat, manyPhotos, dog, secondCat])?.id
-                == secondCat.id, "The group's own nearest match must lead the proactive hint")
-        precondition(AnimalReviewMatches.isStrong(manyPhotos, for: hinted))
-        precondition(!AnimalReviewMatches.isStrong(dog, for: hinted))
-        let namedHinted = AnimalReviewGroup(
-            id: hinted.id, label: "Rex", species: hinted.species, sightings: 1, distinctDays: 1,
-            thumbnails: [], members: [], predecessors: [], suggestedGroups: hinted.suggestedGroups)
-        precondition(
-            AnimalReviewMatches.likely(for: namedHinted, in: [secondCat]) == nil,
-            "Named groups do not need a proactive hint")
-        let plan = AnimalReviewMatches.mergePlan(manyPhotos, namedHinted)
-        precondition(
-            plan.keep.id == namedHinted.id && plan.merging.id == manyPhotos.id
-                && plan.name == "Rex", "Hint merge must keep the named group and its name")
-        let unnamedPlan = AnimalReviewMatches.mergePlan(cat, manyPhotos)
-        precondition(unnamedPlan.keep.id == manyPhotos.id && unnamedPlan.name.isEmpty)
-        let legacySuggestion = try JSONDecoder().decode(
-            AnimalReviewSuggestion.self,
-            from: Data(#"{"id":"x","cosine":0.5,"basis":"appearance_ranking_not_identity"}"#.utf8))
-        precondition(legacySuggestion.hint == nil, "Older suggestion payloads must still decode")
-        model.openAnimalReview(model.animalReview.snapshot!.groups[0], merging: ["cat-b"])
+            model.draft == nil && model.reviewFailure == nil && model.inlineUndo?.domain == .person)
+        precondition(ReviewUndo(.animal, in: model.catalog!.snapshot) == currentPetUndo)
+        model.undoReview(currentPetUndo)
+        await model.reviewWriter?.value
+        precondition(row(cat.id).label == nil && row(a.id).label == "Sam")
+        model.undoReview(currentPetUndo)
+        precondition(!model.reviewBusy)
+        await client.hold(.failRead)
+        do {
+            try await model.refreshPeople()
+            preconditionFailure()
+        } catch {}
+        precondition(model.reloadRequired && !model.canFinishFaceReview)
+        try await model.refreshPeople()
+        precondition(model.canFinishFaceReview)
+        await client.setOwner("")
+        try await model.refreshPeople()
         precondition(!model.canFinishFaceReview)
-        model.saveAnimalReview(keep: "cat-a", merging: ["cat-b"], name: "  Miso  ")
-        try await wait { await client.editing }
-        precondition(model.reviewBusy && !model.canFinishFaceReview && !model.animalReview.canSave)
-        let requests = await client.requests
-        let edit = requests.last!
-        let payload = try JSONSerialization.jsonObject(with: Data(edit[2].utf8)) as! [String: Any]
+        await client.empty(true)
+        try await model.refreshPeople()
+        precondition(model.canFinishFaceReview && model.continuesWithoutOwner)
+        await client.empty(false)
+        await client.setOwner("a")
+        try await model.refreshPeople()
+        let token = model.catalog!.snapshot.token
+        model.showingReviewSummary = true
+        await client.externalChange()
+        precondition(model.finishFaceReview(expected: token))
+        await model.runTask?.value
         precondition(
-            edit[0] == "animal-feedback" && payload["expected_revision"] as? String == "r1")
+            model.showingReviewSummary && model.reviewFailure != nil && model.canFinishFaceReview)
+        precondition(!model.finishFaceReview(expected: token))
+        precondition(model.finishFaceReview(expected: model.catalog!.snapshot.token))
+        await model.runTask?.value
+        let runs = await client.requests.filter { $0.first == "run-pilot" }
         precondition(
-            payload["label"] as? String == "Miso" && payload["merging"] as? [String] == ["cat-b"])
-        await client.finishEdit(fails: true)
-        try await wait { !model.reviewBusy }
-        precondition(
-            model.animalToEdit?.id == "cat-a" && model.animalReview.error != nil,
-            "Failed save discarded the animal editor")
-        // Reload inside a failed editor keeps the draft target/selection and advances its revision.
-        await client.setRevision("r2")
-        try await model.refreshAnimals()
-        precondition(
-            model.animalReview.snapshot?.revision == "r2" && model.animalToEdit?.id == "cat-a")
-        precondition(model.preselectedAnimalMergeGroups == ["cat-b"])
-        model.saveAnimalReview(keep: "cat-a", merging: ["cat-b"], name: "Miso")
-        try await wait { await client.editing }
-        let retry = await client.requests.last!
-        let retryPayload =
-            try JSONSerialization.jsonObject(with: Data(retry[2].utf8)) as! [String: Any]
-        precondition(
-            retryPayload["expected_revision"] as? String == "r2"
-                && retryPayload["label"] as? String == "Miso")
-        precondition(retryPayload["merging"] as? [String] == ["cat-b"])
-        await client.finishEdit(fails: false, updatedReview: true)
-        try await wait { !model.reviewBusy }
-        let lastCommand = await client.requests.last?.first
-        precondition(lastCommand == "animal-feedback")
-        precondition(model.animalReview.snapshot?.revision == "r3")
-        precondition(model.reviewNotice == "Animal feedback saved.")
-        precondition(
-            model.animalToEdit == nil && model.canFinishFaceReview
-                && model.animalReview.recentGroup == "cat-a")
-        model.undoAnimalFeedback()
-        try await wait { await client.editing }
-        let undo = await client.requests.last!
-        let undoPayload =
-            try JSONSerialization.jsonObject(with: Data(undo[2].utf8)) as! [String: Any]
-        precondition(undoPayload["action"] as? String == "undo")
-        await client.finishEdit(fails: false)
-        try await wait { !model.reviewBusy }
-        precondition(model.finishFaceReview())
-        try await wait { !model.working }
-        let run = await client.requests.first { $0.first == "run-pilot" }!
-        precondition(
-            run.contains("--finish-identity-review") && !run.contains("--analysis-assets")
-                && !run.contains("--identity-feedback"))
-        // After Continue, people and pets are final.
-        await model.refreshPipelineStatus()
-        precondition(
-            model.pilotState != .awaitingFaceReview && !model.canReviewPeople
-                && !model.animalReview.allowed, "Review stayed editable after Continue")
-        // A delayed read from the previous workspace may not populate a new run.
-        model.runVersion = "atlas-feedback-dossier-3"
-        precondition(!model.hasCombinedFeedback, "Older run versions are no longer supported")
-        model.runVersion = "atlas-feedback-dossier-4"
-        precondition(model.hasCombinedFeedback)
-        await client.setHoldRead()
-        let stale = Task { try await model.refreshAnimals() }
-        try await wait { await client.reading }
-        model.workspace = root.appendingPathComponent("new-run")
-        await client.finishRead()
+            runs.count == 2 && runs[0].contains("--finish-identity-review")
+                && !runs[0].contains("--analysis-assets"))
+        precondition(!model.canReviewPeople && model.catalog == nil)
+        await client.hold(.read)
+        let stale = Task { try await model.refreshPeople() }
+        try await wait { await client.waiting }
+        model.workspace = root.appendingPathComponent("new")
+        await client.release()
         try await stale.value
-        precondition(
-            model.animalReview.snapshot == nil && !model.animalReview.loading
-                && model.runVersion == nil)
+        precondition(model.catalog == nil && model.runVersion == nil)
+        let quitClient = FeedbackEngine()
+        let quitModel = create(quitClient)
+        await quitModel.refresh()
+        quitModel.hide(quitModel.catalog!.byID["person/c"]!)
+        quitModel.hide(quitModel.catalog!.byID["animal/new"]!)
+        await quitModel.shutdown()
+        let durable = await quitClient.hidden
+        precondition(durable == ["c", "new"])
+        let reopened = create(quitClient)
+        await reopened.refresh()
+        precondition(reopened.catalog!.hidden.count == 2)
+        let loader = ReviewThumbnails()
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<60 {
+                group.addTask {
+                    let photo = ReviewPhoto(
+                        domain: i < 52 ? .person : .animal, key: "\(i/2)", asset: "\(i/2)",
+                        embedded: "")
+                    _ = await loader.image(photo, workspace: root, client: client)
+                }
+            }
+        }
+        let photos = await client.photoRequests
+        let pets = await client.petRequests
+        precondition(photos == 2 && pets == 2)
+
         model.pilotPhase = .reconcile
-        model.updatePilotProgress("Looking at people together", count: 79, total: 79, reused: 2, failed: 1)
-        precondition(model.pilotActivity == "Looking at people together · 79 of 79 · 2 reused · 1 failed")
+        model.updatePilotProgress(
+            "Looking at people together", count: 79, total: 79, reused: 2, failed: 1)
+        precondition(
+            model.pilotActivity == "Looking at people together · 79 of 79 · 2 reused · 1 failed")
         model.updatePilotProgress("dossier_enrichment", count: 8, total: 8, reused: 0, failed: 0)
         precondition(model.pilotPhaseFraction == 0)
         model.updatePilotProgress("Dossier follow-up", count: 1, total: 2, reused: 1, failed: 0)
         precondition(model.pilotActivity == "Analysing follow-up photos · 1 of 2 · 1 reused")
-        model.updatePilotProgress("Profile skipped for too few findings", count: 1, total: 1, reused: 0, failed: 0)
+        model.updatePilotProgress(
+            "Profile skipped for too few findings", count: 1, total: 1, reused: 0, failed: 0)
         precondition(model.pilotActivity == "Profile skipped for too few findings")
         precondition(model.pilotPhaseFraction == 0)
-        precondition(PilotTimeLabel.text(phase: .finished, state: .pending, running: true, eta: nil, kind: nil) == "Checking the saved report…")
+        precondition(
+            PilotTimeLabel.text(
+                phase: .finished, state: .pending, running: true, eta: nil, kind: nil)
+                == "Checking the saved report…")
         precondition(
             PilotTimeLabel.text(phase: .import, state: .running, running: true, eta: nil, kind: nil)
                 == "Reading archives…")

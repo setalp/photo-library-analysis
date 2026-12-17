@@ -323,3 +323,144 @@ fn merging_a_named_group_into_an_unnamed_one_keeps_the_name() {
         .label;
     assert!(label.as_deref().is_none_or(str::is_empty), "{label:?}");
 }
+
+#[test]
+fn hidden_gallery_restores_one_person_without_undoing_later_reviews() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    let rows = scouting::people(&store).unwrap();
+    let a = &rows[0].id;
+    let b = &rows[1].id;
+    let c = &rows[2].id;
+    let d = &rows[3].id;
+    scouting::feedback(&store, "hide", json!({"people":[a,b],"only_unnamed":true})).unwrap();
+    scouting::feedback(
+        &store,
+        "review_person",
+        json!({"keep":c,"remove":[],"label":"Lee Park","owner":true,"dismissed":[d]}),
+    )
+    .unwrap();
+    assert!(scouting::feedback(&store, "hide", json!({"people":[c],"only_unnamed":true})).is_err());
+    assert_eq!(
+        scouting::people_for_review(&store)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let full = scouting::review_groups(&store, true).unwrap();
+    assert_eq!(
+        full["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["hidden"] == true)
+            .count(),
+        2
+    );
+    scouting::feedback(&store, "restore", json!({"person":a})).unwrap();
+    let visible = scouting::people(&store).unwrap();
+    assert!(visible.iter().any(|g| &g.id == a));
+    assert!(!visible.iter().any(|g| &g.id == b));
+    assert!(
+        visible
+            .iter()
+            .any(|g| &g.id == c && g.owner && g.different_from.contains(d))
+    );
+    assert!(
+        visible
+            .iter()
+            .any(|g| &g.id == d && g.different_from.contains(c))
+    );
+    assert!(scouting::feedback(&store, "restore", json!({"person":a})).is_err());
+    scouting::undo_last(&store).unwrap();
+    assert!(
+        scouting::people(&store)
+            .unwrap()
+            .iter()
+            .all(|g| !g.owner && g.different_from.is_empty())
+    );
+}
+
+#[test]
+fn review_rejects_stale_membership_owner_and_dismissals_and_chains_hidden_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    let groups = scouting::people(&store).unwrap();
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| &groups[i].id);
+    let revision = || scouting::review_groups(&store, true).unwrap()["revision"].clone();
+    let stale = revision();
+    scouting::feedback(&store, "merge", json!({"keep":b,"remove":c})).unwrap();
+    for (remove, dismissed) in [(vec![b], vec![]), (vec![], vec![b])] {
+        assert!(scouting::feedback(&store,"review_person",json!({"keep":a,"remove":remove,"dismissed":dismissed,"label":"Alex","expected_revision":stale})).is_err());
+    }
+    let stale = revision();
+    scouting::feedback(&store, "owner", json!({"person":d})).unwrap();
+    assert!(
+        scouting::feedback(
+            &store,
+            "review_person",
+            json!({"keep":a,"owner":true,"remove":[],"expected_revision":stale})
+        )
+        .is_err()
+    );
+    assert!(scouting::undo_last_checked(&store, Some(stale.as_str().unwrap().into())).is_err());
+    assert!(
+        scouting::people(&store)
+            .unwrap()
+            .iter()
+            .any(|p| p.owner && &p.id == d)
+    );
+    let mut token = revision();
+    for id in [a, b] {
+        let ack = scouting::feedback_with_receipt(
+            &store,
+            "hide",
+            json!({"people":[id],"expected_revision":token,"only_unnamed":true}),
+        )
+        .unwrap();
+        let loaded = scouting::review_groups(&store, true).unwrap();
+        assert_eq!(loaded["sequence"], ack.sequence);
+        assert_eq!(loaded["revision"], ack.revision.unwrap());
+        token = loaded["revision"].clone();
+    }
+    scouting::feedback(
+        &store,
+        "restore",
+        json!({"person":a,"expected_revision":token}),
+    )
+    .unwrap();
+    assert!(
+        scouting::feedback(
+            &store,
+            "restore",
+            json!({"person":b,"expected_revision":token})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn explicit_clear_overrides_person_name_inheritance() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    separated_groups(&store);
+    let groups = scouting::people(&store).unwrap();
+    let (a, b) = (&groups[0].id, &groups[1].id);
+    scouting::feedback(&store, "name", json!({"person":b,"label":"Alex"})).unwrap();
+    scouting::feedback(
+        &store,
+        "review_person",
+        json!({"keep":a,"remove":[b],"label":"","clear_label":true}),
+    )
+    .unwrap();
+    assert!(
+        scouting::people(&store)
+            .unwrap()
+            .iter()
+            .all(|g| g.label.is_none())
+    );
+}

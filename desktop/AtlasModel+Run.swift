@@ -31,7 +31,6 @@ extension AtlasModel {
         ].appendingPathComponent("LibraryAtlas/Runs")
         workspace = base.appendingPathComponent(UUID().uuidString)
         people = []
-        excluded = []
         percent = sample
         hasFreshPipeline = true
         pipelineResumable = true
@@ -89,7 +88,6 @@ extension AtlasModel {
                 workspace = destination
                 percent = requested
                 people = []
-                excluded = []
                 hasFreshPipeline = true
                 pipelineResumable = true
                 pilotPhase = .import
@@ -165,6 +163,9 @@ extension AtlasModel {
         }
         let enteringFeedback = pilotState != .awaitingFaceReview && state == .awaitingFaceReview
         runVersion = plan.version
+        if pilotState == .awaitingFaceReview && state != .awaitingFaceReview {
+            resetReview()
+        }
         pilotState = state
         if enteringFeedback && hasCombinedFeedback && pipelineBlockedReason == nil {
             showingFaceFeedback = true
@@ -235,12 +236,18 @@ extension AtlasModel {
         guard let phase = pilotPhase, phases.contains(phase) else { return }
         pilotPhaseFraction = max(pilotPhaseFraction, min(1, fraction))
     }
-    @discardableResult func finishFaceReview() -> Bool {
+    @discardableResult func finishFaceReview(expected: String? = nil) -> Bool {
         guard canFinishFaceReview else { return false }
-        runFreshPilot(finishReview: true)
+        if hasCombinedFeedback && (expected == nil || expected != catalog?.snapshot.token) {
+            reviewFailure = "Choices changed. Review them again before continuing."
+            return false
+        }
+        runFreshPilot(finishReview: true, expectedReview: expected)
         return true
     }
-    func runFreshPilot(archives: [URL] = [], finishReview: Bool = false) {
+    func runFreshPilot(
+        archives: [URL] = [], finishReview: Bool = false, expectedReview: String? = nil
+    ) {
         guard !working, let workspace else { return }
         powerNotice = nil
         guard archives.isEmpty || analysisAssets.ready else {
@@ -249,7 +256,8 @@ extension AtlasModel {
         }
         if waitForModel({ [weak self] in
             guard self?.workspace == workspace else { return }
-            self?.runFreshPilot(archives: archives, finishReview: finishReview)
+            self?.runFreshPilot(
+                archives: archives, finishReview: finishReview, expectedReview: expectedReview)
         }) {
             return
         }
@@ -284,7 +292,7 @@ extension AtlasModel {
                             ? [
                                 hasCombinedFeedback
                                     ? "--finish-identity-review" : "--finish-face-review"
-                            ] : []
+                            ] + (expectedReview.map { ["--expected-review", $0] } ?? []) : []
                         let assetFlags =
                             archives.isEmpty
                             ? []
@@ -313,7 +321,14 @@ extension AtlasModel {
                 await refreshPipelineStatus()
                 if !isShuttingDown { runController.finish() }
                 if !cancelled {
-                    self.error = message
+                    if finishReview && pilotState == .awaitingFaceReview {
+                        try? await refreshPeople()
+                        reviewFailure =
+                            message.contains("review_changed")
+                            ? "Choices changed. Check the updated list before continuing." : message
+                    } else {
+                        self.error = message
+                    }
                 }
             }
         }

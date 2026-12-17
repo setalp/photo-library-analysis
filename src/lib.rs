@@ -20,6 +20,7 @@ pub mod preflight;
 pub mod profile;
 pub mod publication;
 pub mod report;
+pub mod review;
 pub mod sampling;
 pub mod scouting;
 pub mod source_cache;

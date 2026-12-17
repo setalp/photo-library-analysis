@@ -1,10 +1,6 @@
 //! The participant chooses whose dossier is built and which connections matter.
 //! Eligibility is not identity, relationship, residence or pet-ownership evidence.
-use super::{
-    animal_domain::{AnimalCard, restrict_membership},
-    index::EvidenceIndex,
-    *,
-};
+use super::{animal_domain::AnimalCard, index::EvidenceIndex, *};
 use crate::{scouting, store::Store};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -48,9 +44,6 @@ pub fn subjects(feature: &EvidenceFeature) -> Vec<&SubjectRef> {
     }
 }
 
-struct AnimalIdentity {
-    members: BTreeSet<String>,
-}
 #[derive(Default)]
 struct NamedAnimals {
     labels: BTreeMap<String, String>,
@@ -61,96 +54,44 @@ struct NamedAnimals {
 /// Identity and display bridges use their persisted generations and members.
 /// This catalog grants eligibility only, never physical presence or ownership.
 fn named_animals(store: &Store, index: &EvidenceIndex) -> Result<NamedAnimals> {
-    use crate::animals::{detections, feedback, identity};
+    use crate::animals::{detections, feedback};
     let detections: BTreeMap<_, _> = detections(store)?
         .into_iter()
         .filter(|d| index.sources.contains_key(&d.source_id))
         .map(|d| (d.id.clone(), d))
         .collect();
-    let mut catalog: BTreeMap<_, _> = detections
-        .values()
-        .map(|d| {
-            (
-                d.id.clone(),
-                AnimalIdentity {
-                    members: BTreeSet::from([d.id.clone()]),
-                },
-            )
-        })
-        .collect();
-    let current = identity::current(store)?;
-    let base: Option<identity::Membership> = store.get_json(feedback::MODEL_MEMBERSHIP)?;
-    let available = detections.keys().map(String::as_str).collect();
-    let membership = base
-        .as_ref()
-        .or(current.as_ref())
-        .map(|m| feedback::bridge(store, &restrict_membership(m, &available)?))
-        .transpose()?;
-    let groups = membership.as_ref().map_or(&[][..], |m| &m.groups);
-    let mut labels = feedback::observation_labels(store)?;
-    if let Some(membership) = &membership {
-        labels.extend(feedback::labels(store, membership)?);
-    }
-    for group in groups {
-        catalog.insert(
-            group.id.clone(),
-            AnimalIdentity {
-                members: group.members.clone(),
-            },
-        );
-        if let Some(label) = store.get(&format!("animal_alias:{}", group.id))?
-            && !label.trim().is_empty()
-        {
-            labels.insert(group.id.clone(), label);
-        }
-    }
-    for edited in feedback::display_identities(store)? {
-        let mut members: BTreeSet<_> = edited
-            .members
-            .iter()
-            .filter(|id| detections.contains_key(*id))
-            .cloned()
-            .collect();
-        if members.is_empty() {
-            continue;
-        }
-        let models: Vec<_> = groups
-            .iter()
-            .filter(|g| !g.members.is_disjoint(&members))
-            .collect();
-        let generation = edited
-            .generation
-            .as_deref()
-            .or_else(|| models.first().map(|g| g.generation.as_str()))
-            .unwrap_or("participant-animal-display-1");
-        let id = format!(
-            "AU{}",
-            crate::model::digest(&serde_json::to_vec(&(generation, &edited.id))?)
-        );
-        // Match the analytical bridge's cannot-link and generation guards.
-        if models
-            .iter()
-            .any(|g| g.id != id || g.generation != generation)
-        {
-            continue;
-        }
-        // The physical identity may have gained valid members since preview.
-        // Preserve those members along with explicitly linked unknown sightings.
-        members.extend(
-            models
+    let resolved = feedback::resolution::resolve(store, &detections, |model| {
+        let Some(appearances) = store
+            .get_json::<Vec<crate::animals::identity::Appearance>>("animal_appearances_current")?
+        else {
+            // A standalone persisted identity can be selected before the
+            // appearance cache exists. Projection still requires scene proof.
+            return Ok(model
+                .groups
                 .iter()
-                .flat_map(|group| group.members.iter().cloned()),
-        );
-        catalog.insert(id.clone(), AnimalIdentity { members });
-        if let Some(label) = edited.label {
-            labels.insert(id, label);
-        }
-    }
-    labels.retain(|id, label| !label.trim().is_empty() && catalog.contains_key(id));
-    let observations: BTreeSet<_> = labels
-        .keys()
-        .flat_map(|id| catalog[id].members.iter().cloned())
-        .collect();
+                .flat_map(|group| group.members.iter().cloned())
+                .collect());
+        };
+        let scenes: BTreeMap<_, _> = crate::animals::scene::observed_regions(store, &detections)?
+            .into_iter()
+            .flat_map(|(_, record)| record.animal_observations)
+            .map(|o| {
+                (
+                    o.observation_id,
+                    o.scene_status == crate::animals::SceneStatus::Physical
+                        && !o.mirror_or_uncertain_reflection,
+                )
+            })
+            .collect();
+        Ok(super::animal_domain::physical_members(
+            model,
+            &appearances,
+            &detections,
+            |a, _| scenes.get(&a.observation_id) == Some(&true),
+        ))
+    })?;
+    let labels = resolved.labels;
+    let observations = resolved.observations;
     let sources = observations
         .iter()
         .map(|id| detections[id].source_id.clone())

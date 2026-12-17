@@ -19,44 +19,55 @@ extension AtlasModel {
         do {
             await refreshPipelineStatus()
             guard !hasFreshPipeline || pilotState == .awaitingFaceReview else { return }
-            if let data = try? await call(["status"]),
-                let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            {
-                excluded = Set(state["excluded_ids"] as? [String] ?? [])
-            }
             try await refreshPeople()
-            if hasCombinedFeedback { try await refreshAnimals() }
         } catch { self.error = error.localizedDescription }
     }
     func refreshPeople() async throws {
-        let request = peopleRequests.begin()
-        let source = workspace
-        let exclusions = excluded
-        let previousPeople = people
-        let ignoring = optimisticIgnores
-        let data: Data
-        do { data = try await call(["people"]) } catch {
-            guard peopleRequests.accepts(request), source == workspace else { return }
-            guard IdentityReviewAvailability.isWaiting(error.localizedDescription) else {
-                throw error
+        guard !reviewBusy, !savingIgnores else { return }
+        try await readReview()
+    }
+    func readReview() async throws {
+        guard let source = workspace else { return }
+        let request = readingReview.begin()
+        do {
+            let data = try await client.call(workspace: source, arguments: ["review-snapshot"])
+            let loaded = try await Task.detached { try ReviewCatalog.load(data) }.value
+            guard readingReview.accepts(request), workspace == source, !Task.isCancelled else {
+                return
             }
-            faceReviewPending = true
-            if IdentityReviewAvailability.isWaiting(self.error) { self.error = nil }
-            return
+            adoptReview(loaded)
+        } catch {
+            guard readingReview.accepts(request), workspace == source, !Task.isCancelled else {
+                return
+            }
+            if IdentityReviewAvailability.isWaiting(error.localizedDescription) {
+                faceReviewPending = true
+                if IdentityReviewAvailability.isWaiting(self.error) { self.error = nil }
+                return
+            }
+            reloadRequired = true
+            draft?.stopRanking()
+            reviewFailure = error.localizedDescription
+            throw error
         }
-        let loaded = try await Task.detached {
-            let people = try ReviewData.people(data, excluding: exclusions).filter {
-                !ignoring.contains($0.id)
-            }
-            let changed = people != previousPeople
-            return (people, changed)
-        }.value
-        guard peopleRequests.accepts(request), source == workspace else { return }
+    }
+    func adoptReview(_ loaded: ReviewCatalog) {
         faceReviewPending = false
-        if IdentityReviewAvailability.isWaiting(error) { error = nil }
-        if loaded.1 { people = loaded.0 }
-        if let current = personToEdit {
-            personToEdit = loaded.0.first(where: { $0.id == current.id })
+        if IdentityReviewAvailability.isWaiting(error) || error == reviewFailure { error = nil }
+        if reloadRequired { reviewFailure = nil }
+        reloadRequired = false
+        if let inlineUndo, inlineUndo.revision != loaded.snapshot.revision(inlineUndo.domain) {
+            self.inlineUndo = nil
+            reviewNotice = ""
         }
+        if showingReviewSummary && catalog?.snapshot.token != loaded.snapshot.token {
+            reviewFailure = "Choices changed. Check the updated list before continuing."
+        }
+        if catalog?.snapshot.token != loaded.snapshot.token { catalog = loaded }
+        let visible = loaded.snapshot.people.groups.filter { $0.hidden != true }
+        if people != visible { people = visible }
+        noFacesFound = loaded.snapshot.noFacesFound
+        // Same saved revision can still mean different pending visibility.
+        updateDraft()
     }
 }

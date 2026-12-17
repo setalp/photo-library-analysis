@@ -1163,3 +1163,399 @@ for line in sys.stdin:
     assert_eq!(named.len(), 1, "{:?}", projection.cards.len());
     assert_eq!(named[0].occurrences.len(), 3);
 }
+
+#[test]
+fn hidden_pets_and_dismissed_matches_survive_reload_and_have_separate_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = fixture(temp.path());
+    feedback::prepare(&store, &temp.path().join("missing-native"), 90).unwrap();
+    let initial = feedback::review(&store).unwrap();
+    let [keep, other, hidden] = [0, 1, 2].map(|i| initial.groups[i].id.clone());
+    let hide = Feedback::Visibility {
+        groups: vec![hidden.clone()],
+        hidden: true,
+        expected_revision: initial.revision,
+    };
+    let snapshot = feedback::apply(&store, &hide).unwrap();
+    assert!(!snapshot.can_undo);
+    assert!(feedback::apply(&store, &hide).is_err());
+    let edited = feedback::apply(
+        &store,
+        &Feedback::Review {
+            keep: keep.clone(),
+            merging: vec![],
+            label: Some("Scout".into()),
+            dismissed: BTreeSet::from([other.clone()]),
+            expected_revision: snapshot.revision,
+        },
+    )
+    .unwrap();
+    assert!(
+        feedback::apply(
+            &store,
+            &Feedback::Visibility {
+                groups: vec![keep.clone()],
+                hidden: true,
+                expected_revision: edited.revision
+            }
+        )
+        .is_err()
+    );
+    drop(store);
+    let store = Store::open(&temp.path().join("run")).unwrap();
+    let saved = feedback::review(&store).unwrap();
+    assert_eq!(saved.hidden, vec![hidden.clone()]);
+    let named = saved.groups.iter().find(|g| g.id == keep).unwrap();
+    let rejected = saved.groups.iter().find(|g| g.id == other).unwrap();
+    assert_eq!(named.dismissed, rejected.members);
+    let restored = feedback::apply(
+        &store,
+        &Feedback::Visibility {
+            groups: vec![hidden],
+            hidden: false,
+            expected_revision: saved.revision,
+        },
+    )
+    .unwrap();
+    assert!(restored.hidden.is_empty());
+    assert!(restored.can_undo);
+    let undone = feedback::apply(
+        &store,
+        &Feedback::Undo {
+            expected_revision: restored.revision,
+        },
+    )
+    .unwrap();
+    assert!(
+        undone
+            .groups
+            .iter()
+            .all(|g| g.label.is_none() && g.dismissed.is_empty())
+    );
+}
+
+#[test]
+fn rejecting_an_unrelated_pet_preserves_the_named_pets_sightings_in_both_directions() {
+    for reverse in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = fixture_with_animals(tmp.path(), 4);
+        feedback::prepare(&store, Path::new("/unavailable-fixture-worker"), 0).unwrap();
+        let model = cached_membership(&store, "fixture-generation", false);
+        let pair = model.groups.iter().find(|g| g.members.len() == 2).unwrap();
+        let review = feedback::review(&store).unwrap();
+        let mut same = review
+            .groups
+            .iter()
+            .filter(|g| !g.members.is_disjoint(&pair.members));
+        let named = same.next().unwrap();
+        let a = same.next().unwrap();
+        let b = review
+            .groups
+            .iter()
+            .find(|g| g.members.is_disjoint(&pair.members))
+            .unwrap();
+        let updated = feedback::apply(
+            &store,
+            &Feedback::Edit {
+                keep: named.id.clone(),
+                merging: vec![],
+                label: Some("Milo".into()),
+                expected_revision: review.revision,
+            },
+        )
+        .unwrap();
+        let before = feedback::bridge(&store, &model).unwrap();
+        let (keep, other) = if reverse { (b, a) } else { (a, b) };
+        feedback::apply(
+            &store,
+            &Feedback::Review {
+                keep: keep.id.clone(),
+                merging: vec![],
+                label: Some(String::new()),
+                dismissed: BTreeSet::from([other.id.clone()]),
+                expected_revision: updated.revision,
+            },
+        )
+        .unwrap();
+        let after = feedback::bridge(&store, &model).unwrap();
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+    }
+}
+
+#[test]
+fn dismissed_sighting_cannot_be_reassigned_to_a_named_pet_by_the_model() {
+    for reverse in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = fixture_with_animals(tmp.path(), 2);
+        feedback::prepare(&store, Path::new("/unavailable-fixture-worker"), 0).unwrap();
+        let review = feedback::review(&store).unwrap();
+        let [a, b] = [0, 1].map(|i| &review.groups[i]);
+        let named = feedback::apply(&store, &edit(&review, 0, vec![], Some("Milo"))).unwrap();
+        let (keep, other) = if reverse { (b, a) } else { (a, b) };
+        feedback::apply(
+            &store,
+            &Feedback::Review {
+                keep: keep.id.clone(),
+                merging: vec![],
+                label: Some(if reverse {
+                    String::new()
+                } else {
+                    "Milo".into()
+                }),
+                dismissed: BTreeSet::from([other.id.clone()]),
+                expected_revision: named.revision,
+            },
+        )
+        .unwrap();
+        let base = cached_membership(&store, "fixture-generation", true);
+        assert_eq!(base.groups.len(), 1);
+        let projected = feedback::bridge(&store, &base).unwrap();
+        let names = feedback::labels(&store, &projected).unwrap();
+        let milo = projected
+            .groups
+            .iter()
+            .find(|g| names.get(&g.id).is_some_and(|n| n == "Milo"))
+            .unwrap();
+        assert_eq!(milo.members, a.members);
+        let current = feedback::review(&store).unwrap();
+        feedback::apply(
+            &store,
+            &Feedback::Undo {
+                expected_revision: current.revision,
+            },
+        )
+        .unwrap();
+        assert_eq!(feedback::bridge(&store, &base).unwrap().groups.len(), 1);
+    }
+}
+
+#[test]
+fn overlapping_detections_in_one_photo_share_the_same_source_before_and_after_a_merge() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = fixture_with_animals(temp.path(), 1);
+    let asset = store.inventory().unwrap().assets[0].id.clone();
+    let mut body = library_atlas::scouting::records(&store, "animals").unwrap()[&asset].clone();
+    let mut other = body["animals"][0].clone();
+    other["box"] = json!([0.11, 0.1, 0.3, 0.3]);
+    body["animals"].as_array_mut().unwrap().push(other);
+    store
+        .seed(
+            "UPDATE observations SET body=? WHERE asset=?",
+            rusqlite::params![body.to_string(), asset],
+        )
+        .unwrap();
+    feedback::prepare(&store, &temp.path().join("missing"), 0).unwrap();
+    let review = feedback::review(&store).unwrap();
+    assert_eq!(review.groups.len(), 2);
+    let sources: BTreeSet<_> = review
+        .groups
+        .iter()
+        .flat_map(|g| g.photo_ids.clone())
+        .collect();
+    assert_eq!(sources, BTreeSet::from([asset]));
+    let saved = feedback::apply(
+        &store,
+        &edit(&review, 0, vec![review.groups[1].id.clone()], Some("Milo")),
+    )
+    .unwrap();
+    assert_eq!(saved.groups[0].photo_ids, sources);
+    assert_eq!(saved.groups[0].sightings, sources.len());
+}
+
+#[test]
+fn hidden_sightings_survive_cache_and_rehide_has_a_distinct_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = fixture(tmp.path());
+    frozen_subset(&store, 0);
+    reveal_late(&store);
+    let before = feedback::review(&store).unwrap();
+    let change = |snapshot: &feedback::Review, hidden: bool| {
+        let group = snapshot
+            .groups
+            .iter()
+            .find(|g| g.members == before.groups[0].members)
+            .unwrap();
+        feedback::apply(
+            &store,
+            &Feedback::Visibility {
+                groups: vec![group.id.clone()],
+                hidden,
+                expected_revision: snapshot.revision.clone(),
+            },
+        )
+        .unwrap()
+    };
+    let hidden = change(&before, true);
+    cached_membership(&store, "fixture-generation", false);
+    let snapshot = feedback::review(&store).unwrap();
+    let same = snapshot
+        .groups
+        .iter()
+        .find(|g| g.members == before.groups[0].members)
+        .unwrap();
+    assert_eq!(hidden.hidden, vec![same.id.clone()]);
+    assert_eq!(snapshot.hidden, vec![same.id.clone()]);
+    let restored = change(&snapshot, false);
+    assert!(restored.hidden.is_empty());
+    let hidden_again = change(&restored, true);
+    assert_ne!(snapshot.revision, hidden_again.revision);
+    assert!(
+        feedback::apply(
+            &store,
+            &Feedback::Visibility {
+                groups: snapshot.hidden,
+                hidden: false,
+                expected_revision: snapshot.revision
+            }
+        )
+        .is_err()
+    );
+    let visible: Vec<_> = hidden_again
+        .groups
+        .iter()
+        .filter(|g| !hidden_again.hidden.contains(&g.id))
+        .collect();
+    let result = feedback::apply(
+        &store,
+        &Feedback::Review {
+            keep: visible[0].id.clone(),
+            merging: vec![],
+            label: None,
+            dismissed: BTreeSet::from([visible[1].id.clone()]),
+            expected_revision: hidden_again.revision,
+        },
+    )
+    .unwrap();
+    assert!(result.can_undo);
+}
+
+#[test]
+fn hidden_sightings_do_not_consume_new_matches_or_resurface_on_partial_exclusion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = fixture(tmp.path());
+    frozen_subset(&store, 0);
+    reveal_late(&store);
+    let before = feedback::review(&store).unwrap();
+    let visibility = |snapshot: &feedback::Review, id: &str, hidden: bool| {
+        feedback::apply(
+            &store,
+            &Feedback::Visibility {
+                groups: vec![id.into()],
+                hidden,
+                expected_revision: snapshot.revision.clone(),
+            },
+        )
+        .unwrap()
+    };
+    visibility(&before, &before.groups[0].id, true);
+    cached_membership(&store, "fixture-generation", true);
+    let regrouped = feedback::review(&store).unwrap();
+    assert_eq!(regrouped.hidden.len(), 1);
+    assert_eq!(regrouped.groups.len(), 2);
+    let hidden = regrouped
+        .groups
+        .iter()
+        .find(|g| g.id == regrouped.hidden[0])
+        .unwrap();
+    assert_eq!(hidden.members, before.groups[0].members);
+    let restored = visibility(&regrouped, &hidden.id, false);
+    assert_eq!(restored.groups.len(), 1);
+    visibility(&restored, &restored.groups[0].id, true);
+    let source = animals::detections(&store).unwrap()[0].source_id.clone();
+    support::exclude(&store, &source, true);
+    let partial = feedback::review(&store).unwrap();
+    assert_eq!(partial.hidden, vec![partial.groups[0].id.clone()]);
+    visibility(&partial, &partial.hidden[0], false);
+    support::exclude(&store, &source, false);
+    let after = feedback::review(&store).unwrap();
+    assert_eq!(after.groups.len(), 1);
+    assert!(after.hidden.is_empty());
+}
+
+#[test]
+fn undoing_an_animal_merge_does_not_restore_hidden_siblings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = fixture(tmp.path());
+    let before = frozen_subset(&store, 3);
+    let merged = feedback::apply(
+        &store,
+        &edit(&before, 0, vec![before.groups[1].id.clone()], None),
+    )
+    .unwrap();
+    let combined = merged.groups.iter().find(|g| g.members.len() == 2).unwrap();
+    let hidden = feedback::apply(
+        &store,
+        &Feedback::Visibility {
+            groups: vec![combined.id.clone()],
+            hidden: true,
+            expected_revision: merged.revision,
+        },
+    )
+    .unwrap();
+    let split = feedback::apply(
+        &store,
+        &Feedback::Undo {
+            expected_revision: hidden.revision,
+        },
+    )
+    .unwrap();
+    assert_eq!(split.hidden.len(), 2);
+    let restored = feedback::apply(
+        &store,
+        &Feedback::Visibility {
+            groups: vec![split.hidden[0].clone()],
+            hidden: false,
+            expected_revision: split.revision,
+        },
+    )
+    .unwrap();
+    assert_eq!(restored.hidden, vec![split.hidden[1].clone()]);
+}
+
+#[path = "support/animal_review_sequences.rs"]
+mod review_sequences;
+
+#[test]
+fn changed_species_within_a_saved_group_blocks_further_merges() {
+    let root = tempfile::tempdir().unwrap();
+    let s = fixture(root.path());
+    let initial = frozen_subset(&s, 3);
+    let merged = feedback::apply(
+        &s,
+        &edit(
+            &initial,
+            0,
+            vec![initial.groups[1].id.clone()],
+            Some("Milo"),
+        ),
+    )
+    .unwrap();
+    let dog = &merged.groups[0];
+    let source = animals::detections(&s)
+        .unwrap()
+        .into_iter()
+        .find(|d| Some(&d.id) == dog.members.last())
+        .unwrap()
+        .source_id;
+    s.seed("UPDATE observations SET body=json_set(body,'$.animals[0].species_candidates[0].species','cat') WHERE stage='animals' AND asset=?",[source]).unwrap();
+    let changed = feedback::review(&s).unwrap();
+    assert!(changed.groups[0].has_conflicting_sightings);
+    assert!(
+        feedback::apply(
+            &s,
+            &edit(&changed, 0, vec![changed.groups[1].id.clone()], None)
+        )
+        .is_err()
+    );
+    let restored = feedback::apply(
+        &s,
+        &Feedback::Undo {
+            expected_revision: changed.revision,
+        },
+    )
+    .unwrap();
+    assert_eq!(restored.groups.len(), 3);
+}

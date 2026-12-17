@@ -31,18 +31,14 @@ struct AtlasView: View {
     @ObservedObject var model: AtlasModel
     @ObservedObject var setup: ModelSetup
     @ObservedObject var assets: AnalysisAssetSetup
-    @ObservedObject var animals: AnimalReviewState
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
     @State private var sample = 1
     @State private var showingRunOptions = false
-    @State private var confirmingOwnerless = false
 
     init(model: AtlasModel) {
         self.model = model
         self.setup = model.modelSetup
         self.assets = model.analysisAssets
-        self.animals = model.animalReview
     }
 
     /// A run blocked by changed workers or model shows why instead of a
@@ -210,23 +206,16 @@ struct AtlasView: View {
                         model.hasCombinedFeedback ? "Review people and animals" : "Give feedback"
                     ) { openWindow(id: "face-feedback") }
                     .buttonStyle(.borderedProminent)
-                    Button(model.hasCombinedFeedback ? "Continue analysis" : "Feedback completed") {
-                        if model.continuesWithoutOwner {
-                            confirmingOwnerless = true
-                        } else if model.finishFaceReview() {
-                            dismissWindow(id: "face-feedback")
-                        }
+                    Button("Review your choices") {
+                        model.showingReviewSummary = true
+                        openWindow(id: "face-feedback")
                     }
                     .buttonStyle(.bordered)
                     .disabled(!model.canFinishFaceReview)
-                    .modifier(
-                        OwnerlessContinueConfirmation(
-                            model: model, isPresented: $confirmingOwnerless
-                        ) { dismissWindow(id: "face-feedback") })
                 }
                 .controlSize(.large)
                 .disabled(model.working)
-                if model.personToEdit != nil || model.animalToEdit != nil {
+                if model.draft != nil {
                     Text("Save or discard the open editor before continuing analysis.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -491,54 +480,5 @@ enum PilotTimeLabel {
         if kind == "scan_and_images" { return "Scanning photos: about \(duration) remaining" }
         if kind == "report" { return "Writing the report: at most about \(duration) remaining" }
         return "About \(duration) remaining"
-    }
-}
-
-/// A completed face scan that found no face leaves no one to mark as
-/// “This is me”: Continue then makes a report with no owner, and people
-/// can’t be changed afterwards, so the app asks first.
-struct OwnerlessContinueConfirmation: ViewModifier {
-    let model: AtlasModel
-    @Binding var isPresented: Bool
-    let onContinue: () -> Void
-
-    func body(content: Content) -> some View {
-        content.confirmationDialog(
-            "Continue without an owner?", isPresented: $isPresented
-        ) {
-            Button("Continue without an owner") {
-                if model.finishFaceReview() { onContinue() }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(
-                "No faces were found in the photos sampled, so no one can be marked as ‘This is me’ and the report will have no owner. To get a dossier about you, start a new run with a larger sample instead."
-            )
-        }
-    }
-}
-
-struct FaceFeedbackWindow: View {
-    @ObservedObject var model: AtlasModel
-    @ObservedObject private var animals: AnimalReviewState
-    init(model: AtlasModel) {
-        self.model = model
-        self.animals = model.animalReview
-    }
-
-    var body: some View {
-        PeopleReviewSection(model: model, includesAnimals: model.hasCombinedFeedback)
-            .frame(minWidth: 700, minHeight: 600)
-            .sheet(item: $model.personToEdit) { person in
-                PersonReviewView(model: model, person: person).equatable()
-            }
-            .sheet(item: $model.animalToEdit) { group in
-                AnimalReviewEditor(model: model, group: group)
-            }
-            .task {
-                if model.hasCombinedFeedback && animals.snapshot == nil && !animals.loading {
-                    try? await model.refreshAnimals()
-                }
-            }
     }
 }

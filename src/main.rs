@@ -57,6 +57,8 @@ enum Action {
         /// Confirm the saved review checkpoint and continue to image selection.
         #[arg(long, alias = "finish-identity-review")]
         finish_face_review: bool,
+        #[arg(long, requires = "finish_face_review")]
+        expected_review: Option<String>,
     },
     /// Saved run status. Given the workers/model a resume would use, also
     /// reports live whether they still match the run's pins.
@@ -167,11 +169,24 @@ enum Action {
         native_worker: PathBuf,
     },
     People,
+    ReviewSnapshot,
+    FaceThumbnails {
+        #[arg(long)]
+        json: String,
+    },
+    ReviewChange {
+        #[arg(long)]
+        json: String,
+    },
     /// Preview conservative regrouping of visible people; feedback auto_group applies it.
     RefinePeople,
     /// Suggest visually similar groups for participant review; no automatic merge.
     SuggestPeople {
         person: String,
+        #[arg(long)]
+        expected_revision: Option<String>,
+        #[arg(long)]
+        separate: Option<String>,
     },
     Undo,
     Feedback {
@@ -226,6 +241,8 @@ fn run() -> Result<()> {
             | Action::PublicationSourceEvidence { .. }
             | Action::ExtractPublicationSource { .. }
             | Action::People
+            | Action::ReviewSnapshot
+            | Action::FaceThumbnails { .. }
             | Action::RefinePeople
             | Action::SuggestPeople { .. }
             | Action::Evidence { .. }
@@ -246,6 +263,7 @@ fn run() -> Result<()> {
     let review = matches!(
         &args.command,
         Action::Feedback { .. }
+            | Action::ReviewChange { .. }
             | Action::Undo
             | Action::LocatePublicationSource { .. }
             | Action::Animals(library_atlas::animals::cli::AnimalCommand::AnimalFeedback { .. })
@@ -388,6 +406,7 @@ fn run() -> Result<()> {
             stop_after,
 
             finish_face_review,
+            expected_review,
         } => {
             let options = library_atlas::workflow::pipeline::Options {
                 archives: &archives,
@@ -398,10 +417,11 @@ fn run() -> Result<()> {
                 max_seconds,
                 stop_after: stop_after.as_deref(),
             };
-            let result = library_atlas::workflow::pipeline::run(
+            let result = library_atlas::workflow::pipeline::run_checked(
                 &mut store,
                 options,
                 finish_face_review,
+                expected_review.as_deref(),
                 analysis_assets.as_deref(),
                 library_atlas::model::progress_lines(),
             )?;
@@ -679,8 +699,36 @@ fn run() -> Result<()> {
             );
         }
         Action::People => println!("{}", scouting::people_for_review(&store)?),
-        Action::SuggestPeople { person } => {
-            println!("{}", scouting::merge_suggestions(&store, &person)?)
+        Action::ReviewSnapshot => println!("{}", library_atlas::review::snapshot(&store)?),
+        Action::ReviewChange { json } => println!(
+            "{}",
+            library_atlas::review::change(&store, serde_json::from_str(&json)?)?
+        ),
+        Action::FaceThumbnails { json } => println!(
+            "{}",
+            json!(scouting::review_thumbnails(
+                &store,
+                serde_json::from_str(&json)?
+            )?)
+        ),
+        Action::SuggestPeople {
+            person,
+            expected_revision,
+            separate,
+        } => {
+            let cuts: Vec<String> = separate
+                .map(|s| serde_json::from_str(&s))
+                .transpose()?
+                .unwrap_or_default();
+            println!(
+                "{}",
+                scouting::suggestions_for_review(
+                    &store,
+                    &person,
+                    expected_revision.as_deref(),
+                    &cuts
+                )?
+            )
         }
         Action::Undo => {
             scouting::undo_last(&store)?;

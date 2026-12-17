@@ -102,21 +102,32 @@ pub(crate) fn restrict_membership(
     Ok(restricted)
 }
 
+pub(super) fn physical_members(
+    model: &Membership,
+    appearances: &[Appearance],
+    detections: &BTreeMap<String, Detection>,
+    physical: impl Fn(&Appearance, &Detection) -> bool,
+) -> BTreeSet<String> {
+    appearances
+        .iter()
+        .filter(|a| {
+            a.generation == model.generation
+                && detections
+                    .get(&a.observation_id)
+                    .is_some_and(|d| d.source_id == a.source_id && physical(a, d))
+        })
+        .map(|a| a.observation_id.clone())
+        .collect()
+}
+
 /// Caller supplies typed scene evidence in the canonical index before this hook.
 pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<AnimalProjection> {
     let detections = animals::detections(store)?;
-    let available = detections
+    let available: BTreeMap<_, _> = detections
         .iter()
         .filter(|d| index.sources.contains_key(&d.source_id))
-        .map(|d| d.id.as_str())
+        .map(|d| (d.id.clone(), d.clone()))
         .collect();
-    let current = identity::current(store)?;
-    let base: Option<Membership> = store.get_json(animals::feedback::MODEL_MEMBERSHIP)?;
-    let membership = base
-        .as_ref()
-        .or(current.as_ref())
-        .map(|m| animals::feedback::bridge(store, &restrict_membership(m, &available)?))
-        .transpose()?;
     let mut appearances: Vec<Appearance> = store
         .get_json("animal_appearances_current")?
         .unwrap_or_default();
@@ -135,25 +146,14 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<AnimalProject
             appearance.scene = scene.clone();
         }
     }
-    let mut names = membership
-        .iter()
-        .flat_map(|m| &m.groups)
-        .map(|g| {
-            Ok((
-                g.id.clone(),
-                store
-                    .get(&format!("animal_alias:{}", g.id))?
-                    .unwrap_or_default(),
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    if let Some(membership) = &membership {
-        for (id, label) in animals::feedback::labels(store, membership)? {
-            if names.get(&id).is_none_or(|s| s.is_empty()) {
-                names.insert(id, label);
-            }
-        }
-    }
+    let resolved = animals::feedback::resolution::resolve(store, &available, |m| {
+        Ok(physical_members(m, &appearances, &available, |a, d| {
+            scene(index, a, &d.generation) == SceneStatus::Physical
+                && !a.scene.mirror_or_uncertain_reflection
+        }))
+    })?;
+    let membership = resolved.membership;
+    let names = resolved.labels;
     let mut result = project_with_scenes(
         &detections,
         membership.as_ref(),
@@ -163,7 +163,7 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<AnimalProject
         &scenes,
         index,
     )?;
-    let observation_labels = animals::feedback::observation_labels(store)?;
+    let observation_labels = resolved.explicit;
     for card in &mut result.cards {
         if card.identity_state == IdentityState::DetectionOnly
             && let Some(label) = card
@@ -191,7 +191,7 @@ pub fn augment(store: &Store, index: &mut EvidenceIndex) -> Result<AnimalProject
             entity.entity_revision = fingerprint(&(&entity.subject, &entity.source_subject_links))?;
         }
     }
-    apply_display_feedback(store, &mut result, index)?;
+    fold_displays(resolved.display, &mut result, index)?;
     let named: BTreeSet<String> = observation_labels.into_keys().collect();
     let guesses = possible_pets(index, &result.cards, &named)?;
     result.predictions.extend(guesses);
@@ -232,7 +232,18 @@ pub fn apply_display_feedback(
     projection: &mut AnimalProjection,
     index: &mut EvidenceIndex,
 ) -> Result<()> {
-    for edited in animals::feedback::display_identities(store)? {
+    fold_displays(
+        animals::feedback::resolution::displays(store)?,
+        projection,
+        index,
+    )
+}
+fn fold_displays(
+    displays: Vec<animals::feedback::DisplayIdentity>,
+    projection: &mut AnimalProjection,
+    index: &mut EvidenceIndex,
+) -> Result<()> {
+    for edited in displays {
         let model_cards: Vec<_> = projection
             .cards
             .iter()
@@ -249,10 +260,7 @@ pub fn apply_display_feedback(
             .as_deref()
             .or_else(|| model_cards.first().map(|c| c.subject.generation.as_str()))
             .unwrap_or("participant-animal-display-1");
-        let id = format!(
-            "AU{}",
-            crate::model::digest(&serde_json::to_vec(&(generation, &edited.id))?)
-        );
+        let id = animals::feedback::resolution::display_id(generation, &edited.id)?;
         // A physical cannot-link or a changed model generation can prevent the
         // feedback bridge. Presentation must not bypass that decision.
         if model_cards
