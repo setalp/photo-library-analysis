@@ -83,6 +83,29 @@ enum Action {
     },
     /// Discover committed reports independently of run completion or run-policy support.
     PublicationStatus,
+    /// Build the filtered evidence pack for the optional cloud dossier. Offline and read-only.
+    /// Writes the pack to --out (readable only by you) and prints counts only.
+    CloudPack {
+        /// The private choices file written by the app: today's date.
+        #[arg(long)]
+        choices: PathBuf,
+        /// Where to write the pack.
+        #[arg(long)]
+        out: PathBuf,
+        /// Also write exactly what the dossier request sends: instructions, then the pack.
+        #[arg(long)]
+        send: Option<PathBuf>,
+        /// Also write the statement instructions.
+        #[arg(long)]
+        statements: Option<PathBuf>,
+        /// Also write what each label stands for, for the owner's own screens. Never sent.
+        #[arg(long)]
+        legend: Option<PathBuf>,
+        /// Also write the Google Maps requests that name each home's and workplace's
+        /// building. Holds their positions: kept on this Mac, sent only to Google Maps.
+        #[arg(long)]
+        buildings: Option<PathBuf>,
+    },
     /// Register a relocated original ZIP only after exact saved-source verification.
     LocatePublicationSource {
         publication: String,
@@ -237,6 +260,7 @@ fn run() -> Result<()> {
             | Action::Inventory
             | Action::PublishedDossier { .. }
             | Action::PublicationStatus
+            | Action::CloudPack { .. }
             | Action::PublicationEvidence { .. }
             | Action::PublicationSourceEvidence { .. }
             | Action::ExtractPublicationSource { .. }
@@ -482,6 +506,30 @@ fn run() -> Result<()> {
             "{}",
             library_atlas::prediction::publication::status(&store)?
         ),
+        Action::CloudPack {
+            choices,
+            out,
+            send,
+            statements,
+            legend,
+            buildings,
+        } => {
+            let choices = library_atlas::cloud_pack::Choices::read(&choices)?;
+            let packs = library_atlas::maps::cli::default_packs_root().ok();
+            let pack = library_atlas::cloud_pack::pack(&store, &choices, packs.as_deref())?;
+            for (path, text) in [
+                (Some(out), pack.text.as_str()),
+                (send, pack.send.as_str()),
+                (statements, pack.statements_prompt.as_str()),
+                (legend, pack.legend.to_string().as_str()),
+                (buildings, pack.buildings.to_string().as_str()),
+            ] {
+                if let Some(path) = path {
+                    library_atlas::cloud_pack::write_private(&path, text)?;
+                }
+            }
+            println!("{}", pack.stats);
+        }
         Action::LocatePublicationSource {
             publication,
             source,

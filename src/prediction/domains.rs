@@ -1847,7 +1847,8 @@ fn spatial(
         // Without an analysed photo of the owner there, the library's own
         // located photos of the trip still say the owner went: the owner
         // usually holds the camera. A rough guess, needing two days or five
-        // photos.
+        // photos. Photos a partner or a shared album brought in were taken
+        // on someone else's camera, so they never count.
         let mut gps_trip = None;
         if let Some(owner) = owner.as_ref() {
             let mut located: Vec<_> = episode
@@ -1855,6 +1856,7 @@ fn spatial(
                 .iter()
                 .filter_map(|id| index.sources.get(id))
                 .filter(|a| a.gps.is_some() && !a.gps_conflict && !a.date_conflict)
+                .filter(|a| crate::metadata::provenance(a) == crate::metadata::Provenance::Own)
                 .filter(|a| a.capture_day.is_some())
                 .cloned()
                 .collect();

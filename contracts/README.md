@@ -13,6 +13,7 @@ and module boundaries are in [Architecture](../docs/architecture.md).
 | Relationship scene | [Prompt](relationship-scene-v1.prompt.txt), [schema](relationship-scene-v1.schema.json), [`relationship_scene.rs`](../src/prediction/relationship_scene.rs). |
 | Map pack | [Format](map-pack-v1.md), [style](map-pack-v1.style.json), [`maps.rs`](../src/maps.rs). |
 | Model identity | [File hashes and revision](development-model.json). |
+| Cloud dossier (optional, Gemini) | [Building prompt](cloud-buildings-v1.prompt.txt), [dossier prompt](cloud-dossier-v1.prompt.txt), [statement prompt](cloud-statements-v1.prompt.txt), [`cloud_pack.rs`](../src/cloud_pack.rs). Built into the engine; the flow is described in [Architecture](../docs/architecture.md#optional-ai-dossier). |
 
 ## Guess-first policy
 

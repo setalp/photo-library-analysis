@@ -185,6 +185,55 @@ pub fn sidecar(value: &Value, source: &str) -> Metadata {
     result
 }
 
+/// Whose photo it is, as the library recorded how it arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provenance {
+    /// Taken or uploaded by the owner, or nothing says otherwise.
+    Own,
+    /// Shared into the library by a partner account: someone else's camera.
+    Partner,
+    /// Saved from an album someone else shared.
+    SharedAlbum,
+    /// Made by the photo service itself (a collage, animation or stylised
+    /// copy): it repeats other photos, and its date is when it was made.
+    Automatic,
+}
+impl Provenance {
+    /// Someone else's photo: where it was taken says where they were.
+    pub fn from_others(self) -> bool {
+        matches!(self, Provenance::Partner | Provenance::SharedAlbum)
+    }
+}
+
+/// How a photo arrived, from its export's origin record (Google Photos'
+/// `googlePhotosOrigin`). A library without one is the owner's own.
+pub fn provenance(asset: &Asset) -> Provenance {
+    let mut found = Provenance::Own;
+    for value in asset
+        .metadata
+        .values
+        .iter()
+        .filter(|v| v.field == "googlePhotosOrigin")
+    {
+        let origin = &value.value;
+        let kind = if origin.get("fromPartnerSharing").is_some() {
+            Provenance::Partner
+        } else if origin.get("fromSharedAlbum").is_some() {
+            Provenance::SharedAlbum
+        } else if origin["composition"]["type"]
+            .as_str()
+            .is_some_and(|t| t.eq_ignore_ascii_case("auto"))
+        {
+            Provenance::Automatic
+        } else {
+            Provenance::Own
+        };
+        // Copies can disagree; the strongest reading wins.
+        found = found.max(kind);
+    }
+    found
+}
+
 /// The user-named album a Takeout member was exported from. Google's automatic
 /// year folders and the export roots are not albums.
 pub fn album(member: &str) -> Option<String> {
@@ -620,6 +669,38 @@ mod placeholder_tests {
             gps_conflict: false,
             origin: "unknown".into(),
         }
+    }
+
+    #[test]
+    fn a_photo_shared_in_by_someone_else_is_not_the_owners() {
+        let with = |origin: Value| {
+            let mut a = dated("2019-01-05T10:00:00Z", "2019-01-05");
+            a.metadata.add("sidecar", "googlePhotosOrigin", origin);
+            a
+        };
+        let cases = [
+            (
+                json!({"mobileUpload": {"deviceType": "ANDROID_PHONE"}}),
+                Provenance::Own,
+            ),
+            (json!({"fromPartnerSharing": {}}), Provenance::Partner),
+            (json!({"fromSharedAlbum": {}}), Provenance::SharedAlbum),
+            (
+                json!({"composition": {"type": "AUTO"}}),
+                Provenance::Automatic,
+            ),
+            (json!({"composition": {"type": "MANUAL"}}), Provenance::Own),
+            (json!({"webUpload": {}}), Provenance::Own),
+        ];
+        for (origin, expected) in cases {
+            assert_eq!(provenance(&with(origin.clone())), expected, "{origin}");
+        }
+        // A library with no origin records at all is the owner's.
+        assert_eq!(
+            provenance(&dated("2019-01-05T10:00:00Z", "2019-01-05")),
+            Provenance::Own
+        );
+        assert!(Provenance::Partner.from_others() && !Provenance::Automatic.from_others());
     }
 
     #[test]

@@ -22,6 +22,19 @@ swiftc -O -parse-as-library -module-cache-path .local/module-cache desktop/Engin
 .local/checks/model-setup
 swiftc -O -parse-as-library -target arm64-apple-macos15.0 -module-cache-path .local/module-cache desktop/EngineResources.swift desktop/EngineProcess.swift desktop/EngineClient.swift desktop/AnalysisAssetSetup.swift tests/desktop/check_analysis_asset_setup.swift -o .local/checks/analysis-asset-setup
 .local/checks/analysis-asset-setup
+atlas_cloud="desktop/EngineResources.swift desktop/EngineProcess.swift desktop/EngineClient.swift desktop/GeminiClient.swift desktop/KeychainStore.swift desktop/CloudJobs.swift desktop/CloudChecks.swift desktop/CloudModel.swift desktop/DossierText.swift"
+for atlas_check in cloud_jobs cloud_checks cloud_flow; do
+  # shellcheck disable=SC2086
+  swiftc -parse-as-library -target arm64-apple-macos15.0 -module-cache-path .local/module-cache \
+    $atlas_cloud tests/desktop/cloud_fakes.swift "tests/desktop/check_$atlas_check.swift" \
+    -o ".local/checks/$atlas_check"
+  ".local/checks/$atlas_check"
+done
+# The screens drawn from the made-up run: only compiled here, drawn by hand.
+# shellcheck disable=SC2086
+swiftc -typecheck -parse-as-library -target arm64-apple-macos15.0 -module-cache-path .local/module-cache \
+  $atlas_cloud desktop/CloudSetupView.swift desktop/CloudDossierWindow.swift desktop/CloudQuizView.swift \
+  tests/desktop/cloud_fakes.swift tests/desktop/render_cloud.swift
 for atlas_check in check_review_refresh check_pilot_launch check_combined_feedback; do
   swiftc -O -D ATLAS_DESKTOP_TEST -parse-as-library -target arm64-apple-macos15.0 \
     -module-cache-path .local/module-cache desktop/*.swift "tests/desktop/$atlas_check.swift" -o ".local/checks/$atlas_check"

@@ -1050,3 +1050,94 @@ pub fn resolve_in_until(
     }
     Ok(PlaceResolution{schema_version:PLACE_RESOLUTION_VERSION.into(),lookup_complete:!truncated,precision:precision.into(),selected,candidates,coverage:coverage.into(),reason:if truncated{"Candidate coverage truncated; missing candidates are not negative evidence"}else{"Local geometry and source name only; nearest venue is not proof of attendance or site role"}.into()})
 }
+
+/// A neighbourhood label closer than this to a point names the area around it.
+pub const AREA_LABEL_M: f64 = 1_500.;
+/// A label that also starts the name of a building, campus or other place
+/// this close is a housing estate or complex mapped as a neighbourhood.
+const ESTATE_M: f64 = 400.;
+
+fn around(point: Coordinate, metres: f64) -> GeoBounds {
+    let lat = metres / 111_195.;
+    let lon = lat / point.latitude_deg.to_radians().cos().max(0.01);
+    GeoBounds {
+        west: super::geometry::wrap(point.longitude_deg - lon),
+        east: super::geometry::wrap(point.longitude_deg + lon),
+        south: (point.latitude_deg - lat).max(-90.),
+        north: (point.latitude_deg + lat).min(90.),
+    }
+}
+const IN_BOUNDS: &str = "b.max_lat>=?1 AND b.min_lat<=?2 AND ((?3<=?4 AND b.max_lon>=?3 AND b.min_lon<=?4) OR (?3>?4 AND (b.max_lon>=?3 OR b.min_lon<=?4)))";
+const IS_AREA: &str = "f.body LIKE '%\"kind\":\"neighborhood\"%'";
+
+impl InstalledPack {
+    /// Neighbourhood labels inside `bounds`.
+    fn area_labels(&self, bounds: GeoBounds) -> Result<Vec<MapFeature>> {
+        let _lease = self.lease()?;
+        bounds.validate()?;
+        let db = self.connection()?;
+        let mut statement = db.prepare(&format!(
+            "SELECT f.body FROM features f JOIN bounds b ON b.id=f.id WHERE {IN_BOUNDS} AND {IS_AREA} ORDER BY f.provider_id LIMIT 500"
+        ))?;
+        let rows = statement.query_map(
+            params![bounds.south, bounds.north, bounds.west, bounds.east],
+            |r| r.get::<_, String>(0),
+        )?;
+        rows.map(|body| Ok(serde_json::from_str(&body?)?)).collect()
+    }
+    /// Whether something other than a neighbourhood inside `bounds` is named
+    /// `name` or starts with it ("Green Acres" and "Green Acres Tower B").
+    fn names_more_than_an_area(&self, name: &str, bounds: GeoBounds) -> Result<bool> {
+        let _lease = self.lease()?;
+        let db = self.connection()?;
+        let name = normalize(name);
+        let escaped = name
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let mut statement = db.prepare(&format!(
+            "SELECT 1 FROM names n JOIN bounds b ON b.id=n.feature JOIN features f ON f.id=n.feature WHERE {IN_BOUNDS} AND (n.name=?5 OR n.name LIKE ?6 ESCAPE '\\') AND NOT {IS_AREA} LIMIT 1"
+        ))?;
+        Ok(statement.exists(params![
+            bounds.south,
+            bounds.north,
+            bounds.west,
+            bounds.east,
+            name,
+            format!("{escaped} %")
+        ])?)
+    }
+}
+
+/// The district a point is in, as the installed maps name it: the nearest
+/// neighbourhood label within `AREA_LABEL_M`. A housing estate or complex
+/// mapped as a neighbourhood is never used, since it could name a home.
+/// None where no installed pack covers the point or none is near.
+pub fn nearest_area(packs: &[InstalledPack], point: Coordinate) -> Option<String> {
+    let mut best: Option<(f64, String)> = None;
+    for pack in packs.iter().filter(|p| p.manifest.coverage.contains(point)) {
+        let Ok(labels) = pack.area_labels(around(point, AREA_LABEL_M)) else {
+            continue;
+        };
+        for label in labels {
+            let Some(name) = label.name().map(str::to_owned) else {
+                continue;
+            };
+            let distance = label.geometry.distance_m(point);
+            if distance > AREA_LABEL_M || best.as_ref().is_some_and(|(d, _)| *d <= distance) {
+                continue;
+            }
+            let estate = packs
+                .iter()
+                .filter(|p| p.manifest.coverage.contains(point))
+                .any(|p| {
+                    p.names_more_than_an_area(&name, around(point, ESTATE_M))
+                        .unwrap_or(true)
+                });
+            if !estate {
+                best = Some((distance, name));
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
