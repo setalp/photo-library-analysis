@@ -9,6 +9,13 @@ or notarization. CI uploads review artifacts. To publish, bump the version in
 asset-bundled app, checks it on macOS 15 and publishes a GitHub release tagged
 `vVERSION`. It refuses a version that is already released.
 
+GitHub's macOS runners are often short: a job can wait 15 minutes and be dropped
+("not acquired by Runner … even after multiple attempts"), or lose its runner
+mid-job. The [Retry lost runners](../.github/workflows/retry-lost-runners.yml)
+workflow re-runs the failed jobs of Checks, App build and Release when every
+failure is one of these, for up to three attempts. Any other failure is left for
+a person.
+
 ## Produce local artifacts
 
 ```sh
@@ -50,7 +57,9 @@ commercial distribution. Regional pack/font attributions are retained.
 `ATLAS_DIAGNOSTIC_BUILD=1` (for bootstrap and build) explicitly builds an app without these assets;
 Pull request CI uses and labels that route as diagnostic, not a complete end-user
 distribution. On `main` and on manual trigger, the `bundled` job also builds the app
-with these assets, checks that they are bundled, and launches it on macOS 15.
+with these assets and checks that they are bundled. `verify_app.py` rejects any
+binary built for a macOS newer than 15; the Release workflow also launches the
+packaged app on a macOS 15 runner before it publishes.
 The main inference weights are downloaded automatically on first launch.
 The default output is
 `.local/dist/Library-Atlas-VERSION-macOS-arm64.dmg`, with matching `.sha256` and
