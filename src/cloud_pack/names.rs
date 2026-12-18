@@ -1,6 +1,7 @@
 //! Hidden names: those of possible children. Each is replaced by word, in
 //! any case and script, alone or joined to others ("@miaferreira"); everyone
-//! else's name is sent as written. `problems` is the final check.
+//! else's name is sent as written. `problems` scans for what the filter missed,
+//! in tests only.
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Said of a word shared by several people, so a fact never lands on the wrong one.
@@ -640,7 +641,8 @@ impl Names {
     }
 
     /// Lines where a name word survived outside a kept name or a protected
-    /// phrase. Never prints the word.
+    /// phrase. Never prints the word. Tests only.
+    #[cfg(test)]
     pub(crate) fn problems(&self, text: &str, protect: &[&str]) -> Vec<String> {
         let protect = self.protected(protect);
         let mut problems = Vec::new();

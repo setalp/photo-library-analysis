@@ -104,30 +104,6 @@ impl Spot {
             None => "in an unnamed area".into(),
         }
     }
-    /// Every place name this spot sends, so the name filter leaves them as they are.
-    pub(crate) fn place_names(&self) -> Vec<&str> {
-        // The area's parts one by one: a check matches a name word by word,
-        // and "Boavista, Porto, Portugal" has commas between them.
-        let mut names: Vec<&str> = self
-            .general_area
-            .as_deref()
-            .into_iter()
-            .flat_map(|t| t.split(", "))
-            .chain(
-                [self.area.as_deref(), self.street.as_deref()]
-                    .into_iter()
-                    .flatten(),
-            )
-            .collect();
-        names.extend(
-            self.inside
-                .iter()
-                .chain(&self.very_near)
-                .chain(&self.nearby)
-                .map(String::as_str),
-        );
-        names
-    }
 }
 
 pub(crate) struct Inputs<'a> {
