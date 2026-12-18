@@ -1,0 +1,57 @@
+name: Retry lost runners
+
+# GitHub's macOS runners are often short. A job can wait 15 minutes and be
+# dropped ("not acquired by Runner ... even after multiple attempts"), or lose
+# its runner mid-job ("lost communication with the server"). Neither says
+# anything about the code, so this re-runs the failed jobs, but only when every
+# failure in the run is one of these, and for up to three attempts in all.
+# Real failures, superseded runs and runs a person cancelled are left alone.
+on:
+  workflow_run:
+    workflows: [Checks, App build, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      (github.event.workflow_run.conclusion == 'failure'
+      || github.event.workflow_run.conclusion == 'cancelled')
+      && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Re-run jobs that never got a runner or lost it
+        run: |
+          set -eu
+          jobs=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id')
+          lost=0
+          other=0
+          while read -r job; do
+            [ -n "$job" ] || continue
+            messages=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" \
+              --jq '.[] | select(.annotation_level == "failure") | .message')
+            case "$messages" in
+              *"was not acquired by Runner"* | *"lost communication with the server"*)
+                lost=$((lost + 1)) ;;
+              *) other=$((other + 1)) ;;
+            esac
+          done <<EOF
+          $jobs
+          EOF
+          echo "Attempt $ATTEMPT: $lost job(s) lost to runners, $other other failure(s)."
+          if [ "$lost" -gt 0 ] && [ "$other" -eq 0 ]; then
+            gh run rerun "$RUN_ID" --failed --repo "$GITHUB_REPOSITORY"
+            echo "Re-ran the failed jobs."
+          else
+            echo "Nothing to retry."
+          fi
