@@ -246,7 +246,7 @@ fn taken_for_children(list: &mut [Person], child_names: &[String]) {
 /// earlier names at review, Google people tags matched to them, and names read
 /// for them from documents. Undone edits are left out, and so is any name
 /// holding a word of a possible child's name that is not also a word of the
-/// owner's own name, since the list goes out after the final check.
+/// owner's own name, since the list is not filtered again.
 fn owner_names(owner: Option<&Person>, known: &[Known], child_names: &[String]) -> Vec<String> {
     let Some(owner) = owner else {
         return vec![];
@@ -532,7 +532,7 @@ mod tests {
             names.filter("Mia Ferreira, Mia, Mimi, Ferreira", &[]),
             "P-01, P-01, P-01, P-00"
         );
-        // The final check finds a child's earlier name, by line only.
+        // The leak scan finds a child's earlier name, by line only.
         assert_eq!(
             names.problems("Maelis met Rin.\nMimi came.", &[]),
             ["line 2: a hidden name"]

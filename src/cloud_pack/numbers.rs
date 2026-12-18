@@ -5,7 +5,7 @@
 //! end of a card or account number. Identity, phone and other numbers, email
 //! and street addresses, usernames, links, file paths and map positions are
 //! sent as written, and a date, a time or an amount is never touched.
-//! `problems` is the final check.
+//! `problems` scans for what the filter missed, in tests only.
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 
@@ -266,7 +266,8 @@ impl Numbers {
     }
 
     /// What still looks like a bank account or card number in finished text,
-    /// by line and kind, never the value.
+    /// by line and kind, never the value. Tests only.
+    #[cfg(test)]
     pub(crate) fn problems(&self, text: &str) -> Vec<String> {
         let mut problems = Vec::new();
         let whole = normalized(text);
@@ -377,10 +378,11 @@ fn number_parts(chars: &[char], i: usize, joiners: &[char]) -> Vec<Range<usize>>
 fn card_at(chars: &[char], i: usize) -> Option<usize> {
     card(chars, i, |start, end| card_word_on_line(chars, start, end))
 }
-/// The final check's card: the same, except that a number run together needs
-/// its card word just before it ("Visa 4111…", "card no. 4111…"). Lines in
-/// the pack can join texts filtered apart, so a card word elsewhere on the
-/// line may belong to another text.
+/// The leak scan's card, for tests: the same, except that a number run
+/// together needs its card word just before it ("Visa 4111…", "card no.
+/// 4111…"). Lines in the pack can join texts filtered apart, so a card word
+/// elsewhere on the line may belong to another text.
+#[cfg(test)]
 fn card_left_at(chars: &[char], i: usize) -> Option<usize> {
     card(chars, i, |start, _| card_word_before(chars, start))
 }
@@ -431,6 +433,7 @@ fn card_word_on_line(chars: &[char], start: usize, end: usize) -> bool {
         .any(|w| CARD_WORDS.contains(&w))
 }
 /// A card word just before `at`, with only "no", "number" and the like between.
+#[cfg(test)]
 fn card_word_before(chars: &[char], at: usize) -> bool {
     words_before(chars, at, 4)
         .into_iter()

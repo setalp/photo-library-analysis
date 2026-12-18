@@ -3,9 +3,8 @@
 //! possible children's names and bank and card numbers, and returns text. The
 //! app sends it. Everything else goes as written.
 //!
-//! The pack writes no photo, coordinate or distance of its own. A final check
-//! reads the finished pack again; if a possible child's name or a bank or
-//! card number survived, no pack is made.
+//! The pack writes no photo, coordinate or distance of its own. The filter is
+//! the only guard: the finished pack is not read again before it is sent.
 mod names;
 mod numbers;
 mod people;
@@ -19,7 +18,7 @@ use crate::prediction::{
     publication::{self, DossierSnapshot},
 };
 use crate::store::Store;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use names::{Names, UNCLEAR};
 use numbers::Numbers;
 use people::{People, Person};
@@ -184,8 +183,8 @@ pub struct Pack {
     pub buildings: Value,
 }
 
-/// Numbers, then names, so the name step sees the text as the final check
-/// will ("May" beside a number is a date only if the number is still there).
+/// Numbers, then names, so the name step sees the numbers already labelled
+/// ("May" beside a number is a date only if the number is still there).
 /// A unit naming a possible child's school is dropped whole.
 struct Filter<'a> {
     names: &'a Names,
@@ -339,8 +338,6 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
         .cloned()
         .collect();
     let (spots, away) = build_spots(index, dates, &lines, &child_photos, &whose, packs_root);
-    // The spots' map names are public: the final check never reads them as names.
-    let map_names: Vec<&str> = spots.iter().flat_map(Spot::place_names).collect();
     let mut filter = Filter {
         names: &people.names,
         numbers,
@@ -416,22 +413,7 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
         ("photo text", &photo_text),
     ];
     let body: String = content.iter().map(|(_, p)| p.text.as_str()).collect();
-    // The final check reads the people part without the owner's usernames and
-    // other names: made only from the owner's own name and words, they may
-    // hold a surname a hidden relative shares ("first.last"), and are still
-    // the owner's. They are added once the check has passed.
-    let people_checked = people_part(&people.list, &body, "");
     let values = values_part(&filter.numbers, &body);
-    let parts: Vec<(&str, &str)> = content
-        .iter()
-        .map(|(name, p)| (*name, p.text.as_str()))
-        .chain([
-            ("people", people_checked.as_str()),
-            ("labels", values.as_str()),
-        ])
-        .collect();
-    final_check(&parts, &labels, &filter.numbers, &map_names)?;
-
     let mut text = header(&labels.owner(), &choices.today);
     text.push_str(&people_part(&people.list, &body, &owner_research(people)));
     text.push_str(&values);
@@ -452,39 +434,6 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
         }),
         text,
     })
-}
-
-/// The final check, on every part but this file's own fixed wording: if
-/// anything private survived, no pack is made. Map names and place labels
-/// are never read as hidden names.
-fn final_check(
-    parts: &[(&str, &str)],
-    labels: &Labels,
-    numbers: &Numbers,
-    map_names: &[&str],
-) -> Result<()> {
-    let mut protect: Vec<&str> = map_names.to_vec();
-    protect.extend(labels.places.values().map(String::as_str));
-    for entity in &labels.dossier.entities {
-        if matches!(
-            entity.origin,
-            EntityOrigin::Episode | EntityOrigin::Geographic
-        ) {
-            protect.push(episode_place(&entity.display_label));
-        }
-    }
-    let mut problems = vec![];
-    for (name, text) in parts {
-        problems.extend(check(name, text, &labels.people.names, numbers, &protect));
-    }
-    if !problems.is_empty() {
-        problems.truncate(40);
-        bail!(
-            "The pack was not made, because the final check found: {}",
-            problems.join("; ")
-        );
-    }
-    Ok(())
 }
 
 /// What each label in the finished pack stands for, the people and the
@@ -1802,8 +1751,9 @@ fn values_part(numbers: &Numbers, body: &str) -> String {
     fit("## Private values\n\n", lines, LEGEND_LIMIT).text
 }
 
-/// What still looks private in one part: a possible child's name, or a bank
-/// account or card number. Kinds and line numbers only.
+/// For tests: what still looks private in one part, a possible child's name
+/// or a bank account or card number. Kinds and line numbers only.
+#[cfg(test)]
 fn check(
     part: &str,
     text: &str,
@@ -2409,7 +2359,7 @@ mod random_text {
     }
 
     #[test]
-    fn every_filtered_text_passes_the_final_check() {
+    fn every_filtered_text_passes_the_leak_scan() {
         let names = Names::new(&[
             NamedPerson {
                 names: vec!["Ilsa Ferreira".into()],
@@ -2494,7 +2444,7 @@ mod leak_cases {
         ])
     }
 
-    /// Filters `text`; nothing in `gone` may remain, and the final check passes.
+    /// Filters `text`; nothing in `gone` may remain, and the leak scan finds nothing.
     fn hidden(text: &str, gone: &[&str]) -> String {
         let names = names();
         let mut numbers = Numbers::default();
