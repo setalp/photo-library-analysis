@@ -1132,13 +1132,13 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         -> CloudDossier
     {
         var seen = Set<String>()
-        let suggestions = ([reply] + research).flatMap { suggestions($0.raw) }.filter {
+        let searchLinks = ([reply] + research).flatMap { suggestions($0.raw) }.filter {
             seen.insert($0).inserted
         }
         return CloudDossier(
             text: reply.text, labels: CloudChecks.labels(in: reply.text),
             sources: reply.sources.filter { safeLink($0.url) != nil },
-            buildings: buildings, suggestions: suggestions,
+            buildings: buildings, suggestions: searchLinks,
             searches: ([reply] + research).map(\.searches.count).reduce(0, +), cost: cost,
             notes: notes)
     }
