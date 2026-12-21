@@ -394,6 +394,21 @@ fn a_camera_default_date_shared_by_many_photos_is_left_undated() {
             .any(|w| w.contains("camera default"))
     }));
     assert!(assets[12..].iter().all(|a| a.capture_day.is_some()));
+    // The date they carried can be read back, for the cloud pack's note.
+    assert_eq!(
+        metadata::cleared_placeholder(&assets[0]).as_deref(),
+        Some("2010-01-01")
+    );
+    assert_eq!(metadata::cleared_placeholder(&assets[12]), None);
+    // East of Greenwich the local New Year is still 31 December in UTC.
+    let mut east: Vec<Asset> = (0..12)
+        .map(|_| dated("2002-12-31T22:00:00Z", "2003-01-01"))
+        .collect();
+    assert_eq!(metadata::clear_placeholder_dates(east.iter_mut()), 12);
+    assert_eq!(
+        metadata::cleared_placeholder(&east[0]).as_deref(),
+        Some("2003-01-01")
+    );
     // Too few photos share the instant to call it a default.
     let mut few: Vec<Asset> = (0..3)
         .map(|_| dated("2010-01-01T03:00:00Z", "2010-01-01"))

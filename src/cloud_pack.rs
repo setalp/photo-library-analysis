@@ -1,16 +1,19 @@
 //! The evidence pack for the optional cloud dossier. Offline and read-only:
-//! it rebuilds the findings with this build's rules, filters every line for
-//! possible children's names and bank and card numbers, and returns text. The
-//! app sends it. Everything else goes as written.
+//! it rebuilds the findings with this build's rules, replaces bank and card
+//! numbers with labels, and returns text. The app sends it. Everything else
+//! goes as written, every name the owner gave included; people without a
+//! name are left out.
 //!
 //! The pack writes no photo, coordinate or distance of its own. The filter is
 //! the only guard: the finished pack is not read again before it is sent.
+mod life;
 mod names;
 mod numbers;
 mod people;
 mod places;
 mod text;
 
+use crate::maps::InstalledPack;
 use crate::model::Asset;
 use crate::prediction::{
     CandidateValue, DateValue, DossierEntity, EntityOrigin, Prediction, SubjectRef,
@@ -19,7 +22,6 @@ use crate::prediction::{
 };
 use crate::store::Store;
 use anyhow::{Context, Result, ensure};
-use names::{Names, UNCLEAR};
 use numbers::Numbers;
 use people::{People, Person};
 use places::Spot;
@@ -36,34 +38,56 @@ pub const VERSION: &str = "cloud-pack-v1";
 const DOSSIER_PROMPT: &str = include_str!("../contracts/cloud-dossier-v1.prompt.txt");
 const STATEMENTS_PROMPT: &str = include_str!("../contracts/cloud-statements-v1.prompt.txt");
 const BUILDINGS_PROMPT: &str = include_str!("../contracts/cloud-buildings-v1.prompt.txt");
+const RESEARCH_PROMPT: &str = include_str!("../contracts/cloud-research-v1.prompt.txt");
 /// Homes and workplaces whose building Google Maps is asked for: those with
 /// photos on the most days.
-const BUILDINGS_LIMIT: usize = 12;
+const BUILDINGS_LIMIT: usize = 20;
 // Ceilings for a very large library, not cuts: nothing is meant to be left
-// out for space. A library with about 860 places and 234 months needs about
-// 430,000 characters in all (places 185,000, months 75,000, photo text 105,000).
-const REPORT_LIMIT: usize = 200_000;
-const EVIDENCE_LIMIT: usize = 300_000;
-const PLACES_LIMIT: usize = 800_000;
-const MONTHS_LIMIT: usize = 300_000;
+// out for space. Each is several times what a twenty-year library with tens
+// of thousands of photos needs; the day-by-day part, which grows with every
+// day someone is pictured, has the most room. Together with the front matter
+// they stay under `TOTAL_LIMIT` (checked below), so the pack never fails for
+// its size: the photo text, the least of it, takes the room left.
+const REPORT_LIMIT: usize = 100_000;
+const EVIDENCE_LIMIT: usize = 250_000;
+const PLACES_LIMIT: usize = 750_000;
+const DAYS_LIMIT: usize = 500_000;
+/// The partner's trips part.
+const PARTNER_LIMIT: usize = 50_000;
 const TOTAL_LIMIT: usize = 2_000_000;
 /// Room kept for the header, people and value labels.
-const FRONT_MATTER: usize = 150_000;
+const FRONT_MATTER: usize = 170_000;
 /// The people list and the private values list, inside `FRONT_MATTER` with the
 /// header, however many people and values a large library has.
-const PEOPLE_LIMIT: usize = 100_000;
+const PEOPLE_LIMIT: usize = 120_000;
 const LEGEND_LIMIT: usize = 40_000;
+/// Dates set aside listed in the header, most photos first, so it stays well
+/// inside `FRONT_MATTER`: a ceiling for a library of scanned prints each given
+/// its own date by hand; the rest are counted.
+const SET_ASIDE_DATES: usize = 100;
+const _: () = assert!(
+    REPORT_LIMIT
+        + EVIDENCE_LIMIT
+        + PLACES_LIMIT
+        + DAYS_LIMIT
+        + PARTNER_LIMIT
+        + life::YEARS_LIMIT
+        + life::CAMERAS_LIMIT
+        + life::AMOUNTS_LIMIT
+        + life::CIRCLES_LIMIT
+        + life::QUESTIONS_LIMIT
+        + FRONT_MATTER
+        < TOTAL_LIMIT
+);
 /// Text lines per photo in the photo text part: a ceiling for a photo full
 /// of text, not a cut.
 const LINES_PER_PHOTO: usize = 40;
 /// Text lines for a photo of a document: its fields, each label beside its value.
 const DOCUMENT_LINES: usize = 80;
-/// The partner's trips part.
-const PARTNER_LIMIT: usize = 100_000;
 
 /// What the app tells the engine, from a private file it writes: only the
-/// day. The owner makes no other choice; everything goes but possible
-/// children's names and bank and card numbers.
+/// day. The owner makes no other choice; everything goes but bank and card
+/// numbers and people without a name.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choices {
@@ -92,11 +116,12 @@ impl Choices {
 }
 
 /// Photo dates to trust: a date typed in by hand ("1 January 2005" on a
-/// batch of old prints) or one in conflict is no date at all.
+/// batch of old prints), one from a reset camera clock or one in conflict is
+/// no date at all.
 #[derive(Clone, Copy)]
 struct Dates<'a> {
     sources: &'a BTreeMap<String, Asset>,
-    /// Photos whose date was typed in by hand.
+    /// Photos whose date is not when they were taken (see `SetAside`).
     typed: &'a BTreeSet<String>,
 }
 impl<'a> Dates<'a> {
@@ -131,8 +156,69 @@ struct Run {
     index: EvidenceIndex,
     dossier: DossierSnapshot,
     people: People,
-    /// Photos whose date was typed in by hand (see `Dates`).
+    /// Photos whose date was typed in by hand or set by a reset camera clock
+    /// (see `Dates`).
     typed: BTreeSet<String>,
+    /// The header's note on those dates (see `SetAside::note`).
+    dates_note: String,
+}
+
+/// Photos whose date is not when they were taken: typed in by hand, set by a
+/// reset camera clock, or a camera's default that import left undated.
+struct SetAside {
+    typed: BTreeSet<String>,
+    reset: BTreeSet<String>,
+}
+impl SetAside {
+    fn read(sources: &BTreeMap<String, Asset>) -> SetAside {
+        use crate::prediction::photo_dates;
+        SetAside {
+            typed: photo_dates::typed_in(sources),
+            reset: photo_dates::clock_resets(sources),
+        }
+    }
+    /// For the header: each date set aside, with how many photos carry it
+    /// and why, so a screenshot or another app that files photos under it is
+    /// not taken at its word.
+    fn note(&self, sources: &BTreeMap<String, Asset>) -> String {
+        let mut groups = BTreeMap::<(String, &str), usize>::new();
+        for asset in sources.values() {
+            let day = || asset.capture_day.clone();
+            let found = if let Some(day) = crate::metadata::cleared_placeholder(asset) {
+                Some((day, "a camera's default date"))
+            } else if self.reset.contains(&asset.id) {
+                day().map(|d| (d, "set by a camera whose clock had been reset"))
+            } else if self.typed.contains(&asset.id) {
+                day().map(|d| (d, "typed in by hand or given on upload"))
+            } else {
+                None
+            };
+            if let Some(key) = found {
+                *groups.entry(key).or_default() += 1;
+            }
+        }
+        if groups.is_empty() {
+            return String::new();
+        }
+        let groups = by_count(groups);
+        let mut list: Vec<String> = groups
+            .iter()
+            .take(SET_ASIDE_DATES)
+            .map(|((day, why), n)| format!("{day} ({}, {why})", count(*n, "photo")))
+            .collect();
+        if let Some(rest) = groups.get(SET_ASIDE_DATES..).filter(|r| !r.is_empty()) {
+            let photos = rest.iter().map(|(_, n)| n).sum();
+            list.push(format!(
+                "and {} with {}",
+                count(rest.len(), "more date"),
+                count(photos, "photo")
+            ));
+        }
+        format!(
+            "- Dates set aside, as they are not when the photos were taken: {}. Those photos appear here undated. An app, album, memory or screenshot that files photos under one of these dates is wrong about them: never date a person, place or event from it.\n",
+            list.join("; ")
+        )
+    }
 }
 impl Run {
     fn dates(&self) -> Dates<'_> {
@@ -153,7 +239,9 @@ fn load(store: &Store, choices: &Choices) -> Result<Run> {
             .is_some(),
         "This run has no owner, so there is no dossier to send"
     );
-    let typed = crate::prediction::photo_dates::typed_in(&index.sources);
+    let set_aside = SetAside::read(&index.sources);
+    let dates_note = set_aside.note(&index.sources);
+    let typed: BTreeSet<String> = set_aside.typed.union(&set_aside.reset).cloned().collect();
     let dates = Dates {
         sources: &index.sources,
         typed: &typed,
@@ -164,6 +252,7 @@ fn load(store: &Store, choices: &Choices) -> Result<Run> {
         dossier,
         people,
         typed,
+        dates_note,
     })
 }
 
@@ -181,69 +270,27 @@ pub struct Pack {
     /// One Google Maps request per home and workplace, sent before the
     /// dossier in the same conversation (see `buildings`).
     pub buildings: Value,
+    /// One web research request per named adult, most days first, sent after
+    /// the Google Maps requests and before the dossier, the same way (see
+    /// `life::research`).
+    pub research: Value,
 }
 
-/// Numbers, then names, so the name step sees the numbers already labelled
-/// ("May" beside a number is a date only if the number is still there).
-/// A unit naming a possible child's school is dropped whole.
-struct Filter<'a> {
-    names: &'a Names,
+/// Bank and card numbers become labels; everything else goes as written.
+struct Filter {
     numbers: Numbers,
-    /// Names of each school a possible child is pictured at, as words: text
-    /// holding one is dropped. Elsewhere schools are named as they are: the
-    /// owner's own school and a friend's college stay in the pack.
-    school_names: Vec<Vec<String>>,
 }
-/// Numbers, then names, then numbers again until nothing changes: a name
-/// swapped for a label can set a number apart ("Mia4111 1111 1111 1111"
-/// becomes "P-03 4111 1111 1111 1111", the card now a word of its own), which
-/// the number rules must then see.
-fn filter_text(numbers: &mut Numbers, names: &Names, text: &str, protect: &[&str]) -> String {
-    let mut out = numbers.filter(text);
-    for _ in 0..3 {
-        let next = numbers.filter(&names.filter(&out, protect));
-        if next == out {
-            break;
-        }
-        out = next;
+impl Filter {
+    fn clean(&mut self, text: &str) -> String {
+        self.numbers.filter(text)
     }
-    out
-}
-
-impl Filter<'_> {
-    /// Filtered text may stay unless it names a possible child's school.
-    fn allowed(&self, text: &str) -> bool {
-        !places::names_any(text, &self.school_names)
-    }
-    fn clean(&mut self, text: &str, protect: &[&str]) -> Option<String> {
-        let named = filter_text(&mut self.numbers, self.names, text, protect);
-        self.allowed(&named).then_some(named)
-    }
-    /// Photo text: lines are joined so a number split over lines is found; a
-    /// line naming someone by an ordinary word ("May") is then dropped.
+    /// Photo text: lines are joined so a number split over lines is found.
     fn photo(&mut self, lines: &[&str]) -> Vec<String> {
         if lines.is_empty() {
             return vec![];
         }
         let joined = self.numbers.filter(&lines.join("\n"));
-        let mut kept = vec![];
-        'line: for line in joined.lines() {
-            let mut line = line.to_owned();
-            for _ in 0..3 {
-                let Some(named) = self.names.filter_photo_line(&line) else {
-                    continue 'line;
-                };
-                let next = self.numbers.filter(&named);
-                if next == line {
-                    break;
-                }
-                line = next;
-            }
-            if self.allowed(&line) {
-                kept.push(line);
-            }
-        }
-        kept
+        joined.lines().map(str::to_owned).collect()
     }
 }
 
@@ -262,23 +309,22 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Photos where someone who could be under 18 is pictured, and photos taken
-/// at a school where such a child is pictured.
-struct Children<'a> {
-    pictured: BTreeSet<String>,
-    at_school: BTreeSet<&'a str>,
-}
-
 /// Where located photos were taken, as the places part gives it.
 struct Located<'a> {
     /// The general area of each photo's spot.
     areas: BTreeMap<&'a str, &'a str>,
+    /// Photos with a position: every photo in a spot.
+    placed: BTreeSet<&'a str>,
     /// Photos at trip stops.
     trips: BTreeSet<&'a str>,
 }
 impl<'a> Located<'a> {
     fn new(spots: &'a [Spot]) -> Self {
         Located {
+            placed: spots
+                .iter()
+                .flat_map(|s| s.photos.iter().map(String::as_str))
+                .collect(),
             areas: spots
                 .iter()
                 .filter_map(|s| Some((s, s.general_area.as_deref()?)))
@@ -296,6 +342,10 @@ impl<'a> Located<'a> {
 /// Builds the pack. `packs_root` holds the offline map packs; without them
 /// no spot is named.
 pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Result<Pack> {
+    // Opened once: opening checks every file of every pack.
+    let packs = packs_root
+        .and_then(|root| crate::maps::installed_packs(root).ok())
+        .unwrap_or_default();
     let run = load(store, choices)?;
     let Run {
         index,
@@ -328,34 +378,8 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
     // A collage or animation the photo service made repeats other photos' text.
     lines.retain(|id, _| !whose.automatic.contains(id));
 
-    // Photos showing someone who could be under 18.
-    let child_photos: BTreeSet<String> = people
-        .list
-        .iter()
-        .filter(|p| p.possible_child)
-        .filter_map(|p| index.appearances.get(&p.id))
-        .flatten()
-        .cloned()
-        .collect();
-    let (spots, away) = build_spots(index, dates, &lines, &child_photos, &whose, packs_root);
-    let mut filter = Filter {
-        names: &people.names,
-        numbers,
-        // No word of a school a child is pictured at is sent anywhere; text
-        // naming any school is dropped where a possible child is pictured.
-        school_names: spots
-            .iter()
-            .flat_map(|s| s.school_names.iter().cloned())
-            .collect(),
-    };
-    let children = Children {
-        pictured: child_photos,
-        at_school: spots
-            .iter()
-            .filter(|s| s.child_school)
-            .flat_map(|s| s.photos.iter().map(String::as_str))
-            .collect(),
-    };
+    let (spots, away) = build_spots(index, dates, &lines, &whose, &packs);
+    let mut filter = Filter { numbers };
 
     let findings: Vec<&Prediction> = dossier
         .predictions
@@ -367,7 +391,7 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
         .enumerate()
         .map(|(i, p)| (p.id.as_str(), format!("F-{:02}", i + 1)))
         .collect();
-    let place_labels = place_labels(dossier, &spots, &mut filter.numbers);
+    let place_labels = place_labels(dossier, &mut filter.numbers);
     let labels = Labels {
         people,
         dossier,
@@ -379,30 +403,58 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
     let (places, shown_clues) = places_part(&spots, &findings, &finding_ids, &written, &mut filter);
     let located = Located::new(&spots);
     let pictured = pictured_in(index, &people.list);
-    let partner = partner_trips(index, &pictured, &whose, &located.areas, &away);
+    let partner = partner_trips(index, dates, &pictured, &whose, &located.areas, &away);
+    let devices = life::devices(&index.sources);
+    let one_day = life::one_day_cameras(&devices, dates, &whose, &pictured);
     let months = months(
         dates,
         &pictured,
         &lines,
         &located,
         &whose,
-        &children,
+        &one_day,
         &mut filter,
     );
-    let so_far: usize = [&report, &evidence, &places, &partner, &months]
-        .iter()
-        .map(|p| p.text.len())
-        .sum();
-    let room = TOTAL_LIMIT.saturating_sub(so_far + FRONT_MATTER);
-    let photo_text = photo_text(
-        dates,
-        &lines,
+    let whereabouts = life::whereabouts(
+        &people.list,
+        &index.appearances,
         &spots,
-        &shown_clues,
-        &children,
-        &mut filter,
-        room,
+        &pictured,
+        dates,
+        &whose,
     );
+    let years = life::years(dates, &spots, &located, &pictured, &whose, &devices);
+    let circles = life::circles(&people.list, &spots, &pictured, dates, &whose);
+    let stretches = life::open_questions(dates, &spots, &pictured, &whose);
+    let cameras = life::cameras(&devices, dates, &whose, &one_day);
+    let amounts = life::amounts(dates, &lines, &mut |l| filter.photo(l));
+    let glance = years
+        + &life::questions_part(&stretches)
+        + &life::circles_part(&circles)
+        + &cameras
+        + &amounts;
+    let research: Vec<Value> = life::research(
+        RESEARCH_PROMPT,
+        &labels.owner(),
+        &people.list,
+        &whereabouts,
+        &circles,
+        &stretches,
+    )
+    .into_iter()
+    .map(|(id, name, input)| json!({"id": id, "name": name, "input": input}))
+    .collect();
+    let whereabouts: BTreeMap<String, String> = whereabouts
+        .iter()
+        .map(|(id, around)| (id.clone(), around.line()))
+        .collect();
+    let so_far: usize = glance.len()
+        + [&report, &evidence, &places, &partner, &months]
+            .iter()
+            .map(|p| p.text.len())
+            .sum::<usize>();
+    let room = TOTAL_LIMIT.saturating_sub(so_far + FRONT_MATTER);
+    let photo_text = photo_text(dates, &lines, &spots, &shown_clues, &mut filter, room);
 
     let content = [
         ("report", &report),
@@ -413,9 +465,14 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
         ("photo text", &photo_text),
     ];
     let body: String = content.iter().map(|(_, p)| p.text.as_str()).collect();
+    let body = glance + &body;
     let values = values_part(&filter.numbers, &body);
-    let mut text = header(&labels.owner(), &choices.today);
-    text.push_str(&people_part(&people.list, &body, &owner_research(people)));
+    let mut text = header(&labels.owner(), &choices.today, &run.dates_note);
+    text.push_str(&people_part(
+        &people.list,
+        &owner_research(people),
+        &whereabouts,
+    ));
     text.push_str(&values);
     text.push_str(&body);
     ensure!(
@@ -424,13 +481,14 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
     );
     Ok(Pack {
         buildings: buildings(&spots),
+        research: json!({"version": VERSION, "people": research}),
         send: DOSSIER_PROMPT.to_owned() + &text,
         statements_prompt: STATEMENTS_PROMPT.to_owned(),
         legend: private_legend(&text, &filter.numbers, people, &spots),
         stats: json!({
             "version": VERSION,
             "characters": text.len(),
-            "exact_spots": spots.iter().filter(|s| s.exact).count(),
+            "spots": spots.len(),
         }),
         text,
     })
@@ -451,27 +509,22 @@ fn private_legend(text: &str, numbers: &Numbers, people: &People, spots: &[Spot]
             )
         })
         .collect();
-    // The owner, and each P-label in the pack: everyone else is there by name.
+    // The owner: everyone else is there by name.
     let persons: Vec<Value> = people
-        .list
-        .iter()
-        .filter(|p| p.owner || (p.labelled() && mentions(text, &p.label)))
-        .map(|p| {
-            json!({"label": p.label, "name": p.name, "owner": p.owner,
-                "possible_child": p.possible_child})
-        })
+        .owner()
+        .map(|p| json!({"label": p.label, "name": p.name, "owner": true}))
+        .into_iter()
         .collect();
     // "town" is the general area, under the key the app reads.
     let places: Vec<Value> = spots
         .iter()
         .map(|s| {
             json!({"id": s.id, "kind": s.kind_name().to_lowercase(), "days": s.days.len(),
-                "photos": s.photos.len(), "exact": s.exact, "town": s.general_area,
-                "local": s.local, "child_school": s.child_school, "in_pack": mentions(text, &s.id)})
+                "photos": s.photos.len(), "town": s.general_area, "local": s.local,
+                "in_pack": mentions(text, &s.id)})
         })
         .collect();
-    json!({"version": VERSION, "values": values, "people": persons,
-        "unclear": UNCLEAR, "spots": places})
+    json!({"version": VERSION, "values": values, "people": persons, "spots": places})
 }
 
 /// The requests that ask Google Maps for the building at each home and
@@ -519,6 +572,12 @@ struct Whose {
     owner: BTreeSet<String>,
 }
 impl Whose {
+    /// Whether a photo tells of the owner's own life: not made by the photo
+    /// service, and not shared in by someone else unless the owner is in it.
+    fn owners_life(&self, id: &str) -> bool {
+        !self.automatic.contains(id) && (!self.others.contains(id) || self.owner.contains(id))
+    }
+
     fn read(index: &EvidenceIndex, people: &People) -> Whose {
         use crate::metadata::{Provenance, provenance};
         let mut whose = Whose {
@@ -557,9 +616,8 @@ fn build_spots(
     index: &EvidenceIndex,
     dates: Dates,
     lines: &BTreeMap<String, Vec<text::Line>>,
-    child_photos: &BTreeSet<String>,
     whose: &Whose,
-    packs_root: Option<&Path>,
+    packs: &[InstalledPack],
 ) -> (Vec<Spot>, Vec<Vec<String>>) {
     use crate::prediction::routine;
     let inventory = crate::model::Inventory {
@@ -606,9 +664,6 @@ fn build_spots(
             last: b.last,
         })
         .collect();
-    let packs = packs_root
-        .and_then(|root| crate::maps::installed_packs(root).ok())
-        .unwrap_or_default();
     let mut lookup = |at: [f64; 2]| {
         let query = crate::maps::PlaceQuery {
             coordinate: Some(crate::maps::Coordinate {
@@ -619,7 +674,7 @@ fn build_spots(
             capture_spread_m: None,
             source_name: None,
         };
-        crate::maps::resolve_in(&packs, &query)
+        crate::maps::resolve_in(packs, &query)
             .map(|r| {
                 r.candidates
                     .into_iter()
@@ -644,7 +699,7 @@ fn build_spots(
             .or_insert_with(|| {
                 let place = crate::localities::resolve(at[0], at[1]);
                 let area = crate::maps::nearest_area(
-                    &packs,
+                    packs,
                     crate::maps::Coordinate {
                         latitude_deg: at[0],
                         longitude_deg: at[1],
@@ -659,7 +714,6 @@ fn build_spots(
         bases,
         away: &away,
         lines,
-        child_photos,
         others: &whose.others,
         owner_pictured: &whose.owner,
     };
@@ -688,23 +742,14 @@ fn area_name(area: Option<String>, place: Option<crate::localities::Place>) -> O
     Some(parts.join(", "))
 }
 
-/// What the pack calls each place the report names: its own label when its
-/// spot is exact, else its area.
-fn place_labels(
-    dossier: &DossierSnapshot,
-    spots: &[Spot],
-    numbers: &mut Numbers,
-) -> BTreeMap<String, String> {
-    let mut labels = BTreeMap::new();
-    for site in &dossier.geography.sites {
-        let label = match places::spot_for(spots, &site.source_ids) {
-            Some(spot) if spot.exact && !spot.child_school => numbers.filter(&site.display_label),
-            Some(spot) => format!("somewhere {}", spot.where_general()),
-            None => "an unnamed place".into(),
-        };
-        labels.insert(site.subject.id.clone(), label);
-    }
-    labels
+/// What the pack calls each place the report names: its own label, as written.
+fn place_labels(dossier: &DossierSnapshot, numbers: &mut Numbers) -> BTreeMap<String, String> {
+    dossier
+        .geography
+        .sites
+        .iter()
+        .map(|site| (site.subject.id.clone(), numbers.filter(&site.display_label)))
+        .collect()
 }
 
 struct Labels<'a> {
@@ -719,35 +764,25 @@ impl Labels<'_> {
             .map(|o| o.label.clone())
             .unwrap_or_else(|| "the owner".into())
     }
-    /// None when it names a possible child's school.
+    /// None for someone the pack leaves out.
     fn of(&self, entity: &DossierEntity, filter: &mut Filter) -> Option<String> {
         let id = &entity.subject.id;
         match entity.origin {
-            EntityOrigin::FaceCluster | EntityOrigin::Documentary => match self.people.get(id) {
-                Some(p) => Some(p.label.clone()),
-                // A name on documents that is only the owner's own name.
-                None => Some(self.owner()),
-            },
+            EntityOrigin::FaceCluster | EntityOrigin::Documentary => self.people.label(id),
             EntityOrigin::Geographic => Some(
                 self.places
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| "an unnamed place".into()),
             ),
-            EntityOrigin::Episode => filter.clean(
-                &entity.display_label,
-                &[episode_place(&entity.display_label)],
-            ),
-            _ => filter.clean(&entity.display_label, &[]),
+            _ => Some(filter.clean(&entity.display_label)),
         }
     }
     fn by_id(&self, id: &str, filter: &mut Filter) -> Option<String> {
         match self.dossier.entities.iter().find(|e| e.subject.id == id) {
             Some(entity) => self.of(entity, filter),
-            None => match self.people.get(id) {
-                Some(p) => Some(p.label.clone()),
-                None => Some("someone".into()),
-            },
+            None if self.people.left_out(id) => None,
+            None => Some(self.people.label(id).unwrap_or_else(|| "someone".into())),
         }
     }
     /// Place labels a finding's text may hold, original and as sent.
@@ -764,31 +799,27 @@ impl Labels<'_> {
         swaps.dedup();
         swaps
     }
-    /// The finding's text with its places as sent, then filtered with those places kept.
+    /// The finding's text with its places as sent, then filtered. None for a
+    /// finding about someone the pack leaves out, or whose guess is them.
     fn text(&self, prediction: &Prediction, text: &str, filter: &mut Filter) -> Option<String> {
+        let leading = prediction
+            .candidates
+            .iter()
+            .filter(|c| c.leading)
+            .filter_map(|c| c.object.as_ref());
+        if prediction
+            .subjects
+            .iter()
+            .chain(leading)
+            .any(|s| self.people.left_out(&s.id))
+        {
+            return None;
+        }
         let mut text = text.to_owned();
         for (from, to) in self.place_swaps(prediction) {
             text = text.replace(from.as_str(), &to);
         }
-        let mut protect: Vec<String> = prediction
-            .subjects
-            .iter()
-            .filter_map(|s| self.places.get(&s.id).cloned())
-            .collect();
-        for subject in &prediction.subjects {
-            if let Some(entity) = self.dossier.entities.iter().find(|e| e.subject == *subject)
-                && entity.origin == EntityOrigin::Episode
-            {
-                protect.push(episode_place(&entity.display_label).to_owned());
-            }
-        }
-        let protect: Vec<&str> = protect.iter().map(String::as_str).collect();
-        // A finding about someone who could be under 18 never names a school.
-        let child =
-            mentioned(prediction).any(|s| self.people.get(&s.id).is_some_and(|p| p.possible_child));
-        filter
-            .clean(&text, &protect)
-            .filter(|t| !(child && places::school_like(t)))
+        Some(filter.clean(&text))
     }
 }
 
@@ -800,12 +831,6 @@ fn mentioned(prediction: &Prediction) -> impl Iterator<Item = &SubjectRef> {
             .iter()
             .filter_map(|c| c.object.as_ref()),
     )
-}
-
-/// The place an episode's label starts with: "Lisbon" in "Lisbon · March
-/// 2022". A site's label is its place alone.
-fn episode_place(label: &str) -> &str {
-    label.split(" · ").next().unwrap_or_default()
 }
 
 /// The report, rendered again from filtered findings, without the written profile.
@@ -840,13 +865,9 @@ fn report(
         predictions.push(prediction);
     }
     let mut animals = dossier.animals.clone();
-    animals.retain_mut(|a| match filter.clean(&a.display_label, &[]) {
-        Some(label) => {
-            a.display_label = label;
-            true
-        }
-        None => false,
-    });
+    for animal in &mut animals {
+        animal.display_label = filter.clean(&animal.display_label);
+    }
     let rendered = publication::reader::render_owner(
         &entities,
         &predictions,
@@ -898,7 +919,7 @@ fn evidence<'a>(
     filter: &mut Filter,
 ) -> (Part, BTreeSet<&'a str>) {
     let (mut items, mut written) = (vec![], vec![]);
-    'finding: for &prediction in findings {
+    for &prediction in findings {
         let Some(wording) = labels.text(prediction, &prediction.wording, filter) else {
             continue;
         };
@@ -974,13 +995,12 @@ fn evidence<'a>(
                     // The heading already names it.
                     Some(label) if mentions(&wording, &label) => String::new(),
                     Some(label) => format!(" {label}"),
-                    None => continue 'finding,
+                    // Someone left out: not an alternative worth sending.
+                    None => continue,
                 },
                 None => String::new(),
             };
-            let Some(value) = filter.clean(&value, &[]) else {
-                continue 'finding;
-            };
+            let value = filter.clean(&value);
             let guess = format!(
                 "{}{object}{}{}",
                 predicate(&candidate.predicate),
@@ -1066,6 +1086,10 @@ fn new_basis(basis: &str, reason: Option<&str>) -> String {
         .join(" ")
 }
 
+/// The heading over the places written as one line each.
+const BRIEF_PLACES: &str = "### Places on one day with nothing read in their photos\n\n\
+One line each: the place, its day, its photos, where it is, and what the map says it is inside and very near.\n\n";
+
 /// The places part, and each shown spot's clue lines, so Part 5 does not
 /// repeat them. A spot cites only the findings Part 2 wrote.
 fn places_part(
@@ -1084,6 +1108,8 @@ fn places_part(
                 .insert(&ids[prediction.id.as_str()]);
         }
     }
+    // The brief places come last, under a heading of their own.
+    let mut headed = false;
     let rendered: Vec<(String, Vec<String>)> = spots
         .iter()
         .map(|spot| {
@@ -1097,7 +1123,13 @@ fn places_part(
             let found: Vec<String> = found.into_iter().map(str::to_owned).collect();
             let (text, shown) =
                 places::render(spot, &found, &mut |line| filter.photo(&[line]).pop());
-            (text + "\n", shown)
+            if !places::brief(spot) {
+                return (text + "\n", shown);
+            }
+            if std::mem::replace(&mut headed, true) {
+                return (text, shown);
+            }
+            (BRIEF_PLACES.to_owned() + &text, shown)
         })
         .collect();
     let part = fit(
@@ -1163,33 +1195,24 @@ fn pictured_in<'a>(
     in_photo
 }
 
-/// Who is pictured in some photos: listed people by label, counted in
-/// photos, and how many others.
+/// Who is pictured in some photos, by name, counted in photos. People
+/// without a name are not in the pack's list, so never here.
 #[derive(Default)]
 struct Pictured<'a> {
-    listed: BTreeMap<&'a str, usize>,
-    /// Everyone else, by id.
-    rare: BTreeSet<&'a str>,
+    named: BTreeMap<&'a str, usize>,
 }
 impl<'a> Pictured<'a> {
     fn add(&mut self, person: &'a Person) {
-        if person.listed() {
-            *self.listed.entry(&person.label).or_default() += 1;
-        } else {
-            self.rare.insert(&person.id);
-        }
+        *self.named.entry(&person.label).or_default() += 1;
     }
-    /// "Jo Rivers (2), P-03 (1), 4 seen rarely", with the `most` most pictured.
+    /// "Jo Rivers (2), Mia Rivers (1)", with the `most` most pictured.
     fn describe(&self, most: usize) -> String {
-        let mut who: Vec<String> = by_count(self.listed.iter().map(|(label, n)| (*label, *n)))
+        by_count(self.named.iter().map(|(label, n)| (*label, *n)))
             .into_iter()
             .take(most)
             .map(|(label, n)| format!("{label} ({n})"))
-            .collect();
-        if !self.rare.is_empty() {
-            who.push(format!("{} seen rarely", self.rare.len()));
-        }
-        who.join(", ")
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1200,6 +1223,7 @@ impl<'a> Pictured<'a> {
 /// the owner's own camera was on those days.
 fn partner_trips(
     index: &EvidenceIndex,
+    dates: Dates,
     in_photo: &BTreeMap<&str, Vec<&Person>>,
     whose: &Whose,
     areas: &BTreeMap<&str, &str>,
@@ -1207,18 +1231,12 @@ fn partner_trips(
 ) -> Part {
     // As the local report counts a trip: two days or five photos with a place.
     let trip = |photos: usize, days: usize| days >= 2 || photos >= 5;
-    let day_of = |id: &str| {
-        index
-            .sources
-            .get(id)
-            .filter(|a| !a.date_conflict)
-            .and_then(|a| a.capture_day.as_deref())
-    };
+    let day_of = |id: &str| dates.day(id);
     let located = |id: &str| {
         index
             .sources
             .get(id)
-            .is_some_and(|a| a.gps.is_some() && !a.gps_conflict && !a.date_conflict)
+            .is_some_and(|a| a.gps.is_some() && !a.gps_conflict)
             && day_of(id).is_some()
     };
     let own = |id: &str| !whose.others.contains(id) && !whose.automatic.contains(id);
@@ -1327,120 +1345,202 @@ Photos the partner account shared in (one person, taken on their camera), on tri
     )
 }
 
-/// Month by month, newest first: photos on trips, at other times, and shared
-/// in by others, each with its areas and people; then albums.
+/// Day by day, under each month, newest first. A day with someone pictured,
+/// an album, or a camera used on that day only has a line of its own, with
+/// the people counted in that day's photos and, apart, those with no
+/// position; the month's other days are counted together, with no one. So a
+/// person, an album and a place are joined only when they share a day.
 fn months(
     dates: Dates,
     in_photo: &BTreeMap<&str, Vec<&Person>>,
     lines: &BTreeMap<String, Vec<text::Line>>,
     located: &Located,
     whose: &Whose,
-    children: &Children,
+    one_day: &BTreeMap<&str, Vec<life::OneDay>>,
     filter: &mut Filter,
 ) -> Part {
-    /// Photos of one kind in a month: on trips, at other times, or someone else's.
-    #[derive(Default)]
-    struct Group<'a> {
-        photos: usize,
-        areas: BTreeMap<String, usize>,
-        pictured: Pictured<'a>,
-    }
-    #[derive(Default)]
-    struct Month<'a> {
-        photos: usize,
-        days: BTreeMap<&'a str, usize>,
-        /// Trips, other times, shared in by others.
-        groups: [Group<'a>; 3],
-        albums: BTreeSet<&'a str>,
-    }
-    let mut months = BTreeMap::<&str, Month>::new();
-    for (id, day) in dates.dated() {
-        if whose.automatic.contains(id) {
-            continue;
-        }
-        let Some(month) = day.get(..7) else { continue };
-        let entry = months.entry(month).or_default();
-        entry.photos += 1;
-        *entry.days.entry(day).or_default() += 1;
-        let group = &mut entry.groups[if whose.others.contains(id) {
-            2
-        } else if located.trips.contains(id) {
-            0
-        } else {
-            1
-        }];
-        group.photos += 1;
-        // The area of the spot the photo belongs to, so months and places agree.
-        if let Some(area) = located.areas.get(id) {
-            *group.areas.entry((*area).to_owned()).or_default() += 1;
-        }
-        for person in in_photo.get(id).into_iter().flatten() {
-            group.pictured.add(person);
-        }
-        if !children.at_school.contains(id) {
-            let child = children.pictured.contains(id);
-            for line in lines
+    let photos: Vec<DayPhoto> = dates
+        .dated()
+        .filter(|(id, _)| !whose.automatic.contains(*id))
+        .map(|(id, day)| DayPhoto {
+            day,
+            kind: if whose.others.contains(id) {
+                Kind::Shared
+            } else if !located.placed.contains(id) {
+                Kind::Unplaced
+            } else if located.trips.contains(id) {
+                Kind::Trip
+            } else {
+                Kind::Local
+            },
+            area: located.areas.get(id).copied(),
+            pictured: in_photo
+                .get(id)
+                .into_iter()
+                .flatten()
+                .map(|p| p.label.as_str())
+                .collect(),
+            albums: lines
                 .get(id)
                 .into_iter()
                 .flatten()
                 .filter(|l| l.source == text::Source::Album)
-                .filter(|l| !(child && places::school_like(&l.text)))
-            {
-                entry.albums.insert(&line.text);
-            }
+                .map(|l| l.text.as_str())
+                .collect(),
+        })
+        .collect();
+    days_part(&photos, one_day, filter, DAYS_LIMIT)
+}
+
+/// Where a photo was: on a trip, not on one, with no position, or someone
+/// else's, shared in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Trip,
+    Local,
+    Unplaced,
+    Shared,
+}
+impl Kind {
+    const ALL: [Kind; 4] = [Kind::Trip, Kind::Local, Kind::Unplaced, Kind::Shared];
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Trip => "on a trip",
+            Kind::Local => "not on a trip",
+            Kind::Unplaced => "no position",
+            Kind::Shared => "shared in by others",
         }
     }
+}
+
+/// What the day-by-day part needs of one photo.
+struct DayPhoto<'a> {
+    day: &'a str,
+    kind: Kind,
+    area: Option<&'a str>,
+    pictured: Vec<&'a str>,
+    albums: Vec<&'a str>,
+}
+
+fn days_part(
+    photos: &[DayPhoto],
+    one_day: &BTreeMap<&str, Vec<life::OneDay>>,
+    filter: &mut Filter,
+    limit: usize,
+) -> Part {
+    /// Photos of one kind on one day, or on a month's other days.
+    #[derive(Default)]
+    struct Group<'a> {
+        photos: usize,
+        areas: BTreeMap<String, usize>,
+        pictured: BTreeMap<&'a str, usize>,
+    }
+    #[derive(Default)]
+    struct Day<'a> {
+        photos: usize,
+        groups: BTreeMap<Kind, Group<'a>>,
+        albums: BTreeSet<&'a str>,
+    }
+    let mut months = BTreeMap::<&str, BTreeMap<&str, Day>>::new();
+    for photo in photos {
+        let Some(month) = photo.day.get(..7) else {
+            continue;
+        };
+        let day = months
+            .entry(month)
+            .or_default()
+            .entry(photo.day)
+            .or_default();
+        day.photos += 1;
+        let group = day.groups.entry(photo.kind).or_default();
+        group.photos += 1;
+        if let Some(area) = photo.area {
+            *group.areas.entry(area.to_owned()).or_default() += 1;
+        }
+        for person in &photo.pictured {
+            *group.pictured.entry(person).or_default() += 1;
+        }
+        day.albums.extend(&photo.albums);
+    }
+    // "on a trip: 27 photos near Ribeira (27) in Porto, Portugal; pictured
+    // Ada Quill (1)", for each kind in turn.
+    let groups = |groups: &BTreeMap<Kind, Group>, areas: usize, names: usize| {
+        Kind::ALL
+            .iter()
+            .filter_map(|kind| {
+                let group = groups.get(kind)?;
+                let mut text = format!("{}: {}", kind.name(), count(group.photos, "photo"));
+                if !group.areas.is_empty() {
+                    let _ = write!(text, " near {}", near(&group.areas, areas));
+                }
+                if !group.pictured.is_empty() {
+                    let who: Vec<String> = by_count(group.pictured.iter().map(|(p, n)| (*p, *n)))
+                        .into_iter()
+                        .take(names)
+                        .map(|(p, n)| format!("{p} ({n})"))
+                        .collect();
+                    let _ = write!(text, "; pictured {}", who.join(", "));
+                }
+                Some(text)
+            })
+            .collect::<Vec<_>>()
+    };
     // Each month in full, and short: fewer areas, people and albums. Older
     // months go short until every month fits; only then are the oldest dropped.
-    // Album titles are the owner's own words: a full month keeps them all,
-    // and even a short month keeps two.
-    let mut describe = |data: &Month, full: bool| {
-        let (areas, names) = if full { (8, 10) } else { (2, 3) };
+    let mut describe = |month: &BTreeMap<&str, Day>, full: bool| {
+        let (areas, names, albums) = if full { (8, 10, usize::MAX) } else { (2, 3, 2) };
+        let photos: usize = month.values().map(|d| d.photos).sum();
         let mut item = format!(
-            "- {} on {}",
-            count(data.photos, "photo"),
-            count(data.days.len(), "day")
+            "- {} on {}\n",
+            count(photos, "photo"),
+            count(month.len(), "day")
         );
-        let busy: Vec<String> = by_count(data.days.iter().map(|(day, n)| (*day, *n)))
-            .into_iter()
-            .take(if full { 2 } else { 1 })
-            .filter(|(_, n)| *n >= 10)
-            .map(|(d, n)| format!("{d}: {n}"))
-            .collect();
-        if !busy.is_empty() {
-            let _ = write!(item, "; busiest {}", busy.join(", "));
-        }
-        item.push('\n');
-        for (group, what) in
-            data.groups
-                .iter()
-                .zip(["On trips", "Other times", "Shared in by others"])
-        {
-            if group.photos == 0 {
+        let mut others = BTreeMap::<Kind, Group>::new();
+        let mut other_days = 0;
+        for (day, data) in month.iter().rev() {
+            let alone = one_day.get(day);
+            let pictured = data.groups.values().any(|g| !g.pictured.is_empty());
+            if !pictured && data.albums.is_empty() && alone.is_none() {
+                other_days += 1;
+                for (kind, group) in &data.groups {
+                    let into = others.entry(*kind).or_default();
+                    into.photos += group.photos;
+                    for (area, n) in &group.areas {
+                        *into.areas.entry(area.clone()).or_default() += n;
+                    }
+                }
                 continue;
             }
-            let mut line = format!("- {what}: {}", count(group.photos, "photo"));
-            if !group.areas.is_empty() {
-                let _ = write!(line, ", near {}", near(&group.areas, areas));
+            let mut parts = groups(&data.groups, areas, names);
+            let titles: Vec<String> = data
+                .albums
+                .iter()
+                .take(albums)
+                .map(|a| filter.clean(a))
+                .collect();
+            match titles.len() {
+                0 => {}
+                1 => parts.push(format!("album {}", titles[0])),
+                _ => parts.push(format!("albums {}", titles.join("; "))),
             }
-            let who = group.pictured.describe(names);
-            if !who.is_empty() {
-                let _ = write!(line, "; pictured {who}");
+            for camera in alone.into_iter().flatten() {
+                parts.push(format!("camera {}", camera.describe()));
             }
-            let _ = writeln!(item, "{line}");
+            let _ = writeln!(item, "- {day} · {}", parts.join(" · "));
         }
-        let albums: Vec<String> = data
-            .albums
-            .iter()
-            .take(if full { data.albums.len() } else { 2 })
-            .filter_map(|a| filter.clean(a, &[]))
-            .collect();
-        if !albums.is_empty() {
-            let _ = writeln!(item, "- Albums: {}", albums.join("; "));
+        if other_days > 0 {
+            let parts = groups(&others, areas, names);
+            let _ = writeln!(
+                item,
+                "- {} more · {}",
+                count(other_days, "day"),
+                parts.join(" · ")
+            );
         }
         item
     };
-    let heading = "## Part 4. Month by month\n\nPeople after \"pictured\" are counted in photos; the owner appears by name.\n\n";
+    let heading = "## Part 4. Day by day\n\n\
+Each month, newest first. A day with someone pictured, an album, or a camera used on that day only has a line of its own, newest first; the month's other days are counted together on its last line. People are counted in that day's own photos, apart for each kind: on a trip, not on a trip, with no position (where these were taken is not known) and shared in by others. The owner appears by name.\n\n";
     // The month on its own line: next to a count it reads as one long number.
     let mut items: Vec<String> = vec![];
     let mut short: Vec<String> = vec![];
@@ -1450,13 +1550,13 @@ fn months(
     }
     let mut size = heading.len() + items.iter().map(String::len).sum::<usize>() + 64;
     for (item, short) in items.iter_mut().zip(&short).rev() {
-        if size <= MONTHS_LIMIT {
+        if size <= limit {
             break;
         }
         size -= item.len() - short.len().min(item.len());
         *item = short.clone();
     }
-    fit(heading, items.into_iter(), MONTHS_LIMIT)
+    fit(heading, items.into_iter(), limit)
 }
 
 /// Text no finding uses: captions first, then text in photos; newest first.
@@ -1465,7 +1565,6 @@ fn photo_text(
     lines: &BTreeMap<String, Vec<text::Line>>,
     spots: &[Spot],
     shown_clues: &BTreeSet<(String, String)>,
-    children: &Children,
     filter: &mut Filter,
     limit: usize,
 ) -> Part {
@@ -1503,8 +1602,6 @@ fn photo_text(
     let items = order
         .into_iter()
         .filter_map(|(screen, _, std::cmp::Reverse(day), id)| {
-            let school_or_child =
-                children.at_school.contains(id.as_str()) || children.pictured.contains(id);
             let most = if lines[id].iter().any(|l| l.document) {
                 DOCUMENT_LINES
             } else {
@@ -1513,7 +1610,6 @@ fn photo_text(
             let chosen: Vec<&text::Line> = lines[id]
                 .iter()
                 .filter(|l| fresh(id, l))
-                .filter(|l| !(school_or_child && places::school_like(&l.text)))
                 .take(most)
                 .collect();
             let texts: Vec<&str> = chosen.iter().map(|l| l.text.as_str()).collect();
@@ -1588,36 +1684,39 @@ fn fit(heading: &str, items: impl Iterator<Item = String>, limit: usize) -> Part
     Part { text, kept }
 }
 
-fn header(owner: &str, today: &str) -> String {
+fn header(owner: &str, today: &str, dates_note: &str) -> String {
     format!(
         "# Evidence pack about {owner}\n\n\
 Made on the owner's Mac by Library Atlas ({VERSION}) on {today}, from their photo library. No photo left the Mac.\n\n\
 How to read it:\n\
-- People are named as the owner knows them. Possible children and people without a name are P-01, P-02 and so on; P-00 means one of them, unclear who. Only the owner and people listed as \"researched lightly\" may be researched on the web.\n\
+- People are named as the owner knows them; people the owner did not name are left out. Only the owner and people listed as \"may be researched\" or \"researched lightly\" may be researched on the web.\n\
 - BANK-01 and CARD-01 stand for bank account and card numbers; the same value always has the same label. Every other number, address, link and position is as written. \"(digits hidden)\" marks the removed end of a card or account number.\n\
-- Places are given with their street and the places a map names in and around them, except a school where a possible child is pictured: only its area, \"near\" the nearest neighbourhood on a map, then the region and country.\n\
+- Places are given with their street and the places a map names in and around them; \"near\" is the nearest neighbourhood on a map, then the region and country. A place photographed on one day with nothing read in its photos takes one line, without the wider list of places nearby.\n\
 - \"Shared in by others\" marks photos a partner or someone's shared album brought into the library: taken on their camera.\n\
 - F-01 and so on are findings; S001 and so on are spots where photos were taken.\n\
-- Sensitive guesses are allowed about the owner only.\n\n",
+- A photo's day is its camera's: a date that is not when the photo was taken is left out, but a camera clock can still be wrong. A home or workplace runs from its first photo there to its last; the move happened around those days, not on them.\n\
+{dates_note}\
+- Sensitive guesses are allowed about the owner only. About others, only the partner's and parents' work and income may be estimated, for the owner's household.\n\n",
     )
 }
 
-/// The people the pack mentions, by label, with counts and age flags.
-/// `owner_extra` follows the owner's own line: their other names and the
-/// usernames to try.
-fn people_part(list: &[Person], body: &str, owner_extra: &str) -> String {
-    let listed = list
-        .iter()
-        .filter(|p| p.owner || p.researched || mentions(body, &p.label));
+/// Everyone with a name, with counts and age flags. `owner_extra` follows
+/// the owner's own line: their other names and the usernames to try.
+/// `whereabouts`: where and with whom each person is pictured, by ID, for the
+/// end of their line (see `life::whereabouts`).
+fn people_part(
+    list: &[Person],
+    owner_extra: &str,
+    whereabouts: &BTreeMap<String, String>,
+) -> String {
     // The owner first, so a long list never cuts them; then most days first.
-    let (owner, others): (Vec<&Person>, Vec<&Person>) = listed.partition(|p| p.owner);
-    let lines = owner
-        .into_iter()
-        .map(|p| {
-            let line = person_line(p);
-            format!("{}{owner_extra}\n", line.trim_end())
-        })
-        .chain(others.into_iter().map(person_line));
+    let (owner, others): (Vec<&Person>, Vec<&Person>) = list.iter().partition(|p| p.owner);
+    let with_extra = |p: &Person, extra: &str| format!("{}{extra}\n", person_line(p).trim_end());
+    let lines = owner.into_iter().map(|p| with_extra(p, owner_extra)).chain(
+        others
+            .into_iter()
+            .map(|p| with_extra(p, whereabouts.get(&p.id).map_or("", String::as_str))),
+    );
     fit("## People\n\n", lines, PEOPLE_LIMIT).text
 }
 
@@ -1690,20 +1789,14 @@ fn person_line(person: &Person) -> String {
     {
         let who = if person.owner {
             "the owner"
-        } else if person.from_documents {
-            "a name read from documents"
-        } else if person.name.is_some() {
-            "named by the owner"
         } else {
-            "not named"
+            "named by the owner"
         };
         let _ = write!(text, "- {}: {who}", person.label);
-        // A possible child's name stays on the Mac.
-        if person.labelled() && person.name.is_some() {
-            text.push_str(" (name kept on the Mac)");
-        }
-        if person.researched {
+        if person.researched && person.possible_child {
             text.push_str("; researched lightly");
+        } else if person.researched {
+            text.push_str("; may be researched");
         } else if !person.owner {
             text.push_str("; no web research");
         }
@@ -1715,8 +1808,14 @@ fn person_line(person: &Person) -> String {
                 count(person.days, "day")
             );
         }
-        if let Some((a, b)) = person.years {
-            let _ = write!(text, ", {a}–{b}");
+        match person.years {
+            Some((a, b)) if a != b => {
+                let _ = write!(text, ", {a}–{b}");
+            }
+            Some((a, _)) => {
+                let _ = write!(text, ", {a}");
+            }
+            None => {}
         }
         if person.possible_child {
             text.push_str("; possibly under 18");
@@ -1725,7 +1824,7 @@ fn person_line(person: &Person) -> String {
     }
     text
 }
-/// The label as a whole word: "P-1" is not inside "P-12".
+/// The label as a whole word: "S001" is not inside "S0012".
 fn mentions(body: &str, label: &str) -> bool {
     !label.is_empty()
         && body.match_indices(label).any(|(at, _)| {
@@ -1751,19 +1850,12 @@ fn values_part(numbers: &Numbers, body: &str) -> String {
     fit("## Private values\n\n", lines, LEGEND_LIMIT).text
 }
 
-/// For tests: what still looks private in one part, a possible child's name
-/// or a bank account or card number. Kinds and line numbers only.
+/// For tests: what still looks like a bank account or card number in one
+/// part. Kinds and line numbers only.
 #[cfg(test)]
-fn check(
-    part: &str,
-    text: &str,
-    names: &Names,
-    numbers: &Numbers,
-    protect: &[&str],
-) -> Vec<String> {
-    let mut problems: Vec<String> = names.problems(text, protect);
-    problems.extend(numbers.problems(text));
-    problems
+fn check(part: &str, text: &str, numbers: &Numbers) -> Vec<String> {
+    numbers
+        .problems(text)
         .into_iter()
         .map(|p| format!("{part}, {p}"))
         .collect()
@@ -1772,6 +1864,166 @@ fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn people_albums_and_places_are_joined_only_on_the_same_day() {
+        let photo =
+            |day, kind, area, pictured: &[&'static str], albums: &[&'static str]| DayPhoto {
+                day,
+                kind,
+                area,
+                pictured: pictured.to_vec(),
+                albums: albums.to_vec(),
+            };
+        let home = Some("Lumiar, Lisboa, Portugal");
+        let mut photos = vec![
+            // New Year away with a friend, no position; a seaside album weeks later.
+            photo("2008-12-31", Kind::Unplaced, None, &["Jo Rivers"], &[]),
+            photo(
+                "2009-01-01",
+                Kind::Unplaced,
+                None,
+                &["Jo Rivers", "Ada Quill"],
+                &[],
+            ),
+            photo("2009-01-14", Kind::Unplaced, None, &[], &["Seaside"]),
+            // Friends on days with no position; home photos on other days.
+            photo("2010-03-08", Kind::Unplaced, None, &["Mia Lund"], &[]),
+            photo("2010-03-08", Kind::Local, home, &[], &[]),
+            photo("2010-03-17", Kind::Local, home, &[], &[]),
+            photo("2010-03-19", Kind::Trip, Some("Porto, Portugal"), &[], &[]),
+            photo("2010-03-19", Kind::Shared, None, &["Tobias Renn"], &[]),
+        ];
+        // A photographer's camera on one day.
+        photos.extend((0..30).map(|_| photo("2015-04-25", Kind::Local, home, &[], &[])));
+        let one_day = BTreeMap::from([(
+            "2015-04-25",
+            vec![life::OneDay {
+                device: "Pentax K-3",
+                photos: 30,
+                check: life::Check::Unchecked,
+            }],
+        )]);
+        let mut filter = Filter {
+            numbers: Numbers::default(),
+        };
+        let text = days_part(&photos, &one_day, &mut filter, 100_000).text;
+        let lines: Vec<&str> = text.lines().collect();
+        let line = |day: &str| {
+            *lines
+                .iter()
+                .find(|l| l.starts_with(&format!("- {day}")))
+                .unwrap()
+        };
+
+        assert!(text.starts_with("## Part 4. Day by day\n"), "{text}");
+        assert_eq!(
+            line("2009-01-14"),
+            "- 2009-01-14 · no position: 1 photo · album Seaside"
+        );
+        assert_eq!(
+            line("2009-01-01"),
+            "- 2009-01-01 · no position: 1 photo; pictured Ada Quill (1), Jo Rivers (1)"
+        );
+        assert_eq!(
+            line("2010-03-08"),
+            "- 2010-03-08 · not on a trip: 1 photo near Lumiar (1) in Lisboa, Portugal · no position: 1 photo; pictured Mia Lund (1)"
+        );
+        // Someone else's photo on a trip day stays theirs.
+        assert_eq!(
+            line("2010-03-19"),
+            "- 2010-03-19 · on a trip: 1 photo near Porto (1) in Portugal · shared in by others: 1 photo; pictured Tobias Renn (1)"
+        );
+        // The other days are counted together, with no one.
+        assert!(
+            text.contains("### 2010-03\n- 5 photos on 3 days\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "- 1 day more · not on a trip: 1 photo near Lumiar (1) in Lisboa, Portugal\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            line("2015-04-25").contains(
+                "camera Pentax K-3 (30 photos), the only day it was used; no other camera took a photo that day, and no one in its photos is in other photos within 3 days, so the date is unchecked and may be wrong"
+            ),
+            "{text}"
+        );
+        // Months newest first, days newest first within them.
+        let at = |s: &str| text.find(s).unwrap();
+        assert!(at("### 2015-04") < at("### 2010-03") && at("- 2010-03-19") < at("- 2010-03-08"));
+        assert!(at("- 2009-01-14") < at("- 2009-01-01"));
+    }
+
+    #[test]
+    fn the_header_lists_the_dates_set_aside_and_why() {
+        let asset = |id: &str, day: Option<&str>, warning: Option<&str>| {
+            let mut metadata = crate::model::Metadata::default();
+            metadata.warnings.extend(warning.map(str::to_owned));
+            let asset = Asset {
+                id: id.into(),
+                kind: "still".into(),
+                copies: vec![],
+                metadata,
+                capture_day: day.map(str::to_owned),
+                capture_utc: None,
+                date_conflict: false,
+                gps: None,
+                gps_conflict: false,
+                origin: "camera".into(),
+            };
+            (id.to_owned(), asset)
+        };
+        let default = "capture time 2002-12-31T22:00:00Z is shared by 3 photos on 1 January: a camera default, left undated";
+        let sources = BTreeMap::from([
+            asset("a", None, Some(default)),
+            asset("b", None, Some(default)),
+            asset("c", None, Some(default)),
+            asset("reset", Some("2009-01-01"), None),
+            asset("typed", Some("1998-01-01"), None),
+            asset("real", Some("2019-05-02"), None),
+        ]);
+        let set_aside = SetAside {
+            typed: BTreeSet::from(["typed".to_owned()]),
+            reset: BTreeSet::from(["reset".to_owned()]),
+        };
+        let note = set_aside.note(&sources);
+        assert!(
+            note.starts_with("- Dates set aside, as they are not when the photos were taken: 2003-01-01 (3 photos, a camera's default date); ")
+                && note.contains("2009-01-01 (1 photo, set by a camera whose clock had been reset)")
+                && note.contains("1998-01-01 (1 photo, typed in by hand or given on upload)")
+                && !note.contains("2019"),
+            "{note}"
+        );
+        let none = SetAside {
+            typed: BTreeSet::new(),
+            reset: BTreeSet::new(),
+        };
+        assert_eq!(none.note(&BTreeMap::new()), "");
+        // A box of prints each typed in with its own date: the most are listed.
+        let prints: BTreeMap<String, Asset> = (0..SET_ASIDE_DATES + 5)
+            .map(|n| {
+                let day = format!("19{:02}-{:02}-01", n / 12, n % 12 + 1);
+                asset(&format!("p{n}"), Some(&day), None)
+            })
+            .collect();
+        let typed = SetAside {
+            typed: prints.keys().cloned().collect(),
+            reset: BTreeSet::new(),
+        };
+        let note = typed.note(&prints);
+        assert_eq!(
+            note.matches("typed in by hand").count(),
+            SET_ASIDE_DATES,
+            "{note}"
+        );
+        assert!(
+            note.contains("; and 5 more dates with 5 photos. "),
+            "{note}"
+        );
+    }
 
     #[test]
     fn the_partners_trips_are_listed_as_theirs() {
@@ -1803,6 +2055,12 @@ mod tests {
         for (id, day) in [("h1", "2025-03-01"), ("h2", "2025-03-02")] {
             sources.insert(id.into(), asset(id, day, porto));
         }
+        // An old print scanned during the weekend, its date typed in by hand: not a day
+        // of the trip.
+        sources.insert("l9".into(), asset("l9", "2005-01-01", lisbon));
+        partner.insert("l9".into());
+        lisbon_trip.push("l9".into());
+        let typed = BTreeSet::from(["l9".to_owned()]);
         // Madrid: both cameras there, so the owner's own trip, not listed.
         for n in 0..5 {
             for (who, mine) in [("m", false), ("o", true)] {
@@ -1833,7 +2091,6 @@ mod tests {
             name: Some(label.into()),
             owner,
             researched: !owner,
-            from_documents: false,
             photos: 10,
             days: 10,
             years: Some((2020, 2025)),
@@ -1869,8 +2126,13 @@ mod tests {
             .iter()
             .map(|id| (id.as_str(), "Alfama, Lisbon, Portugal"))
             .collect();
+        let dates = Dates {
+            sources: &index.sources,
+            typed: &typed,
+        };
         let Part { text: part, kept } = partner_trips(
             &index,
+            dates,
             &pictured_in(&index, &people),
             &whose,
             &areas,
@@ -1903,12 +2165,11 @@ The owner's own camera: at home or the usual places on 2 days"
             label: if owner {
                 "Ada Quillfeather".into()
             } else {
-                format!("P-{n:03}")
+                format!("Brindle Oakes {n:04}")
             },
             name: None,
             owner,
             researched: false,
-            from_documents: false,
             photos: 40,
             days: 4000 - n,
             years: Some((2010, 2026)),
@@ -1916,10 +2177,12 @@ The owner's own camera: at home or the usual places on 2 days"
         };
         let mut list: Vec<Person> = (1..=3000).map(|n| person(n, false)).collect();
         list.push(person(0, true));
-        let body: String = (1..=3000)
-            .map(|n| format!("P-{n:03} and BANK-{n:03}. "))
-            .collect();
-        let part = people_part(&list, &body, "; usernames to try: adaquillfeather");
+        let body: String = (1..=3000).map(|n| format!("BANK-{n:03}. ")).collect();
+        let part = people_part(
+            &list,
+            "; usernames to try: adaquillfeather",
+            &BTreeMap::new(),
+        );
         assert!(part.len() <= PEOPLE_LIMIT, "{}", part.len());
         assert!(
             part.starts_with("## People\n\n- Ada Quillfeather: the owner"),
@@ -1941,7 +2204,7 @@ The owner's own camera: at home or the usual places on 2 days"
         }
         let values = values_part(&numbers, &body);
         assert!(values.len() <= LEGEND_LIMIT && values.contains("more left out for space"));
-        let room = header("Ada Quillfeather", "2026-12-16").len();
+        let room = header("Ada Quillfeather", "2026-12-16", "").len();
         assert!(room + PEOPLE_LIMIT + LEGEND_LIMIT <= FRONT_MATTER, "{room}");
     }
 
@@ -1973,13 +2236,10 @@ The owner's own camera: at home or the usual places on 2 days"
             away: false,
             general_area: Some("Porto, Portugal".into()),
             area: None,
-            exact: true,
             street: Some("Rua Nova".into()),
             inside: vec![],
             very_near: vec!["Edifício Aurora".into()],
             nearby: vec![],
-            child_school: false,
-            school_names: vec![],
             clues: vec![],
             matched: None,
             local: None,
@@ -1987,6 +2247,28 @@ The owner's own camera: at home or the usual places on 2 days"
             owner_pictured: true,
             point,
         }
+    }
+
+    #[test]
+    fn a_home_near_an_earlier_one_says_how_far_it_is() {
+        use places::SpotKind::Home;
+        let first = spot("S001", Home, 9, Some([38.76, -9.16]));
+        let later = |id, lat: f64| spot(id, Home, 9, Some([38.76 + lat, -9.16]));
+        let (far_street, same, across_town) = (
+            later("S002", 0.003),
+            later("S003", 0.0003),
+            later("S004", 0.05),
+        );
+        assert_eq!(
+            life::nearest_earlier(&far_street, &[&first]).as_deref(),
+            Some("; 330 m from S001, not the same building")
+        );
+        assert_eq!(
+            life::nearest_earlier(&same, &[&first, &far_street]).as_deref(),
+            Some("; within 100 m of S001, perhaps the same building")
+        );
+        assert_eq!(life::nearest_earlier(&across_town, &[&first]), None);
+        assert_eq!(life::nearest_earlier(&first, &[]), None);
     }
 
     fn empty_index() -> EvidenceIndex {
@@ -2027,7 +2309,8 @@ The owner's own camera: at home or the usual places on 2 days"
         finding
     }
 
-    fn people(list: &[(&str, &str, bool)]) -> People {
+    /// People by id, label and whether they are the owner; `left_out` are not listed.
+    fn people(list: &[(&str, &str, bool)], left_out: &[&str]) -> People {
         let list = list
             .iter()
             .map(|&(id, label, owner)| Person {
@@ -2036,19 +2319,25 @@ The owner's own camera: at home or the usual places on 2 days"
                 name: None,
                 owner,
                 researched: false,
-                from_documents: false,
                 photos: 1,
                 days: 1,
                 years: None,
                 possible_child: false,
             })
             .collect();
-        People::new(list, Names::new(&[]))
+        let mut people = People::new(list);
+        for id in left_out {
+            people.leave_out(id);
+        }
+        people
     }
 
     #[test]
     fn a_label_inside_a_longer_label_is_not_taken_as_named() {
-        let people = people(&[("p1", "Ada Quillfeather", true), ("p2", "P-10", false)]);
+        let people = people(
+            &[("p1", "Ada Quillfeather", true), ("p2", "Jo Rivers", false)],
+            &[],
+        );
         let dossier = empty_dossier();
         let places = BTreeMap::new();
         let labels = Labels {
@@ -2057,17 +2346,15 @@ The owner's own camera: at home or the usual places on 2 days"
             places: &places,
         };
         let mut filter = Filter {
-            names: &people.names,
             numbers: Numbers::default(),
-            school_names: vec![],
         };
-        // The heading names P-100, not P-10.
-        let finding = parent_finding("f1", "Possible parent of P-100", "p2");
+        // The heading names Jo Riverston, not Jo Rivers.
+        let finding = parent_finding("f1", "Possible parent of Jo Riverston", "p2");
         let ids = BTreeMap::from([("f1", "F-01".to_owned())]);
         let (part, written) = evidence(&empty_index(), &[&finding], &ids, &labels, &mut filter);
         assert!(
-            part.text.contains("- About Ada Quillfeather; P-10 · ")
-                && part.text.contains("- Guess: parent of P-10 ("),
+            part.text.contains("- About Ada Quillfeather; Jo Rivers · ")
+                && part.text.contains("- Guess: parent of Jo Rivers ("),
             "{}",
             part.text
         );
@@ -2076,7 +2363,10 @@ The owner's own camera: at home or the usual places on 2 days"
 
     #[test]
     fn places_cite_only_findings_the_evidence_part_wrote() {
-        let people = people(&[("p1", "Ada Quillfeather", true), ("p2", "P-01", false)]);
+        let people = people(
+            &[("p1", "Ada Quillfeather", true), ("p2", "Jo Rivers", false)],
+            &["p3"],
+        );
         let dossier = empty_dossier();
         let places = BTreeMap::new();
         let labels = Labels {
@@ -2085,13 +2375,11 @@ The owner's own camera: at home or the usual places on 2 days"
             places: &places,
         };
         let mut filter = Filter {
-            names: &people.names,
             numbers: Numbers::default(),
-            school_names: vec![vec!["lumiar".into()]],
         };
-        // The second names a possible child's school, so Part 2 leaves it out whole.
+        // The second guesses someone without a name, so Part 2 leaves it out whole.
         let kept = parent_finding("f1", "Possible parent", "p2");
-        let dropped = parent_finding("f2", "Possible parent, met at Lumiar", "p2");
+        let dropped = parent_finding("f2", "Possible parent", "p3");
         let findings = [&kept, &dropped];
         let ids = BTreeMap::from([("f1", "F-01".to_owned()), ("f2", "F-02".to_owned())]);
         let (part, written) = evidence(&empty_index(), &findings, &ids, &labels, &mut filter);
@@ -2144,9 +2432,9 @@ The owner's own camera: at home or the usual places on 2 days"
 
     #[test]
     fn labels_are_found_as_whole_words() {
-        assert!(mentions("with P-1 and P-12.", "P-1"));
-        assert!(!mentions("with P-12.", "P-1"));
-        assert!(mentions("P-03", "P-03"));
+        assert!(mentions("with S001 and S0012.", "S001"));
+        assert!(!mentions("with S0012.", "S001"));
+        assert!(mentions("BANK-03", "BANK-03"));
     }
 
     #[test]
@@ -2182,7 +2470,6 @@ The owner's own camera: at home or the usual places on 2 days"
             name: name.map(str::to_owned),
             owner: false,
             researched: false,
-            from_documents: false,
             photos: 2,
             days: 2,
             years: Some((2021, 2022)),
@@ -2192,36 +2479,29 @@ The owner's own camera: at home or the usual places on 2 days"
         owner.owner = true;
         let mut full = person("Maelis Quorndon", Some("Maelis Quorndon"));
         full.researched = true;
-        let mut document = person("Odile Varga", Some("Odile Varga"));
-        document.from_documents = true;
-        let mut child = person("P-02", Some("Mia Ferreira"));
+        // A possible child is named, and researched only lightly.
+        let mut child = person("Mia Ferreira", Some("Mia Ferreira"));
         child.possible_child = true;
-        let list = [
-            owner,
-            full,
-            person("Tobias", Some("Tobias")),
-            document,
-            person("P-01", None),
-            child,
-        ];
-        let body = "Tobias, Odile Varga, P-01 and P-02";
-        let part = people_part(&list, body, "; usernames to try: adaquillfeather");
+        child.researched = true;
+        let list = [owner, full, person("Tobias", Some("Tobias")), child];
+        let part = people_part(
+            &list,
+            "; usernames to try: adaquillfeather",
+            &BTreeMap::new(),
+        );
         assert_eq!(
             part,
             "## People\n\n\
 - Ada Quillfeather: the owner; in 2 photos on 2 days, 2021–2022; usernames to try: adaquillfeather\n\
-- Maelis Quorndon: named by the owner; researched lightly; in 2 photos on 2 days, 2021–2022\n\
+- Maelis Quorndon: named by the owner; may be researched; in 2 photos on 2 days, 2021–2022\n\
 - Tobias: named by the owner; no web research; in 2 photos on 2 days, 2021–2022\n\
-- Odile Varga: a name read from documents; no web research; in 2 photos on 2 days, 2021–2022\n\
-- P-01: not named; no web research; in 2 photos on 2 days, 2021–2022\n\
-- P-02: named by the owner (name kept on the Mac); no web research; in 2 photos on 2 days, 2021–2022; possibly under 18\n\n"
+- Mia Ferreira: named by the owner; researched lightly; in 2 photos on 2 days, 2021–2022; possibly under 18\n\n"
         );
     }
 }
 
 #[cfg(test)]
 mod random_text {
-    use super::names::{NamedPerson, Names};
     use super::numbers::Numbers;
 
     /// Messy text from pieces that have tripped the filters: punctuation runs,
@@ -2359,37 +2639,7 @@ mod random_text {
     }
 
     #[test]
-    fn every_filtered_text_passes_the_leak_scan() {
-        let names = Names::new(&[
-            NamedPerson {
-                names: vec!["Ilsa Ferreira".into()],
-                label: None,
-            },
-            NamedPerson {
-                names: vec!["Rina Ferreira".into()],
-                label: Some("P-03".into()),
-            },
-            NamedPerson {
-                names: vec!["김민수".into(), "نوريد قاسل".into()],
-                label: Some("P-04".into()),
-            },
-            NamedPerson {
-                names: vec!["Mia Lindqvist".into(), "लक्ष्मी राव".into()],
-                label: Some("P-06".into()),
-            },
-            NamedPerson {
-                names: vec!["Tobias Kane".into()],
-                label: Some("P-05".into()),
-            },
-            NamedPerson {
-                names: vec!["Sam".into(), "May".into(), "Jordan Lee".into()],
-                label: Some("P-04".into()),
-            },
-            NamedPerson {
-                names: vec!["मीरा जोशी".into(), "山田太郎".into()],
-                label: Some("P-05".into()),
-            },
-        ]);
+    fn every_filtered_text_passes_the_number_scan() {
         // More rounds or another seed on request: PACK_RANDOM_ROUNDS, PACK_RANDOM_SEED.
         let number = |name: &str, default: u64| {
             std::env::var(name)
@@ -2402,60 +2652,31 @@ mod random_text {
             let text = messy(&mut seed, 1 + round % 40);
             let mut numbers = Numbers::default();
             numbers.add_known(super::numbers::Kind::Bank, "0012 3456 7890", "test");
-            let out = super::filter_text(&mut numbers, &names, &text, &[]);
-            let problems = super::check("random", &out, &names, &numbers, &[]);
+            let out = numbers.filter(&text);
+            let problems = super::check("random", &out, &numbers);
             assert!(problems.is_empty(), "{text:?} became {out:?}: {problems:?}");
         }
     }
 }
 
-/// The cases an independent review found getting past the filters, kept as
-/// checks, with what the filters now leave as written. Every name and value
-/// is made up; hidden names stand for possible children.
+/// The cases an independent review found getting past the number filter,
+/// kept as checks, with what it leaves as written. Every name and value is
+/// made up.
 #[cfg(test)]
 mod leak_cases {
-    use super::names::{NamedPerson, Names};
     use super::numbers::{Kind, Numbers};
-
-    fn names() -> Names {
-        let person = |name: &str, label: Option<&str>| NamedPerson {
-            names: vec![name.into()],
-            label: label.map(str::to_owned),
-        };
-        Names::new(&[
-            person("Orla Pennyworth", None),
-            person("Mia Ferreira", None),
-            person("Rina D'Souza", Some("P-03")),
-            person("Agnès Duval", Some("P-04")),
-            person("Nguyễn Thị Hương", Some("P-05")),
-            person("Aslı Yılmaz", Some("P-06")),
-            person("Lena Strauß", Some("P-07")),
-            person("Ștefan Popescu", Some("P-08")),
-            person("김민수", Some("P-09")),
-            person("نوريد قاسل", Some("P-10")),
-            person("Renée Okafor", Some("P-11")),
-            person("Đorđe Marković", Some("P-13")),
-            person("Tobias Kane", Some("P-14")),
-            person("王小明", Some("P-15")),
-            person("山田太郎", Some("P-16")),
-            person("Siobhan O'Brien", Some("P-17")),
-            person("लक्ष्मी राव", Some("P-18")),
-            person("Mira Lindqvist", Some("P-19")),
-        ])
-    }
 
     /// Filters `text`; nothing in `gone` may remain, and the leak scan finds nothing.
     fn hidden(text: &str, gone: &[&str]) -> String {
-        let names = names();
         let mut numbers = Numbers::default();
-        let out = super::filter_text(&mut numbers, &names, text, &[]);
+        let out = numbers.filter(text);
         for g in gone {
             assert!(
                 !out.contains(g),
                 "{g:?} survived in {out:?} (from {text:?})"
             );
         }
-        let problems = super::check("case", &out, &names, &numbers, &[]);
+        let problems = super::check("case", &out, &numbers);
         assert!(problems.is_empty(), "{text:?} became {out:?}: {problems:?}");
         if std::env::var_os("SHOW_CASES").is_some() {
             println!("{text:?}\n  -> {out:?}");
@@ -2464,7 +2685,7 @@ mod leak_cases {
     }
     /// Sent as written, apart from one spelling for look-alike characters.
     fn kept(text: &str) {
-        let out = super::filter_text(&mut Numbers::default(), &names(), text, &[]);
+        let out = Numbers::default().filter(text);
         assert_eq!(out, super::numbers::prepare(text), "{text:?}");
     }
 
@@ -2492,7 +2713,7 @@ mod leak_cases {
             ("NIB 0035 0000 1234 5678 9012 3", &["1234"]),
             ("Acc 12345678 at the bank", &["12345678"]),
             ("Card ending 4242", &["4242"]),
-            ("Mia4111 1111 1111 1111", &["1111", "Mia4"]),
+            ("Mia4111 1111 1111 1111", &["1111"]),
         ] {
             hidden(text, gone);
         }
@@ -2540,44 +2761,18 @@ mod leak_cases {
     }
 
     #[test]
-    fn names_in_every_form() {
-        for (text, gone) in [
-            ("Rinas birthday", &["Rina"][..]),
-            ("Rinaben came over", &["Rina"]),
-            ("Dinner at the DSouzas", &["Souza"]),
-            ("#HappyBirthdayRina", &["Rina"]),
-            ("#happybirthdayrina", &["rina"]),
-            ("RinaDSouza", &["Rina"]),
-            ("Rina19", &["Rina"]),
-            ("Ri\u{200B}na D'Souza", &["Ri", "Souza"]),
-            ("Ri\u{AD}na", &["Ri"]),
-            ("Rіna D'Souza", &["Rіna"]),
-            ("Agne\u{300}s", &["Agne"]),
-            ("Rene\u{301}e", &["Rene"]),
-            ("Nguyen Thi Huong", &["Huong", "Nguyen"]),
-            ("Huong", &["Huong"]),
-            ("Asli Yilmaz", &["Asli", "Yilmaz"]),
-            ("Lena Strauss", &["Lena", "Strauss"]),
-            ("Stefan Popescu", &["Stefan"]),
-            ("Djordje Markovic", &["Djordje"]),
-            ("Dorde Markovic", &["Dorde"]),
-            ("김민수님 생일", &["김민수"]),
-            ("민수랑 같이", &["민수"]),
-            ("ونوريد", &["نوريد"]),
-            ("لنوريد", &["نوريد"]),
-            ("Rina Dsouza", &["Rina", "souza"]),
-            ("dsouza family", &["dsouza"]),
-            ("小明的生日", &["小明"]),
-            ("太郎くんの誕生日", &["太郎"]),
-            ("Obrien wedding", &["Obrien"]),
-            ("लक्ष्मी का जन्मदिन", &["लक", "ष्मी"]),
-            ("@miralindqvist", &["mira", "lindqvist"]),
-            ("miralindqvist2015", &["mira"]),
-            ("#happybirthdaymira", &["mira"]),
+    fn names_go_as_written_in_every_form() {
+        // Every name the owner gave, a possible child's included, is sent.
+        for text in [
+            "Rinas birthday, #HappyBirthdayRina and RinaDSouza",
+            "Nguyễn Thị Hương with Aslı Yılmaz and Lena Strauß",
+            "김민수님 생일",
+            "太郎くんの誕生日",
+            "@miralindqvist at miralindqvist2015",
+            "Orla Pennyworth met Jo Rivers and Mia Ferreira",
         ] {
-            hidden(text, gone);
+            kept(text);
         }
-        kept("Orla Pennyworth met Jo Rivers and Mia Ferreira");
     }
 
     #[test]
@@ -2592,41 +2787,17 @@ mod leak_cases {
     }
 
     #[test]
-    fn a_name_joined_to_a_number_is_filtered_before_the_number_is_judged() {
-        let names = Names::new(&[NamedPerson {
-            names: vec!["Mia Ferreira".into()],
-            label: Some("P-03".into()),
-        }]);
-        let mut numbers = Numbers::default();
-        let out = super::filter_text(&mut numbers, &names, "Card of Mia4111 1111 1111 1111", &[]);
-        assert_eq!(out, "Card of P-03 CARD-01");
-        assert!(super::check("case", &out, &names, &numbers, &[]).is_empty());
-    }
-
-    #[test]
-    fn a_childs_school_is_hidden_everywhere_and_other_schools_stay() {
-        let names = names();
+    fn schools_are_sent_as_written() {
         let mut filter = super::Filter {
-            names: &names,
             numbers: Numbers::default(),
-            school_names: vec![vec!["mary".into()]],
         };
         for line in [
             "Report card from St Mary's Primary School",
             "St Mary's sports day, so proud",
-        ] {
-            assert!(filter.photo(&[line]).is_empty(), "{line:?}");
-            assert!(filter.clean(line, &[]).is_none(), "{line:?}");
-        }
-        // The owner's own school, or a reunion, is not a child's: the photo
-        // text and place parts drop school text only where a child is pictured.
-        for line in [
-            "Class of 2004 reunion, Lakeside High School",
             "桜小学校 同窓会",
         ] {
             assert_eq!(filter.photo(&[line]), [line]);
-            assert_eq!(filter.clean(line, &[]).as_deref(), Some(line));
+            assert_eq!(filter.clean(line), line);
         }
-        assert_eq!(filter.photo(&["Lunch with Ankita"]), ["Lunch with Ankita"]);
     }
 }

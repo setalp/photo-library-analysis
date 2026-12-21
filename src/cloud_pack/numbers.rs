@@ -95,8 +95,9 @@ pub(crate) const CARD_WORDS: &[&str] = &[
 /// to the next one, as a form's label sits above or beside its value.
 const BOUNDARY: &[char] = &['\n', '|', ';'];
 /// Signs before an amount, which is never an account number.
-const CURRENCY: &[char] = &[
-    '$', '€', '£', '¥', '₹', '₩', '₽', '₺', '₫', '₱', '₦', '₴', '₪', '¢', '₣', '₨',
+pub(crate) const CURRENCY: &[char] = &[
+    '$', '€', '£', '¥', '₹', '₩', '₽', '₺', '₫', '₱', '₦', '₴', '₪', '¢', '₣', '₨', '￥', '＄',
+    '￡', '৳', '₸', '₾', '₭', '₮',
 ];
 
 #[derive(Default)]

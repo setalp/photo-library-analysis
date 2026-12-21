@@ -76,6 +76,7 @@ func expectThrows<E: Error & Equatable>(
         try await deletesAreRetried()
         try await chainDeletedNewestFirst()
         try await keptForTheNextJob()
+        try await slotsReusedForTheSameRequestOnly()
         try await unreadableList()
         try await stoppedBeforeSending()
         try await anotherKeysJobs()
@@ -165,6 +166,35 @@ func expectThrows<E: Error & Equatable>(
             .building, spot: "S002", keep: true, body: body, run: s.run, key: key)
         let failed = s.list.current(run: s.run, kind: .building, spot: "S002")!
         precondition(other == nil && failed.keep == nil && failed.deletedAtGoogle)
+    }
+
+    /// A slot's saved answer is reused only for the same request, whatever order its fields
+    /// were written in. Another request in the slot, once the pack is made again in another
+    /// order, is sent as new: it was never asked, so the owner is not asked either.
+    static func slotsReusedForTheSameRequestOnly() async throws {
+        let s = Setup()
+        defer { s.cleanUp() }
+        s.google.polls = [.status("completed", text: "An answer.")]
+        let model = GeminiClient.model
+        let one = Data(#"{"model":"\#(model)","input":"Research R01: one person"}"#.utf8)
+        let same = Data(#"{"input":"Research R01: one person","model":"\#(model)"}"#.utf8)
+        let other = Data(#"{"model":"\#(model)","input":"Research R01: another person"}"#.utf8)
+        let runner = s.runner()
+        let first = try await runner.run(.research, spot: "R01", body: one, run: s.run, key: key)
+        let again = try await runner.run(.research, spot: "R01", body: same, run: s.run, key: key)
+        precondition(again.job.ref == first.job.ref && s.google.count("POST", "/interactions") == 1)
+        let next = try await runner.run(.research, spot: "R01", body: other, run: s.run, key: key)
+        precondition(next.job.ref != first.job.ref && s.google.count("POST", "/interactions") == 2)
+        precondition(s.list.all().first { $0.ref == first.job.ref }?.replaced == true)
+        // A failed request is sent again only with the owner's yes; another one needs none.
+        s.google.polls = [.status("failed")]
+        _ = try? await runner.run(.research, spot: "R02", body: one, run: s.run, key: key)
+        s.google.polls = [.status("completed", text: "An answer.")]
+        await expectThrows(CloudJobProblem.lastTryEnded("failed"), "The same request") {
+            _ = try await runner.run(.research, spot: "R02", body: same, run: s.run, key: key)
+        }
+        _ = try await runner.run(.research, spot: "R02", body: other, run: s.run, key: key)
+        precondition(s.google.count("POST", "/interactions") == 4)
     }
 
     static func finishedJob() async throws {

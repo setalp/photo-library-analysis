@@ -1,6 +1,6 @@
 import Foundation
 
-// Step 3: the three checks on Gemini's replies catch planted problems. Made-up text only.
+// Step 3: the checks on Gemini's replies catch planted problems. Made-up text only.
 
 let pack = """
     # Evidence pack about Corvane Vantoskey
@@ -18,11 +18,11 @@ let pack = """
     - Clues from photos taken here:
       - sign: CAFÉ AZUL desde 1951
     ### S002 · Trip stop
-    - Where: exact place kept on the Mac; near Lyon
+    - Where: near Lyon
     - Clues from photos taken here:
       - receipt: Boulangerie Rive, 2 croissants
     ### S003 · Place
-    - Where: exact place kept on the Mac; near Porto
+    - Where: near Porto
 
     Card CARD-01, finding F-02.
 
@@ -33,16 +33,6 @@ let pack = """
     - 2022-01-09 · S002 · caption: Bar Lua menu
     """
 
-/// P-03 is a possible child named Zebulon Quorndon; the owner and P-04 are not children.
-let legend = CloudLegend(
-    values: [:],
-    people: [
-        .init(label: "Corvane Vantoskey", name: "Corvane Vantoskey", owner: true, possibleChild: false),
-        .init(label: "P-03", name: "Zebulon Quorndon", owner: false, possibleChild: true),
-        .init(label: "P-04", name: nil, owner: false, possibleChild: false),
-    ],
-    unclear: "P-00", spots: [])
-
 func statement(_ text: String, topic: String = "habit", people: [String] = [])
     -> CloudChecks.Statement
 {
@@ -52,9 +42,8 @@ func statement(_ text: String, topic: String = "habit", people: [String] = [])
 @main struct CheckCloudChecks {
     static func main() async throws {
         labels()
-        clues()
         statements()
-        hiddenNames()
+        legendExplains()
         print("cloud checks: all checks passed")
     }
 
@@ -70,51 +59,6 @@ func statement(_ text: String, topic: String = "habit", people: [String] = [])
         precondition(
             CloudChecks.labels(in: "P-100, S1000, CARD-120, ID-01, PHONE-01, EMAIL-02")
                 == ["P-100", "S1000", "CARD-120"])
-    }
-
-    static func clues() {
-        let report = """
-            # Places
-            Some prose about S001.
-
-            # Spot names
-            S001 | confirmed | Café Azul | none | "café azul desde 1951"
-            - S002 | confirmed | Boulangerie Rive | none | Boulangerie Rive
-            S003 | confirmed | Café Azul | none | CAFÉ AZUL
-            **S004** | confirmed | Torre | none | none
-            S005 | confirmed | Bar Lua | none | Bar Lua menu
-            S006 | likely | Café Sol | Café Azul | none
-            | S007 | confirmed | Bar Lua | none | Bar Lua menu |
-            1. S008 | confirmed | Bar Lua | none | Bar Lua menu
-            S009 | known | Tasca Lume | none | Tasca Lume
-            S003 | Known | Bar Lua | none | Bar Lua menu
-            S010 | unknown | none | none | none
-            S011 | confirmed | Torre | none | a sign seen nowhere
-            """
-        let answers = CloudChecks.spotAnswers(report)
-        precondition(answers.count == 11 && answers["S006"]?.runnerUp == "Café Azul")
-        precondition(answers["S007"]?.clue == "Bar Lua menu", "A table row")
-        precondition(answers["S008"]?.status == "confirmed", "A numbered line")
-        // The window finds the spot in each block the same way.
-        for block in DossierText.blocks(report) where block.text.contains("Bar Lua menu") {
-            precondition(CloudChecks.spotLine(block.text) != nil, "\(block)")
-        }
-        let problems = CloudChecks.clueProblems(report: report, pack: pack)
-        // S003's last line wins: "known" is checked like "confirmed", and screen text is
-        // not one of its clues. S009 quotes another spot's photo text.
-        precondition(
-            problems == [
-                .fromAnotherSpot("S003"), .noClue("S004"), .fromAnotherSpot("S005"),
-                .fromAnotherSpot("S007"), .fromAnotherSpot("S008"), .fromAnotherSpot("S009"),
-                .notInPack("S011"),
-            ],
-            "\(problems)")
-        // A spot's own photo text in Part 5 is one of its clues.
-        let own = "S003 | confirmed | Tasca Lume | none | dinner at tasca lume"
-        precondition(CloudChecks.clueProblems(report: own, pack: pack).isEmpty)
-        precondition(
-            CloudChecks.section(of: "S002", in: pack).contains("Bar Lua menu")
-                && !CloudChecks.section(of: "S003", in: pack).contains("Bar Lua menu"))
     }
 
     static func statements() {
@@ -179,26 +123,29 @@ func statement(_ text: String, topic: String = "habit", people: [String] = [])
             "One named person and one label, not the owner: \(problems)")
     }
 
-    /// Only possible children's names, from the legend: a family name that was also sent
-    /// with an adult's name is marked, and the owner and people sent unnamed are no hits.
-    static func hiddenNames() {
-        let text = """
-            A summary about Corvane Vantoskey.
-            You met Zebulon there, and zebulon's sister; Zebulonia is a town.
-            Nothing.
-            The Quorndon family moved.
-            ZÉBULON wrote back.
-            """
-        let hits = CloudChecks.hiddenNames(in: text, legend: legend, sent: pack)
-        precondition(
-            hits == [
-                .init(line: 2, who: "P-03", word: "Zebulon", alsoNamed: false),
-                .init(line: 4, who: "P-03", word: "Quorndon", alsoNamed: true),
-                .init(line: 5, who: "P-03", word: "ZÉBULON", alsoNamed: false),
-            ], "\(hits)")
-        let none = CloudLegend(
-            values: [:], people: legend.people.filter { !$0.possibleChild }, unclear: "P-00",
-            spots: [])
-        precondition(CloudChecks.hiddenNames(in: text, legend: none, sent: pack).isEmpty)
+    /// A label's meaning, for the Who's who and the quiz: people are only labels in packs
+    /// made by earlier versions, whose legends still read.
+    static func legendExplains() {
+        let saved = Data(
+            #"""
+            {"version": "cloud-pack-v1", "unclear": "P-00",
+             "values": {"CARD-01": {"value": "4111 1111 1111 1111", "description": "a card"}},
+             "people": [
+               {"label": "Corvane Vantoskey", "name": "Corvane Vantoskey", "owner": true,
+                "possible_child": false},
+               {"label": "P-03", "name": "Zebulon Quorndon", "owner": false, "possible_child": true},
+               {"label": "P-04", "name": null, "owner": false, "possible_child": false}],
+             "spots": [{"id": "S001", "kind": "place", "exact": false, "child_school": false,
+                        "town": "Porto", "local": "Café Azul"}]}
+            """#.utf8)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let old = try! decoder.decode(CloudLegend.self, from: saved)
+        precondition(old.explain("P-03") == "Zebulon Quorndon" && old.explain("P-04") == "someone")
+        precondition(old.ownerNames == ["Corvane Vantoskey", "Corvane Vantoskey"])
+        precondition(old.explain("CARD-01") == "4111 1111 1111 1111 (a card)")
+        precondition(old.explain("S001") == "Café Azul, near Porto")
+        precondition(old.fill("CARD-01 at S001") == "4111 1111 1111 1111 at Café Azul")
+        precondition(old.explain("P-00") == nil && old.explain("S009") == nil)
     }
 }

@@ -1,12 +1,12 @@
 import Foundation
 
-/// Checks on what Gemini sent back: possible children's names, quoted place clues, labels,
-/// and the statement rules. Each returns problems for the app to show or to ask about again.
+/// Checks on what Gemini sent back: labels and the statement rules. Each returns problems for the app to show or to ask about again.
 enum CloudChecks {
     // MARK: Labels
 
-    /// The engine's labels: possible children and people sent unnamed (P-07), bank and card
-    /// numbers, findings, and spots. Numbers run past 99 and 999 when there are more.
+    /// The engine's labels: bank and card numbers, findings, and spots, and the people labels
+    /// (P-07) of packs made by earlier versions, so their saved dossiers still read. Numbers
+    /// run past 99 and 999 when there are more.
     static let label = try! NSRegularExpression(
         pattern: #"\b(?:P-\d{2,}|(?:BANK|CARD|F)-\d{2,}|S\d{3,})\b"#)
     private static let looseLabel = try! NSRegularExpression(pattern: #"\b[Pp] ?-? ?\d{1,4}\b"#)
@@ -29,96 +29,6 @@ enum CloudChecks {
         return (seen.subtracting(sent).sorted(), altered.sorted())
     }
 
-    // MARK: Places
-
-    struct SpotAnswer: Equatable {
-        var status: String
-        var name: String
-        var runnerUp: String
-        var clue: String
-    }
-    enum ClueProblem: Equatable {
-        /// Called confirmed with no quoted clue.
-        case noClue(String)
-        /// The quoted clue is nowhere in the pack.
-        case notInPack(String)
-        /// The quoted clue belongs to another spot, such as a receipt from elsewhere.
-        case fromAnotherSpot(String)
-    }
-
-    /// The dossier's "Spot names" lines: `S000 | status | name | runner-up | clue`.
-    static func spotAnswers(_ report: String) -> [String: SpotAnswer] {
-        var answers: [String: SpotAnswer] = [:]
-        for line in report.split(separator: "\n", omittingEmptySubsequences: false) {
-            guard let (spot, fields) = spotLine(String(line)) else { continue }
-            let rest = fields + Array(repeating: "", count: 4)
-            answers[spot] = SpotAnswer(
-                status: rest[0], name: rest[1], runnerUp: rest[2], clue: rest[3])
-        }
-        return answers
-    }
-
-    /// The spot a "Spot names" line is about and the fields after it, however Gemini wrote
-    /// the line: plain, as a bullet, numbered, or as a table row.
-    static func spotLine(_ line: String) -> (spot: String, fields: [String])? {
-        var text = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t*-+•`>"))
-        if let number = text.range(of: #"^\d{1,3}[.)]\s+"#, options: .regularExpression) {
-            text.removeSubrange(number)
-        }
-        text = text.trimmingCharacters(in: CharacterSet(charactersIn: " |"))
-        let parts = text.split(separator: "|", omittingEmptySubsequences: false).map {
-            $0.trimmingCharacters(in: CharacterSet(charactersIn: " *`"))
-        }
-        guard parts.count >= 3, parts[0].count >= 4, parts[0].first == "S",
-            parts[0].dropFirst().allSatisfy(\.isNumber)
-        else { return nil }
-        return (parts[0], Array(parts.dropFirst()))
-    }
-
-    /// A place may be called confirmed (or known) only by quoting words from that spot's own
-    /// clues.
-    static func clueProblems(report: String, pack: String) -> [ClueProblem] {
-        let whole = plain(pack)
-        return spotAnswers(report).sorted { $0.key < $1.key }.compactMap { spot, answer in
-            let status = answer.status.lowercased()
-            guard status.hasPrefix("confirm") || status.hasPrefix("known") else { return nil }
-            let clue = plain(answer.clue)
-            if clue.isEmpty || clue == "none" { return .noClue(spot) }
-            if plain(section(of: spot, in: pack)).contains(clue) { return nil }
-            return whole.contains(clue) ? .fromAnotherSpot(spot) : .notInPack(spot)
-        }
-    }
-
-    /// A spot's own lines in the pack: its Part 3 block, from its heading to the next
-    /// heading, and the Part 5 photo text tagged with it ("- 2021-05-03 · S001 · caption:
-    /// …"), except text on a screen, which says nothing about where a photo was taken.
-    static func section(of spot: String, in pack: String) -> String {
-        var own: [Substring] = []
-        if let start = pack.range(of: "### \(spot) ·") {
-            let rest = pack[start.upperBound...]
-            own.append(rest[..<(rest.range(of: "\n#")?.lowerBound ?? rest.endIndex)])
-        }
-        if let part = pack.range(of: "\n## Part 5.") {
-            let rest = pack[part.upperBound...]
-            let lines = rest[..<(rest.range(of: "\n## ")?.lowerBound ?? rest.endIndex)]
-            for line in lines.split(separator: "\n") where line.hasPrefix("- ") {
-                guard let tag = line.range(of: " · \(spot) · "),
-                    let colon = line[tag.upperBound...].range(of: ": "),
-                    !line[tag.upperBound..<colon.lowerBound].contains("screen")
-                else { continue }
-                own.append(line[colon.upperBound...])
-            }
-        }
-        return own.joined(separator: "\n")
-    }
-
-    /// Lower case, quotes dropped, spaces collapsed: a quote may differ in those.
-    private static func plain(_ text: String) -> String {
-        text.lowercased()
-            .filter { !"\"'“”‘’«»".contains($0) }
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-    }
-
     // MARK: Statements
 
     struct Statement: Codable, Equatable, Sendable {
@@ -134,7 +44,7 @@ enum CloudChecks {
     /// Asked for in the first request: a few spare, so that the ones the rules drop rarely
     /// need a second request, which costs as much as the first.
     static let asked = 110
-    static let topicLimits = ["identity_money": 8, "travel": 12]
+    static let topicLimits = ["money": 12, "identity": 6, "travel": 12]
     static let perPerson = 3
 
     /// The rules from the plan, one line per problem: "n: reason" for a statement's own,
@@ -249,63 +159,6 @@ enum CloudChecks {
     private static func words(_ text: String) -> Set<String> {
         let plain = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         return Set(plain.filter { $0.count > 2 }).union(labels(in: text))
-    }
-
-    // MARK: Children's names
-
-    struct HiddenName: Codable, Equatable, Sendable {
-        var line: Int
-        /// The possible child's label, such as P-03.
-        var who: String
-        /// The word as written. Shown to the owner only; never logged.
-        var word: String
-        /// Also in what was sent, such as a family name the owner shares: Gemini had it
-        /// anyway.
-        var alsoNamed: Bool
-
-        enum CodingKeys: String, CodingKey {
-            case line, who, word
-            case alsoNamed = "also_named"
-        }
-    }
-
-    /// Possible children's names in text that came back, line by line: each word of the
-    /// name the legend holds for a possible child, whole, with case and accents ignored. Only their
-    /// labels were sent, so such a word came from Gemini's research unless it was also sent.
-    static func hiddenNames(in text: String, legend: CloudLegend, sent: String) -> [HiddenName] {
-        let children = legend.people.filter { $0.possibleChild && !$0.owner }.map {
-            (label: $0.label, words: Set(nameWords($0.name ?? "").map(fold)))
-        }
-        guard children.contains(where: { !$0.words.isEmpty }) else { return [] }
-        let sentWords = Set(nameWords(sent).map(fold))
-        var hits: [HiddenName] = []
-        for (index, line) in text.components(separatedBy: "\n").enumerated() {
-            let written = nameWords(line)
-            for child in children {
-                var seen = Set<String>()
-                for word in written {
-                    let folded = fold(word)
-                    guard child.words.contains(folded), seen.insert(folded).inserted else {
-                        continue
-                    }
-                    hits.append(
-                        HiddenName(
-                            line: index + 1, who: child.label, word: String(word),
-                            alsoNamed: sentWords.contains(folded)))
-                }
-            }
-        }
-        return hits
-    }
-
-    /// A word as it is compared: case and accents ignored, so "Mía" matches "MIA".
-    private static func fold(_ word: Substring) -> String {
-        word.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-    }
-
-    /// Words as names are written: runs of letters and digits, two or more long.
-    private static func nameWords(_ text: String) -> [Substring] {
-        text.split { !$0.isLetter && !$0.isNumber }.filter { $0.count >= 2 }
     }
 
     private static func matches(_ pattern: NSRegularExpression, _ text: String) -> [String] {

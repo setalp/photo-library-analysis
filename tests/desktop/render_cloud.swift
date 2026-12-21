@@ -43,7 +43,7 @@ import SwiftUI
             900, 1500, out, "9-dossier-whole")
         try await render(
             CloudWhosWho(
-                dossier: cloud.dossier!, legend: cloud.legend, selected: .constant("P-07")),
+                dossier: cloud.dossier!, legend: cloud.legend, selected: .constant("BANK-01")),
             290, 700, out, "10-whos-who")
 
         cloud.writeStatements()

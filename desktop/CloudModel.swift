@@ -7,9 +7,6 @@ import Foundation
 struct CloudPlace: Decodable, Identifiable, Equatable, Sendable {
     var id: String
     var kind: String
-    /// Sent with its building and street; false for one sent as its area only, as a school
-    /// where a possible child appears is.
-    var exact: Bool
     var town: String?
     var local: String?
 }
@@ -21,16 +18,15 @@ struct CloudLegend: Decodable, Equatable, Sendable {
         var value: String
         var description: String?
     }
-    /// The owner, and each person sent as a label: a possible child, or someone unnamed.
+    /// The owner. Everyone else in the pack is there by name; legends from earlier versions
+    /// also list people sent as labels such as P-03, and still read.
     struct Person: Decodable, Equatable, Sendable {
         var label: String
         var name: String?
         var owner: Bool
-        var possibleChild: Bool
     }
     var values: [String: Value]
     var people: [Person]
-    var unclear: String
     var spots: [CloudPlace]
 
     /// What the owner is called, so statements about them are not counted as about
@@ -41,9 +37,8 @@ struct CloudLegend: Decodable, Equatable, Sendable {
 
     /// A label's meaning in a few words, or nil for one the pack never had.
     func explain(_ label: String) -> String? {
-        if label == unclear { return "someone, unclear who" }
         if let person = people.first(where: { $0.label == label }) {
-            return person.name ?? (person.possibleChild ? "a possible child" : "someone unnamed")
+            return person.name ?? "someone"
         }
         if let value = values[label] {
             return value.description.map { "\(value.value) (\($0))" } ?? value.value
@@ -70,7 +65,6 @@ struct CloudLegend: Decodable, Equatable, Sendable {
         return out
     }
     private func filled(_ label: String) -> String? {
-        if label == unclear { return "someone" }
         if let person = people.first(where: { $0.label == label }) { return person.name }
         if let value = values[label] { return value.value }
         if let spot = spots.first(where: { $0.id == label }) {
@@ -93,9 +87,33 @@ struct CloudBuildings: Decodable, Sendable {
     }
     var spots: [Request]
 
+    /// One question Google Maps answered, for the dossier's conversation history.
+    struct Answer: Equatable, Sendable {
+        var asked: String
+        var answered: String
+    }
+
     static func read(_ file: URL) -> [Request] {
         guard let data = try? Data(contentsOf: file) else { return [] }
         return (try? JSONDecoder().decode(CloudBuildings.self, from: data))?.spots ?? []
+    }
+}
+
+/// The engine's web research requests about the people the owner named, one per person,
+/// most days first, sent after the Google Maps requests and before the dossier, the same
+/// way: each answer reaches the dossier as an earlier turn of its conversation.
+struct CloudResearch: Decodable, Sendable {
+    struct Request: Decodable, Equatable, Sendable {
+        /// R01 and so on.
+        var id: String
+        var name: String
+        var input: String
+    }
+    var people: [Request]
+
+    static func read(_ file: URL) -> [Request] {
+        guard let data = try? Data(contentsOf: file) else { return [] }
+        return (try? JSONDecoder().decode(CloudResearch.self, from: data))?.people ?? []
     }
 }
 
@@ -142,10 +160,6 @@ struct CloudDossier: Equatable, Sendable {
     }
 
     struct Notes: Codable, Equatable, Sendable {
-        /// Possible children's names Gemini wrote, by line.
-        var hidden: [CloudChecks.HiddenName]
-        /// Places called confirmed whose quoted clue isn't that place's own, by spot.
-        var clues: [String: String]
         var invented: [String]
         var altered: [String]
     }
@@ -198,6 +212,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         case building
         /// Google Maps naming the buildings at homes and workplaces, before the dossier.
         case naming(done: Int, of: Int)
+        /// Researching the people the owner named, after the buildings.
+        case researching(done: Int, of: Int)
         case sending(CloudJob.Kind)
         case waiting(CloudJob.Kind, minutes: Int, connected: Bool)
 
@@ -211,6 +227,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             case .naming(let done, let of):
                 return "Google Maps is naming the buildings at your homes and workplaces · "
                     + "\(done) of \(of)"
+            case .researching(let done, let of):
+                return "Gemini is researching the people you named · \(done) of \(of)"
             case .waiting(let kind, let minutes, _): return "\(writing(kind)) · \(minutes) min"
             case .sending(let kind): return writing(kind)
             default: return writing(.dossier)
@@ -221,7 +239,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         var kind: CloudJob.Kind? {
             switch self {
             case .sending(let kind), .waiting(let kind, _, _): kind
-            case .naming: .dossier
+            case .naming, .researching: .dossier
             default: nil
             }
         }
@@ -249,6 +267,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         var text: String
         /// The Google Maps requests sent first, one per home and workplace.
         var buildings: [CloudBuildings.Request] = []
+        /// The web research requests sent next, one per person the owner named.
+        var research: [CloudResearch.Request] = []
         /// The file the engine read to make it.
         var file: Data
         var legend: CloudLegend
@@ -266,9 +286,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     @Published private(set) var quiz: CloudQuiz?
     /// The dossier came back with no text, which is how Google's filter blocks.
     @Published private(set) var blocked = false
-    /// False once the job has ended at Google and only its result is saved: nothing is left
-    /// for Stop to stop.
-    @Published private(set) var stoppable = false
+    /// False once the job has ended at Google and only its result is saved.
+    @Published private var atGoogle = false
+    /// What the job holding the task slot was started for.
+    @Published private var taskKind: CloudJob.Kind?
     /// The run whose job holds the one task slot, which all runs share.
     @Published private var taskRun: URL?
 
@@ -306,14 +327,39 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         return preview.file == file
     }
     var running: Bool { task != nil && taskRun == run }
+    /// Stop is offered for the quiz only. Once the pack is sent, its Google Maps, research
+    /// and dossier requests all run to the end, so no stopped run is left with a request
+    /// that a later showing would carry on without asking.
+    var stoppable: Bool { atGoogle && [.statements, .replacements].contains(taskKind) }
     /// Another run's job holds the task slot: this run sends nothing until it ends.
     var busyElsewhere: Bool { task != nil && taskRun != run }
     /// What a running job shows; `activity` may be unset for a moment between updates.
     var progressText: String { (activity ?? .sending(.dossier)).progressText }
 
-    /// What a dossier costs, with its Google Maps requests, and what the quiz costs.
-    nonisolated static let dossierPrice = "$3–9"
-    nonisolated static let quizPrice = "$1–1.50"
+    /// What a dossier costs with its Google Maps and research requests, in whole dollars,
+    /// from what fresh runs cost at Gemini's prices: the dossier itself about $3–5.50, each
+    /// Google Maps request about $0.05–0.08 and each person researched about $0.40–0.60,
+    /// the most of it.
+    nonisolated static func dossierCost(buildings: Int, research: Int) -> (low: Int, high: Int) {
+        let low = 3 + 0.05 * Double(buildings) + 0.4 * Double(research)
+        let high = 5.5 + 0.08 * Double(buildings) + 0.6 * Double(research)
+        return (Int(low.rounded(.down)), Int(high.rounded(.up)))
+    }
+    nonisolated static func dossierPrice(buildings: Int, research: Int) -> String {
+        let cost = dossierCost(buildings: buildings, research: research)
+        return "$\(cost.low)–\(cost.high)"
+    }
+    /// Before the text is made: from no one researched up to the engine's ceilings of 20
+    /// Google Maps requests and 40 people.
+    nonisolated static let dossierPriceRange =
+        "$\(dossierCost(buildings: 0, research: 0).low)–\(dossierCost(buildings: 20, research: 40).high)"
+    nonisolated static let quizPrice = "$1–4"
+    /// The price for this run's text once it is made, else the range.
+    var dossierPrice: String {
+        preview.map {
+            Self.dossierPrice(buildings: $0.buildings.count, research: $0.research.count)
+        } ?? Self.dossierPriceRange
+    }
 
     var stage: Stage {
         guard offered, run != nil else { return .hidden }
@@ -354,21 +400,24 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         resume()
     }
 
-    /// Picks up what this run left waiting: a chain of Google Maps requests or a job still
-    /// running at Google, a request that may have started, or statements still to check.
-    /// Called when the run is shown, and when another run's job frees the task slot.
+    /// Picks up what this run left waiting: Google Maps requests sent before a dossier, a job
+    /// still running at Google, a request that may have started, or statements still to
+    /// check. Called when the run is shown, and when another run's job frees the task slot.
     private func resume() {
         guard offered, let run, task == nil, !leaving.value else { return }
-        // Quit while Google Maps was naming buildings: carry on, then send the dossier.
+        // Quit while Google Maps was naming buildings or people were being researched: carry
+        // on, then send the dossier. A request older than the last dossier try is not one it
+        // waits for, nor one whose start was lost, which was left out.
         let lastDossier = jobs.current(run: run, kind: .dossier)
         if lastDossier?.state != .running,
-            let chain = jobs.all().first(where: {
-                $0.run == run.path && $0.kind == .building && $0.keep == true && !$0.replaced
-                    && ($0.state == .running || $0.state == .starting)
+            let naming = jobs.all().first(where: { job in
+                job.run == run.path && [.building, .research].contains(job.kind)
+                    && !job.replaced && job.state == .running
+                    && lastDossier.map { job.started >= $0.started } ?? true
             })
         {
-            // A chain begun after an earlier dossier try means the owner said to try again.
-            start(.dossier, mayPayAgain: lastDossier.map { chain.started >= $0.started } ?? false)
+            // Asked after an earlier dossier try means the owner said to try again.
+            start(.dossier, mayPayAgain: lastDossier.map { naming.started >= $0.started } ?? false)
             return
         }
         for kind in [CloudJob.Kind.dossier, .statements, .replacements] {
@@ -469,6 +518,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
                     "cloud-pack", "--choices", path("choices.json"), "--out", path("pack.md"),
                     "--send", path("send.txt"), "--statements", path("statements.txt"),
                     "--legend", path("legend.json"), "--buildings", path("buildings.json"),
+                    "--research", path("research.json"),
                 ])
             let text = try String(contentsOfFile: path("send.txt"), encoding: .utf8)
             let legend = try decode(CloudLegend.self, folder.appendingPathComponent("legend.json"))
@@ -476,6 +526,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             preview = Preview(
                 text: text,
                 buildings: CloudBuildings.read(folder.appendingPathComponent("buildings.json")),
+                research: CloudResearch.read(folder.appendingPathComponent("research.json")),
                 file: used, legend: legend)
             notice = nil
         } catch is CancellationError {
@@ -541,7 +592,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         start(.statements, mayPayAgain: false)
     }
 
-    /// The owner's Stop: Google cancels and deletes the job.
+    /// The owner's Stop, offered for the quiz: Google cancels and deletes the job.
     func stop() {
         guard stoppable else { return }
         task?.cancel()
@@ -597,16 +648,18 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         // conversation; whether is decided once the run's lock is held.
         let fresh = kind == .dossier && !resume && ready == nil
         let buildingsFile = sentFile("buildings.json")
+        let researchFile = sentFile("research.json")
         notice = nil
         blocked = false
         activity = .sending(kind)
         let runner = runner()
         taskRun = run
-        stoppable = true
+        taskKind = kind
+        atGoogle = true
         let (updates, sink) = AsyncStream.makeStream(of: CloudJobRunner.Progress.self)
         Task { [weak self] in
             for await progress in updates {
-                guard let self, self.run == run, self.stoppable else { continue }
+                guard let self, self.run == run, self.atGoogle else { continue }
                 self.activity = .waiting(
                     kind, minutes: progress.minutes, connected: progress.connected)
             }
@@ -616,24 +669,39 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             let result: Result<CloudJobRunner.Outcome, Error>
             do {
                 // Held from the first building to the dossier's end, so another copy of the
-                // app never joins the chain halfway; let go before the next job can start.
+                // app never joins halfway; let go before the next job can start.
                 let lock = try RunLock(run: run)
                 defer { withExtendedLifetime(lock) {} }
                 var body = body
                 // Asked only now: another copy of the app may have moved on meanwhile.
-                let buildings =
+                let history =
                     fresh && Self.needsBuildings(run: run, jobs: jobs, mayPayAgain: mayPayAgain)
-                    ? CloudBuildings.read(buildingsFile) : []
+                let buildings = history ? CloudBuildings.read(buildingsFile) : []
+                let research = history ? CloudResearch.read(researchFile) : []
+                var answers: [CloudBuildings.Answer] = []
                 if !buildings.isEmpty {
-                    let previous = try await Self.nameBuildings(
+                    answers += try await Self.nameBuildings(
                         buildings, runner: runner, jobs: jobs, run: run, key: key
                     ) { done in
                         Task { @MainActor in
-                            guard let self, self.run == run, self.stoppable else { return }
+                            guard let self, self.run == run, self.atGoogle else { return }
                             self.activity = .naming(done: done, of: buildings.count)
                         }
                     }
-                    body = try Self.withPrevious(body, previous)
+                }
+                if !research.isEmpty {
+                    answers += try await Self.researchPeople(
+                        research, runner: runner, jobs: jobs, run: run, key: key,
+                        mayPayAgain: mayPayAgain
+                    ) { done in
+                        Task { @MainActor in
+                            guard let self, self.run == run, self.atGoogle else { return }
+                            self.activity = .researching(done: done, of: research.count)
+                        }
+                    }
+                }
+                if !answers.isEmpty {
+                    body = try Self.withHistory(body, answers)
                     if self?.run == run { self?.activity = .sending(kind) }
                 }
                 result = .success(
@@ -645,7 +713,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             }
             sink.finish()
             // Ended at Google: only its result is saved now, which Stop must not cut short.
-            self?.stoppable = false
+            self?.atGoogle = false
             switch result {
             case .success(let outcome): await self?.finished(kind, outcome, run: run, key: key)
             case .failure(let error): await self?.failed(kind, error, run: run, key: key)
@@ -666,7 +734,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     private func finished(
         _ kind: CloudJob.Kind, _ outcome: CloudJobRunner.Outcome, run: URL, key: String
     ) async {
-        // Still holding the task slot meanwhile, so no new chain starts before this one is
+        // Still holding the task slot meanwhile, so no new dossier starts before this one is
         // let go.
         if kind == .dossier { await releaseBuildings(run, key: key) }
         ended(run, key: key)
@@ -674,7 +742,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         switch kind {
         case .dossier: checkDossier(outcome.interaction)
         case .statements, .replacements: settleStatements()
-        case .building: break
+        case .building, .research: break
         }
     }
 
@@ -691,8 +759,9 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         }
     }
 
-    /// The dossier has ended: Google's copies of the building answers it continued are
-    /// deleted, with the key the chain was sent with. Trying again asks Google Maps again.
+    /// The dossier has ended: Google's copies of building answers that an earlier version of
+    /// the app kept at Google for the dossier to continue are deleted, with the key they were
+    /// sent with. Answers asked now are deleted as soon as they are saved.
     private func releaseBuildings(_ run: URL, key: String) async {
         let runner = runner()
         // Outside the task Stop cancelled, or no delete would be sent.
@@ -705,7 +774,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     private func ended(_ run: URL, key: String) {
         task = nil
         taskRun = nil
-        stoppable = false
+        taskKind = nil
+        atGoogle = false
         if run == self.run { activity = nil }
         guard !leaving.value else { return }
         cleanUpLater(key: key)
@@ -714,8 +784,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     private func failed(_ kind: CloudJob.Kind, _ error: Error, run: URL, key: String) async {
         let problem = error as? CloudJobProblem
-        // Quitting leaves the chain for the next launch; another copy of the app, or
-        // another key, owns the chain and its copies at Google.
+        // Quitting leaves kept answers for the next launch; another copy of the app, or
+        // another key, owns them and their copies at Google.
         if kind == .dossier && ![.leftRunning, .otherCopy, .otherKey].contains(problem) {
             await releaseBuildings(run, key: key)
         }
@@ -726,12 +796,17 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             notice =
                 "The replacement statements did not come back, so the quiz has fewer than "
                 + "\(CloudChecks.wanted)."
-            settleStatements()
+            settleStatements(mayAsk: false)
             return
         }
         switch error {
         case CloudJobProblem.mayHaveBeenCharged, CloudJobProblem.lastTryEnded:
-            payAgain = PayAgain(run: run, kind: kind, message: error.localizedDescription)
+            var message = error.localizedDescription
+            if kind == .dossier {
+                message +=
+                    " Sending again also sends any research request that failed, about $0.50 each."
+            }
+            payAgain = PayAgain(run: run, kind: kind, message: message)
         case GeminiProblem.blocked where kind == .dossier:
             blocked = true
             notice =
@@ -755,23 +830,23 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         case .building:
             // Made in `nameBuildings`, one per home or workplace.
             throw CocoaError(.featureUnsupported)
+        case .research:
+            // Made in `researchPeople`, one per person.
+            throw CocoaError(.featureUnsupported)
         case .dossier:
             return try Self.dossierBody(String(contentsOf: sentFile("send.txt"), encoding: .utf8))
         case .statements:
             return try Self.statementsBody(Self.firstStatementsInput(statementsInput()))
         case .replacements:
-            // Made in `settleStatements`, from statements already cleared of children's names.
+            // Made in `settleStatements`, from the statements already checked.
             throw CocoaError(.featureUnsupported)
         }
     }
 
-    /// One home's or workplace's building, from Google Maps around its position. It
-    /// continues `previous`, so the dossier can continue the whole conversation: Google
-    /// Maps' answers reach it as conversation history, never written into the pack.
-    nonisolated static func buildingBody(
-        _ request: CloudBuildings.Request, previous: String?
-    ) throws -> Data {
-        var body: [String: Any] = [
+    /// One home's or workplace's building, from Google Maps around its position: a request
+    /// of its own, so it is billed for nothing but itself.
+    nonisolated static func buildingBody(_ request: CloudBuildings.Request) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
             "model": GeminiClient.model, "input": request.input,
             "tools": [
                 [
@@ -780,47 +855,58 @@ struct CloudQuiz: Codable, Equatable, Sendable {
                 ]
             ],
             "generation_config": ["thinking_level": "low"],
-        ]
-        if let previous { body["previous_interaction_id"] = previous }
-        return try JSONSerialization.data(withJSONObject: body)
+        ])
     }
 
-    /// The same request, continuing the conversation `previous`.
-    nonisolated static func withPrevious(_ body: Data, _ previous: String?) throws -> Data {
-        guard let previous,
-            var object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+    /// The same request, after Google Maps' answers as earlier turns of its conversation:
+    /// each question and its answer, then the request's own text, unchanged. They reach the
+    /// dossier as conversation history, never written into the pack. Sent this way, not by
+    /// continuing a chain of stored requests, each answer is billed once more, as part of
+    /// the dossier, instead of again with every later request.
+    nonisolated static func withHistory(_ body: Data, _ answers: [CloudBuildings.Answer])
+        throws -> Data
+    {
+        guard !answers.isEmpty,
+            var object = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let text = object["input"] as? String
         else { return body }
-        object["previous_interaction_id"] = previous
+        let turn = { (type: String, text: String) -> [String: Any] in
+            ["type": type, "content": [["type": "text", "text": text]]]
+        }
+        object["input"] =
+            answers.flatMap { [turn("user_input", $0.asked), turn("model_output", $0.answered)] }
+            + [turn("user_input", text)]
         return try JSONSerialization.data(withJSONObject: object)
     }
 
-    /// Asks Google Maps for each building, one request after another in one conversation,
-    /// and returns the last job's number for the dossier to continue. Each one's copy stays
-    /// at Google until the dossier ends. A place that fails is left out; Stop and quitting
-    /// end it all. An answer is reused only while Google still has it in the same chain;
-    /// otherwise, or when it was sent with another key, it is asked for again without
-    /// asking the owner, as these requests are cheap. The caller holds the run's lock.
+    /// Asks Google Maps for each building, one request at a time, and returns the answers
+    /// for the dossier's conversation history. Each request is deleted at Google once its
+    /// answer is saved. A place that fails is left out; quitting ends it all. A saved
+    /// answer is reused, until Create again or Delete; a request still running with another
+    /// key is asked again without asking the owner, as these requests are cheap. The caller
+    /// holds the run's lock.
     nonisolated static func nameBuildings(
         _ requests: [CloudBuildings.Request], runner: CloudJobRunner, jobs: CloudJobList,
         run: URL, key: String, progress: @escaping @Sendable (Int) -> Void
-    ) async throws -> String? {
-        var previous: String?
+    ) async throws -> [CloudBuildings.Answer] {
+        var answers: [CloudBuildings.Answer] = []
         for (index, request) in requests.enumerated() {
             try Task.checkCancellation()
             progress(index)
-            if let earlier = jobs.current(run: run, kind: .building, spot: request.spot) {
-                let reusable =
-                    earlier.previous == previous && earlier.keep == true
-                    && !earlier.deletedAtGoogle && earlier.sentWith(key)
-                    && (earlier.state == .done || earlier.state == .running)
-                if !reusable { try jobs.update(earlier.ref) { $0.markReplaced() } }
+            if let earlier = jobs.current(run: run, kind: .building, spot: request.spot),
+                earlier.state == .running, !earlier.sentWith(key)
+            {
+                try jobs.update(earlier.ref) { $0.markReplaced() }
             }
             do {
                 let outcome = try await runner.run(
-                    .building, spot: request.spot, keep: true,
-                    body: try buildingBody(request, previous: previous), run: run, key: key,
-                    mayPayAgain: true)
-                previous = outcome.job.id ?? previous
+                    .building, spot: request.spot, body: try buildingBody(request), run: run,
+                    key: key, mayPayAgain: true)
+                let answered = outcome.interaction.text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                if !answered.isEmpty {
+                    answers.append(.init(asked: request.input, answered: answered))
+                }
             } catch let problem as CloudJobProblem
                 where [.stopped, .leftRunning, .otherCopy, .unreadableList].contains(problem)
             {
@@ -828,13 +914,108 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                // Stop while a request was failing still ends the chain.
+                // A cancelled task still ends it all.
                 try Task.checkCancellation()
                 continue
             }
         }
         progress(requests.count)
-        return previous
+        return answers
+    }
+
+    /// Web research about one person the owner named: a request of its own, with search,
+    /// so it is billed for nothing but itself.
+    nonisolated static func researchBody(_ request: CloudResearch.Request) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "model": GeminiClient.model, "input": request.input,
+            "tools": [["type": "google_search"], ["type": "url_context"]],
+            "generation_config": ["thinking_level": "low"],
+        ])
+    }
+
+    /// How many research requests run at once.
+    nonisolated static let researchWidth = 4
+
+    /// Researches each person, `researchWidth` at a time, and returns the answers in the
+    /// engine's order for the dossier's conversation history. Each request is deleted at
+    /// Google once its answer is saved. A person whose request fails is left out; quitting
+    /// ends it all, and every request already sent ends first, each as quitting leaves it:
+    /// one ending never cancels the others. A saved answer is reused,
+    /// until Create again or Delete. A request that failed, or may have been paid for, is
+    /// sent again only with the owner's yes to try the dossier again (`mayPayAgain`), as
+    /// each costs about $0.50; else that person is left out. The caller holds the run's lock.
+    nonisolated static func researchPeople(
+        _ requests: [CloudResearch.Request], runner: CloudJobRunner, jobs: CloudJobList,
+        run: URL, key: String, mayPayAgain: Bool, progress: @escaping @Sendable (Int) -> Void
+    ) async throws -> [CloudBuildings.Answer] {
+        progress(0)
+        var answers = [CloudBuildings.Answer?](repeating: nil, count: requests.count)
+        var ended: (any Error)?
+        await withTaskGroup(of: (Int, Result<CloudBuildings.Answer?, any Error>).self) { group in
+            var next = 0
+            var done = 0
+            func add() {
+                guard ended == nil, next < requests.count else { return }
+                let (index, request) = (next, requests[next])
+                next += 1
+                group.addTask {
+                    do {
+                        return (
+                            index,
+                            .success(
+                                try await researchOne(
+                                    request, runner: runner, jobs: jobs, run: run, key: key,
+                                    mayPayAgain: mayPayAgain))
+                        )
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+            for _ in 0..<researchWidth { add() }
+            while let (index, result) = await group.next() {
+                switch result {
+                case .success(let answer): answers[index] = answer
+                case .failure(let error): ended = ended ?? error
+                }
+                done += 1
+                progress(done)
+                add()
+            }
+        }
+        if let ended { throw ended }
+        return answers.compactMap { $0 }
+    }
+
+    /// One person's research: nil when the request fails, thrown when it all must end.
+    private nonisolated static func researchOne(
+        _ request: CloudResearch.Request, runner: CloudJobRunner, jobs: CloudJobList,
+        run: URL, key: String, mayPayAgain: Bool
+    ) async throws -> CloudBuildings.Answer? {
+        try Task.checkCancellation()
+        if let earlier = jobs.current(run: run, kind: .research, spot: request.id),
+            earlier.state == .running, !earlier.sentWith(key)
+        {
+            try jobs.update(earlier.ref) { $0.markReplaced() }
+        }
+        do {
+            let outcome = try await runner.run(
+                .research, spot: request.id, body: try researchBody(request), run: run,
+                key: key, mayPayAgain: mayPayAgain)
+            let answered = outcome.interaction.text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            return answered.isEmpty ? nil : .init(asked: request.input, answered: answered)
+        } catch let problem as CloudJobProblem
+            where [.stopped, .leftRunning, .otherCopy, .unreadableList].contains(problem)
+        {
+            throw problem
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // A cancelled task still ends it all.
+            try Task.checkCancellation()
+            return nil
+        }
     }
 
     nonisolated static func dossierBody(_ text: String) throws -> Data {
@@ -846,8 +1027,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     }
 
     nonisolated static let topics = [
-        "phase", "relationship", "date", "home", "travel", "work_study", "identity_money", "habit",
-        "preference", "sensitive",
+        "phase", "relationship", "date", "home", "travel", "work_study", "money", "identity",
+        "habit", "preference", "character", "sensitive",
     ]
 
     /// No search: the research is done, and statements need no search links beside them.
@@ -875,14 +1056,12 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         ])
     }
 
-    /// The statement instructions, the pack as sent, and the dossier with possible
-    /// children's names taken out.
+    /// The statement instructions, the pack as sent, and the dossier as it came back.
     private func statementsInput() throws -> String {
         let prompt = try String(contentsOf: sentFile("statements.txt"), encoding: .utf8)
         let pack = try String(contentsOf: sentFile("pack.md"), encoding: .utf8)
         guard let dossier else { throw CocoaError(.fileReadNoSuchFile) }
-        let file = Self.withoutHiddenNames(dossier.text, dossier.notes.hidden)
-        return prompt + "\nEVIDENCE\n" + pack + "\n\nFILE\n" + file
+        return prompt + "\nEVIDENCE\n" + pack + "\n\nFILE\n" + dossier.text
     }
 
     /// The task again after the evidence and the file. With it only at the top, 100,000 tokens
@@ -912,26 +1091,6 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             + "the \(more) new statements."
     }
 
-    /// Each possible child's name replaced by their label, line by line.
-    nonisolated static func withoutHiddenNames(_ text: String, _ hits: [CloudChecks.HiddenName])
-        -> String
-    {
-        var lines = text.components(separatedBy: "\n")
-        for hit in hits where !hit.alsoNamed && hit.line >= 1 && hit.line <= lines.count {
-            let word = NSRegularExpression.escapedPattern(for: hit.word)
-            guard
-                let pattern = try? NSRegularExpression(
-                    pattern: "(?<![\\p{L}\\p{N}])" + word + "(?![\\p{L}\\p{N}])",
-                    options: .caseInsensitive)
-            else { continue }
-            let line = lines[hit.line - 1]
-            lines[hit.line - 1] = pattern.stringByReplacingMatches(
-                in: line, range: NSRange(line.startIndex..., in: line),
-                withTemplate: NSRegularExpression.escapedTemplate(for: hit.who))
-        }
-        return lines.joined(separator: "\n")
-    }
-
     // MARK: Dossier
 
     private func loadDossier() {
@@ -940,53 +1099,55 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             CloudDossier.Notes.self, from: Data(contentsOf: file("dossier.notes.json")))
         if let notes {
             dossier = Self.dossier(
-                reply, notes: notes, cost: dossierCost(run), buildings: buildingAnswers())
+                reply, notes: notes, cost: dossierCost(run), buildings: buildingAnswers(),
+                research: researchReplies())
         } else {
             checkDossier(reply)
         }
     }
 
-    /// The three checks on the returned text, for the run on screen: possible children's
-    /// names, quoted place clues and labels. Their notes are kept beside the reply.
+    /// The check on the returned text, for the run on screen: labels written that were
+    /// never sent, or written another way. Its notes are kept beside the reply.
     private func checkDossier(_ reply: GeminiInteraction) {
         guard let run else { return }
         do {
             let pack = try String(contentsOf: sentFile("pack.md"), encoding: .utf8)
-            let legend = try decode(CloudLegend.self, sentFile("legend.json"))
-            var clues: [String: String] = [:]
-            for problem in CloudChecks.clueProblems(report: reply.text, pack: pack) {
-                switch problem {
-                case .noClue(let spot): clues[spot] = "Called confirmed, but no clue was quoted."
-                case .notInPack(let spot):
-                    clues[spot] = "Called confirmed, but the quoted clue is not in what was sent."
-                case .fromAnotherSpot(let spot):
-                    clues[spot] =
-                        "Called confirmed with a clue from another place's photos."
-                }
-            }
             let labels = CloudChecks.labelProblems(reply: reply.text, pack: pack)
-            let notes = CloudDossier.Notes(
-                hidden: CloudChecks.hiddenNames(in: reply.text, legend: legend, sent: pack),
-                clues: clues, invented: labels.invented, altered: labels.altered)
+            let notes = CloudDossier.Notes(invented: labels.invented, altered: labels.altered)
             try writePrivately(try JSONEncoder().encode(notes), to: file("dossier.notes.json"))
             dossier = Self.dossier(
-                reply, notes: notes, cost: dossierCost(run), buildings: buildingAnswers())
+                reply, notes: notes, cost: dossierCost(run), buildings: buildingAnswers(),
+                research: researchReplies())
         } catch {
             notice = "The dossier came back, but could not be checked: \(Self.message(error))"
         }
     }
 
+    /// The research replies' searches count with the dossier's own, and their search links
+    /// are shown with its, as Google requires.
     private static func dossier(
         _ reply: GeminiInteraction, notes: CloudDossier.Notes, cost: Double?,
-        buildings: [CloudDossier.Building]
+        buildings: [CloudDossier.Building], research: [GeminiInteraction]
     )
         -> CloudDossier
     {
-        CloudDossier(
+        var seen = Set<String>()
+        let suggestions = ([reply] + research).flatMap { suggestions($0.raw) }.filter {
+            seen.insert($0).inserted
+        }
+        return CloudDossier(
             text: reply.text, labels: CloudChecks.labels(in: reply.text),
             sources: reply.sources.filter { safeLink($0.url) != nil },
-            buildings: buildings, suggestions: suggestions(reply.raw),
-            searches: reply.searches.count, cost: cost, notes: notes)
+            buildings: buildings, suggestions: suggestions,
+            searches: ([reply] + research).map(\.searches.count).reduce(0, +), cost: cost,
+            notes: notes)
+    }
+
+    /// The saved answer of each person researched.
+    private func researchReplies() -> [GeminiInteraction] {
+        CloudResearch.read(sentFile("research.json")).compactMap {
+            CloudJobRunner.usableReply(file(CloudJobRunner.replyName(.research, $0.id)))
+        }
     }
 
     /// Google Maps' answer for each home and workplace asked about, with its sources.
@@ -1003,11 +1164,14 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         }
     }
 
-    /// The dossier with the Google Maps requests it continued.
+    /// The dossier with the Google Maps and research requests it continued.
     private func dossierCost(_ run: URL) -> Double? {
         guard let cost = jobs.current(run: run, kind: .dossier)?.cost else { return nil }
-        return CloudBuildings.read(sentFile("buildings.json")).reduce(cost) {
+        let buildings = CloudBuildings.read(sentFile("buildings.json")).reduce(cost) {
             $0 + (jobs.current(run: run, kind: .building, spot: $1.spot)?.cost ?? 0)
+        }
+        return CloudResearch.read(sentFile("research.json")).reduce(buildings) {
+            $0 + (jobs.current(run: run, kind: .research, spot: $1.id)?.cost ?? 0)
         }
     }
 
@@ -1033,18 +1197,32 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     // MARK: Statements
 
-    /// Drops what breaks the rules or names a possible child; asks once for replacements;
-    /// then the quiz, scored out of what is left. For the run on screen, at once: nothing
-    /// is awaited, so the owner can't open another run halfway.
-    private func settleStatements() {
+    /// Drops what breaks the rules; asks once for replacements (unless `mayAsk` is false,
+    /// as after they failed); then the quiz, scored out of what is left. A reply that can't
+    /// be read counts as no statements. With none left at all, no quiz is kept: both
+    /// replies give way, so Continue to the quiz asks Gemini afresh. For the run on screen,
+    /// at once: nothing is awaited, so the owner can't open another run halfway.
+    private func settleStatements(mayAsk: Bool = true) {
         guard let run, quiz == nil else { return }
         do {
             let asked = jobs.current(run: run, kind: .replacements)
             var kept = try checkedStatements(replacements: asked?.state == .done)
-            if kept.count < CloudChecks.wanted && asked == nil {
+            if kept.count < CloudChecks.wanted && asked == nil && mayAsk {
                 let body = try Self.statementsBody(
                     Self.replacementsInput(statementsInput(), kept: kept))
                 start(.replacements, mayPayAgain: false, body: body)
+                return
+            }
+            guard !kept.isEmpty else {
+                for kind in [CloudJob.Kind.statements, .replacements] {
+                    if let job = jobs.current(run: run, kind: kind) {
+                        try? jobs.update(job.ref) { $0.markReplaced() }
+                    }
+                    try? FileManager.default.removeItem(at: replyFile(kind))
+                }
+                notice =
+                    "Gemini wrote no statements that could be used. Continue to the quiz to ask "
+                    + "again, about \(Self.quizPrice)."
                 return
             }
             kept = Array(kept.prefix(CloudChecks.wanted))
@@ -1056,28 +1234,29 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         }
     }
 
-    /// The statements that pass every check, with the replacements when asked for.
+    /// The statements that pass every check, with the replacements when asked for. A reply
+    /// that can't be read, or isn't the statements list, adds none.
     private func checkedStatements(replacements: Bool) throws -> [CloudChecks.Statement] {
-        let first = try GeminiInteraction(json: Data(contentsOf: replyFile(.statements)))
-        var kept = try passing(Array(Self.statements(first.text).prefix(CloudChecks.asked)))
+        let read = { (kind: CloudJob.Kind) -> [CloudChecks.Statement] in
+            guard let data = try? Data(contentsOf: self.replyFile(kind)),
+                let reply = try? GeminiInteraction(json: data),
+                let rows = try? Self.statements(reply.text)
+            else { return [] }
+            return rows
+        }
+        var kept = try passing(Array(read(.statements).prefix(CloudChecks.asked)))
         if replacements {
-            let more = try GeminiInteraction(json: Data(contentsOf: replyFile(.replacements)))
-            kept = try passing(kept + Self.statements(more.text))
+            kept = try passing(kept + read(.replacements))
         }
         return kept
     }
 
-    /// The statements that break no rule and name no possible child, in order.
+    /// The statements that break no rule, in order.
     private func passing(_ rows: [CloudChecks.Statement]) throws -> [CloudChecks.Statement] {
         let pack = try String(contentsOf: sentFile("pack.md"), encoding: .utf8)
         let legend = try decode(CloudLegend.self, sentFile("legend.json"))
         let drop = CloudChecks.statementsToDrop(rows, pack: pack, ownerNames: legend.ownerNames)
-        let ruled = rows.indices.filter { drop[$0] == nil }.map { rows[$0] }
-        let text = ruled.map { $0.text.replacingOccurrences(of: "\n", with: " ") }
-            .joined(separator: "\n")
-        let hits = CloudChecks.hiddenNames(in: text, legend: legend, sent: pack)
-        let named = Set(hits.filter { !$0.alsoNamed }.map { $0.line - 1 })
-        return ruled.indices.filter { !named.contains($0) }.map { ruled[$0] }
+        return rows.indices.filter { drop[$0] == nil }.map { rows[$0] }
     }
 
     /// The statements in Google's reply. Missing fields are left empty, not fatal.
@@ -1152,8 +1331,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             CloudJobRunner.replyName($0)
         }
         let saved = (try? FileManager.default.contentsOfDirectory(atPath: file("").path)) ?? []
-        let buildings = saved.filter {
-            $0.hasPrefix(CloudJob.Kind.building.rawValue + "-") && $0.hasSuffix(".reply.json")
+        let buildings = saved.filter { name in
+            [CloudJob.Kind.building, .research].contains {
+                name.hasPrefix($0.rawValue + "-")
+            } && name.hasSuffix(".reply.json")
         }
         for name in replies + buildings + ["dossier.notes.json", "quiz.json"] {
             try? FileManager.default.removeItem(at: file(name))

@@ -1,6 +1,8 @@
 {{SPOT}} is the owner's {{KIND}} from {{FIRST}} to {{LAST}}. My location is that {{KIND}}: where the owner's photos were taken on the most days, accurate to about 15 metres. Which building, housing complex, campus or office is at my location?
 {{HINTS}}
 Use Google Maps: make at most four searches, such as apartments, housing, offices or buildings near me, and check the places the offline map names. Do not answer from memory, and do not search for people.
+Google Maps tends to list the places nearest my location first, so the building is most likely the one listed first, or near the top in most of your searches; choose another only when it is clearly nearer, and never because it sits in the middle of the results.
 Also name the runner-up: the next most likely building among the places you found, or none.
+In "why", say in how many of your searches the building came up, and where in the list.
 Answer in one line, exactly:
 {{SPOT}} | building or none | runner-up or none | street | neighbourhood | city | how sure: high, medium or low | why, in a few words

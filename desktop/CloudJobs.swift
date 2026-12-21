@@ -7,6 +7,9 @@ struct CloudJob: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
         /// Google Maps naming one home's or workplace's building, before the dossier.
         case building
+        /// Web research about one person the owner named, after the buildings and before
+        /// the dossier.
+        case research
         case dossier, statements, replacements
     }
     enum State: String, Codable, Sendable {
@@ -38,7 +41,8 @@ struct CloudJob: Codable, Equatable, Sendable {
     var deleteProblem: String?
     /// A later try took this one's place; kept so its Google copy is still deleted.
     var replaced = false
-    /// The spot a building job is about (S001 and so on).
+    /// The spot a building job is about (S001 and so on), or the person a research job is
+    /// about (R01 and so on).
     var spot: String?
     /// The job this one continues, in one conversation at Google.
     var previous: String?
@@ -47,13 +51,31 @@ struct CloudJob: Codable, Equatable, Sendable {
     /// A short hash of the key the job was sent with, never the key itself: only that key's
     /// Google project has the job, so only that key polls or deletes it.
     var keyHash: String?
+    /// A short hash of the request a building or research job sent: its slot (S001, R01)
+    /// is numbered in the engine's order, which changes when the pack is made again, so a
+    /// saved answer is reused only for the same request.
+    var asked: String?
 
     /// The note on a job sent with no job number back: it can't be deleted from here.
     static let mayExist =
         "sent, but no job number came back: it may exist at Google, where the app can't delete it"
 
     static func keyHash(_ key: String) -> String {
-        SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        shortHash(Data(key.utf8))
+    }
+
+    /// The same for the same request, whatever order its fields were written in; nil for
+    /// one that is not JSON.
+    static func requestHash(_ body: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: body),
+            let canonical = try? JSONSerialization.data(
+                withJSONObject: object, options: [.sortedKeys])
+        else { return nil }
+        return shortHash(canonical)
+    }
+
+    private static func shortHash(_ data: Data) -> String {
+        SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Whether `key` may poll or delete this job. Another key's project would answer "not
@@ -96,6 +118,7 @@ struct CloudJob: Codable, Equatable, Sendable {
         previous = try c.decodeIfPresent(String.self, forKey: .previous)
         keep = try c.decodeIfPresent(Bool.self, forKey: .keep)
         keyHash = try c.decodeIfPresent(String.self, forKey: .keyHash)
+        asked = try c.decodeIfPresent(String.self, forKey: .asked)
     }
 }
 
@@ -277,7 +300,8 @@ struct SystemClock: CloudClock {
 /// Sends one job, or picks up the one already sent, and watches it to the end. Before each
 /// request the state is saved first, so quitting at any point never loses a job or pays
 /// twice: a job that may have started is sent again only with `mayPayAgain`, which the
-/// caller passes when the owner said so, or for the cheap Google Maps requests.
+/// caller passes when the owner said so, or for the small requests before the dossier
+/// (Google Maps, research about one person).
 struct CloudJobRunner: Sendable {
     struct Progress: Sendable, Equatable {
         var minutes: Int
@@ -308,7 +332,19 @@ struct CloudJobRunner: Sendable {
         // Stopped before this job began: nothing is recorded, nothing is sent.
         try Task.checkCancellation()
         let path = folder.standardizedFileURL.path
+        let asked = spot == nil ? nil : CloudJob.requestHash(body)
         var job = list.current(run: folder, kind: kind, spot: spot)
+        // The slot's job asked something else, before the pack was made again: it is not
+        // this request's to reuse or to pay for again, so this one is sent as new. One still
+        // running is deleted by `cleanUp`.
+        if var other = job, spot != nil, other.asked != asked {
+            if other.state != .running && other.sentWith(key) {
+                try? await forget(&other, key: key)
+            }
+            other.markReplaced()
+            try list.save(other)
+            job = nil
+        }
         if let job, job.state == .running, !job.sentWith(key) { throw CloudJobProblem.otherKey }
         if var earlier = job, earlier.state != .running {
             if earlier.state == .done,
@@ -344,6 +380,7 @@ struct CloudJobRunner: Sendable {
             current.previous = request["previous_interaction_id"] as? String
             current.keep = keep ? true : nil
             current.keyHash = CloudJob.keyHash(key)
+            current.asked = asked
             try list.save(current)
             try checkpoint("starting saved")
             do {

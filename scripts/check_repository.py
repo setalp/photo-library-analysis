@@ -20,7 +20,7 @@ PRIVATE_NAMES = {'atlas.json', 'atlas.lock', 'local-pilot.json', 'inventory.md',
                  # the Mac, the owner's choices and answers, and the paid job list.
                  # Replies (`*.reply.json`) are matched below.
                  'pack.md', 'send.txt', 'statements.txt', 'legend.json', 'people.json',
-                 'buildings.json', 'setup.json', 'choices.json', 'dossier.notes.json',
+                 'buildings.json', 'research.json', 'setup.json', 'choices.json', 'dossier.notes.json',
                  'quiz.json', 'cloudjobs.json'}
 PRIVATE_DIRS = {'.local', 'target', '.build', '.swiftpm', 'source-cache', '__pycache__', 'runs', 'exports'}
 GENERATED_REPORT = re.compile(r'(?:.*\.reply\.json|connected-(?:profile|sources|complete).*|dossier-.*\.json|(?:dossier|attachment|evidence)-.*\.(?:md|manifest\.json)|(?:dossier|attachment|profile)\.manifest\.json|question-audit\.json|.*-validation(?:-.*)?\.json|.*-readiness-.*\.json|pre-run-review-.*|(?:attribution|document-holdout)-audit\.json)$')
