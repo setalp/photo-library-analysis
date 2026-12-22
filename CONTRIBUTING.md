@@ -1,8 +1,33 @@
 # Contributing
 
-Start with [source setup](README.md#build-from-source). Use the pinned Rust
+Start with [source setup](#build-from-source). Use the pinned Rust
 toolchain and Cargo/Swift lockfiles. Keep changes focused and describe the
 resulting behavior, checks performed, and remaining limitations.
+
+## Build from source
+
+Install full Xcode with **Swift 6.3+** and the Metal Toolchain, native ARM64 Rust,
+Python 3.9+, CMake, and [uv](https://docs.astral.sh/uv/) (it runs the one-time
+animal model conversion in a throwaway Python environment). Rust is pinned in `rust-toolchain.toml`. Xcode's build-host
+requirements are newer than the app's runtime target; see the
+[build notes](docs/workflow.md#build-notes) for toolchain selection.
+
+From the repository root:
+
+```sh
+sh scripts/bootstrap.sh
+sh scripts/build_app.sh
+open ".local/Library Atlas.app"
+```
+
+Bootstrap prepares dependencies in ignored build directories, including the pinned
+animal model. Every normal app build bundles that model and a map seed, so the
+app can always start a fresh analysis; the first build downloads the small map
+seed. See [release preparation](docs/releasing.md) for supplying other seeds.
+CI sets `ATLAS_DIAGNOSTIC_BUILD=1` for bootstrap and build to skip these
+resources; such an app cannot prepare a fresh analysis. Inference weights download
+automatically on first launch and are reused afterward. For CLI development, use
+`sh scripts/bootstrap.sh --with-model` to download them during setup.
 
 ## Checks
 
