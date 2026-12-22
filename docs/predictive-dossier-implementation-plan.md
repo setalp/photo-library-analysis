@@ -1,8 +1,27 @@
 # Predictive dossier implementation plan
 
-Status: proposed implementation plan. Updated: 5 December 2026.
+Status: implemented through M5 and O1, as of version 0.6.0 (22 December 2026).
+Prediction quality on representative libraries and clean-machine acceptance are
+still open. This is the original specification of 5 December 2026, kept for its
+contracts, defaults and acceptance criteria. Where it differs from the shipped
+app, [what changed](#what-changed-while-building) and the documents linked there
+apply.
 
-Code baseline: `506696256589f8a4ed5ccb2e26f816aa34dea8788769353ac4a54ea4248b2821`.
+Original code baseline: `506696256589f8a4ed5ccb2e26f816aa34dea8788769353ac4a54ea4248b2821`.
+
+## What changed while building
+
+| Planned | Shipped |
+| --- | --- |
+| Naming and review are optional, and a run continues by itself. | Every run pauses once for **People and animals**. Continue needs exactly one person marked **This is me**, or none when the face scan found no face. See [architecture](architecture.md#analysis-flow). |
+| Any person can be the focus, and unnamed people have dossiers. | The report is about the owner and includes only people and animals the owner named. See [workflow](workflow.md#cli). |
+| Findings, relationships and sources can be corrected after analysis (M5/O1). | Naming, merging, splitting, hiding and undo work at the review. Nothing can be edited after **Continue analysis**, and the report is read-only. |
+| Older publications stay readable, and a reader chooses when to load a newer one. | Only the latest report is kept, and an open window switches to it. A report from another app version is not opened; the app asks for a new run. |
+| The model inspects selected shared photos for relationship cues. | That pass is off in this build. Pair-photo comparison remains. |
+| Cloud inference and web research are out of scope. | Analysis is still local. A separate, optional [AI dossier](ai-dossier.md) was added in 0.5.0, after this plan. |
+
+See [implementation status](predictive-dossier-progress.md) for each milestone and
+[release readiness](predictive-release-readiness.md) for the checks passed so far.
 
 ## Execution guide
 
@@ -11,12 +30,9 @@ Engineering defaults below are binding for their named policy version; numerical
 quality targets are provisional until frozen on development data, before any
 held-out results are examined. Do not silently substitute a different default.
 
-The first vertical slice is an automatically opened person overview with useful
-relationship predictions, unnamed people, multiple roles and a direct source
-action. It uses the current model. Implement C0/C1 → W1/R1 → R2/U1/U2, while E1
-establishes the baseline. Early animal detection A1 and local maps G1 proceed
-through their own feasibility gates. Neither a new model nor map distribution
-research blocks the core dossier contracts.
+The first slice was a person overview with useful relationship predictions and a
+direct source action, on the current model: C0/C1 → W1/R1 → R2/U1/U2, with E1 for
+evaluation. Animal detection (A1) and local maps (G1) ran as separate tracks.
 
 | Start here | Authoritative section | Required exit artifact/check |
 | --- | --- | --- |
@@ -25,20 +41,20 @@ research blocks the core dossier contracts.
 | Deliver findings | [Comparison contract](#comparison-request-and-fallback), [person experience](#workstream-2-person-dossier-experience) | A cold-open dossier with attributable predictions and working source navigation. |
 | Add domain providers | [Documents](#workstream-4-person-and-document-linking), [life history](#workstream-5-life-history-and-important-dates), [animals](#workstream-6-early-animal-detection-and-recurring-identity), [maps](#workstream-7-detailed-local-maps-and-place-resolution) | Typed outputs and unavailable states; each provider's boundary tests. |
 | Demonstrate improvement | [Evaluation](#evaluation-and-model-selection) | Frozen benchmark/decision rules, paired scores, quality gates and hardware results. |
-| Choose the next PR | [Implementation slices](#suggested-implementation-slices) | Required dependencies complete; relevant engineering checks pass. |
+| See how the work was divided | [Implementation slices](#implementation-slices) | Required dependencies complete; relevant engineering checks pass. |
 
 Missing evaluation data blocks quality claims and release gates, not independent
 schema/UI work. Optional evidence providers must have typed unavailable states.
 A fallback allows unrelated work to continue; it does not mark that provider's
-product goal achieved. No application changes are authorized merely by this plan.
+product goal achieved.
 
-| Open decision | Owning slice | Evidence/input required | Default or fallback | Current status |
-| --- | --- | --- | --- | --- |
-| Benchmark libraries and annotations | E1 | Representative development/acceptance data and annotation audit. | Fictional engineering fixtures only; no empirical success claim. | Not measured. |
-| Final quality thresholds | E1/C0 | Development results and frozen scoring rules. | Provisional rules in this document. | Not validated. |
-| Replacement inference model | E2 | Deployment feasibility and held-out comparison. | Current pinned model. | No replacement selected. |
-| Animal detector and identity backend | F0/A1/A2 | Native capability checks and separate detection/identity evaluations. | Detector-only capability; no fabricated individual identity. | Research gate open. |
-| Map renderer, packs and distributor | G0/G1/G2 | Offline CLI spike, coverage, licensing and distribution decision record. | Saved textual/locality fallback; detailed-map goal remains open. | Research gate open. |
+| Decision | Owning slice | Outcome | Still open |
+| --- | --- | --- | --- |
+| Benchmark libraries and annotations | E1 | [Evaluation tooling](predictive-evaluation.md) with fictional fixtures. | Representative annotated libraries; no accuracy has been measured on them. |
+| Final quality thresholds | E1/C0 | The provisional rules in this document. | Validation on development data. |
+| Replacement inference model | E2 | None selected; the [pinned Gemma model](predictive-model-animal-decision.md) stays. | Comparison with the shortlisted models. |
+| Animal detector and identity backend | F0/A1/A2 | [Apple Vision detection and a pinned animal embedding model](predictive-model-animal-decision.md); recurring identities are provisional. | Held-out identity accuracy. |
+| Map renderer, packs and distributor | G0/G1/G2 | [Native offline renderer, OpenStreetMap-based packs](predictive-map-decision.md) and [automatic regional preparation](regional-map-preparation.md). | Place accuracy and representative regional coverage. |
 
 Keep decisions and measured evidence in these artifacts during implementation;
 do not turn the default values into claims of tested performance.
@@ -65,8 +81,7 @@ the relevant place. Streets, buildings, and local names should be available
 where the source data supports them. Users should not need to navigate a world
 map to understand a location finding.
 
-This plan covers implementation and evaluation. Creating this document does not
-start implementation, model downloads, benchmarking, or changes to saved runs.
+This plan covers implementation and evaluation.
 
 ## Scope and priorities
 
@@ -95,57 +110,36 @@ All analysis remains local after setup. Apple Silicon, macOS 15+, and a 16 GB
 memory target remain constraints. Initial scope remains still photos, captions,
 metadata, and photographed or saved documents. Video understanding, cloud
 inference, external identity enrichment, and a general conversational interface
-are outside this implementation sequence.
+are outside this implementation sequence. The optional AI dossier came later and
+is not part of it.
 
 Detailed maps require an explicit setup path for public regional data packages.
 Geographic lookup and report rendering remain on-device using installed data;
 opening a location card must not trigger a remote coordinate lookup.
 
-## Current implementation and gaps
+## Starting point
 
-The existing engine provides a substantial foundation:
+This section describes the engine before this work, to explain the choices below.
+Much of the code it refers to has since been replaced; see the
+[code map](architecture.md#code-map) for today's layout.
 
-- Durable import, deterministic sampling, native discovery, observation,
-  reconciliation, and immutable publication through the
-  [pipeline](../src/workflow/pipeline.rs).
-- Existing partner, parent, friend, and professional hypotheses in
-  [relationship comparisons](../src/connected/questions/social.rs), with
-  geographic and scene context in [joint context](../src/connected/context.rs).
-- Source-addressed facts and claims in [profile types](../src/connected/types.rs),
-  plus document extraction, source exclusions, feedback history, and undo.
-- Targeted context collection in [discovery](../src/connected/discovery.rs) and
-  [question priorities](../src/connected/discovery/priorities.rs).
-- A native report with people, places, timeline, dates, interests, and records in
-  VisualProfile (`VisualProfile.swift`, since removed).
+The engine already had durable import, deterministic sampling, native face and OCR
+discovery, observation, reconciliation and immutable publication. It also had
+relationship hypotheses, source-addressed facts, targeted context collection and
+a native report.
 
-The main gaps are specific. Relationship selection uses a precedence chain that
-can hide simultaneous roles. Some support labels derive from selected wording.
-Several analysis paths require named people. Current comparison synthesis asks
-the model to select existing evidence statements rather than evaluate a richer
-set of candidate roles. Published visual data contains mostly presentation
-fields, with incomplete structured information for source inspection and edits.
-The relationship projection also deduplicates by person pair, which limits the
-representation of multiple roles and historical periods.
+The main gaps were:
 
-The normal follow-up image limit currently derives from the selected sample
-size. Existing discovery already asks useful questions; the next step is to
-allocate effort by question value and unresolved evidence, rather than only by
-the initial sample size.
+- Relationship selection used a precedence chain that could hide simultaneous
+  roles, and kept one relationship per pair of people.
+- The model picked existing evidence statements instead of comparing candidate roles.
+- The published data had too little structure for inspecting sources.
+- The follow-up image limit came from the sample size, not from which questions
+  were unresolved.
+- There was no early animal detector or recurring-animal identity.
+- The map drew coarse land outlines, with names mostly from a nearest-city index.
 
-Native scouting currently returns human faces and OCR. General visual
-observations can describe animals, but there is no early animal detector or
-durable recurring-animal identity layer.
-
-The current map draws bundled Natural Earth 1:110m land outlines in a SwiftUI
-Canvas; it does not use a detailed tile renderer. Default bounds have minimum
-spans of eight latitude degrees and ten longitude degrees, with a separate
-selected-site zoom path. Names mainly come from a nearest-city GeoNames index.
-There are already 250 m site hypotheses and support for an optional
-`place-names.geojson` with streets, neighborhoods, campuses, complexes, and
-landmarks. Finer geometry and naming can build on this foundation, while the
-renderer and default per-place presentation need replacement.
-
-## Proposed architecture
+## Architecture
 
 Retain the SwiftUI app, Rust engine, native workers, and JSON CLI boundary.
 Extend the existing evidence and publication system with typed predictions.
@@ -173,7 +167,7 @@ original frozen sample.
 ### Prediction contract
 
 Introduce a versioned prediction payload alongside existing `Claim` and `Fact`
-formats. Proposed names below describe new fields, not existing interfaces.
+formats. The [report contract](../contracts/predictive-dossier-v1.md) has the final names.
 
 | Field group | Required information |
 | --- | --- |
@@ -290,7 +284,8 @@ prediction also carries the required evidence/revision fields above):
 ]
 ```
 
-**Reasoning scope.** Generate a library-wide graph from evidence-bearing pairs,
+**Reasoning scope.** (Changed: shipped runs cover the owner and named people and
+animals only.) Generate a library-wide graph from evidence-bearing pairs,
 not only named people connected to the owner. Generate deterministic features
 for all discovered entities; bound expensive comparisons using the effort policy
 below. Include pairs with a cited direct statement or retrieved co-presence evidence,
@@ -378,7 +373,8 @@ allowances. Failures or exhausted work end with explicit coverage gaps through
 the existing workflow outcome types. Report availability does not mean the run
 has finished; missing detailed maps must not prevent analysis completion.
 
-The automatic face-review checkpoint records `outcome: automatic_unreviewed`
+(Changed: runs now wait for the user at this checkpoint.) The automatic
+face-review checkpoint records `outcome: automatic_unreviewed`
 with a null `confirmed_ms`. Actual confirmation records `user_confirmed` and its
 timestamp. Keep richer analysis capability independent of that outcome. Completing
 the checkpoint satisfies sample-freeze progression without asserting user review.
@@ -540,11 +536,10 @@ cannot support that originating link again, even across different revisions.
 
 ### Code areas
 
-[Social comparisons](../src/connected/questions/social.rs),
-[joint context](../src/connected/context.rs),
-[best guesses](../src/connected/guesses.rs),
-[reconciliation](../src/reconcile.rs),
-[comparison narrative contract](../src/connected/questions/narrative.rs),
+[Relationships](../src/prediction/relationships.rs),
+[pair photos](../src/prediction/pair_scene.rs),
+[comparison](../src/prediction/comparison.rs),
+[policy](../src/prediction/policy.rs),
 [contracts](../contracts/README.md).
 
 ### Acceptance
@@ -559,6 +554,10 @@ cannot support that originating link again, even across different revisions.
 - Renaming a person preserves predictions and does not repeat image inference.
 
 ## Workstream 2 Person dossier experience
+
+The shipped report is about the owner only, so the steps below on choosing a focal
+person, unnamed people and automatic continuation do not apply; see
+[what changed](#what-changed-while-building).
 
 ### Implementation
 
@@ -641,10 +640,10 @@ Exclusion removes a source from active analysis; it does not purge historical
 evidence or rewrite saved conclusions. State that behavior in the exclusion
 action. No separate historical-data deletion feature is included in this plan.
 
-Freeze these proposed command boundaries in C1/W1; retain the current workspace
+These commands are implemented. Retain the current workspace
 argument convention and document the versioned JSON envelope in `contracts/`:
 
-| New command | Result and execution boundary |
+| Command | Result and execution boundary |
 | --- | --- |
 | `publication-evidence PUBLICATION PREDICTION` | Saved prediction/basis IDs, evidence text/regions, subject bindings and source references; read-only. |
 | `extract-publication-source PUBLICATION SOURCE --output PATH` | Verified identical source bytes and returned hash/path; no inference or run-policy dependency. |
@@ -654,7 +653,6 @@ argument convention and document the versioned JSON envelope in `contracts/`:
 Responses carry `schema_version` and `publication_id`; evidence responses also
 carry `prediction_id` and `basis_hash`. Errors distinguish unsupported schema,
 missing saved artifact, unavailable source, hash mismatch and busy write work.
-These are proposed additions, not descriptions of commands already implemented.
 
 (Superseded: the report window now loads the latest report itself, and a
 report from another build asks for a new run. People and pets cannot be
@@ -677,12 +675,11 @@ finished; remove the current whole-run-finished visibility requirement.
 
 ### Code areas
 
-VisualProfile (`VisualProfile.swift`, since removed),
-report window (`PilotReportWindow.swift`, since removed),
+[Report window](../desktop/DossierReportWindow.swift),
+[report data](../desktop/DossierPublicationData.swift),
 [run model](../desktop/AtlasModel+Run.swift),
 [pipeline](../src/workflow/pipeline.rs),
-[publication projection](../src/connected/presentation.rs),
-[export](../src/connected/export.rs), [CLI](../src/main.rs).
+[publication](../src/prediction/publication.rs), [CLI](../src/main.rs).
 
 ### Acceptance
 
@@ -807,8 +804,8 @@ would otherwise ignore phase time limits.
 
 ### Code areas and acceptance
 
-Extend [discovery](../src/connected/discovery.rs),
-[priorities](../src/connected/discovery/priorities.rs),
+[Discovery](../src/prediction/discovery.rs),
+[jobs](../src/prediction/jobs.rs), [runtime](../src/prediction/runtime.rs),
 [sampling](../src/sampling.rs), [evidence units](../src/evidence_units.rs),
 [execution](../src/execution.rs), and [coverage](../src/workflow/coverage.rs).
 
@@ -866,9 +863,9 @@ an office map is not required to show remote employment or a named qualification
 
 ### Code areas and acceptance
 
-Extend [extraction](../src/connected/extraction.rs),
+[Extraction](../src/connected/extraction.rs),
 [document policy](../src/connected/document_policy.rs),
-[assembly](../src/connected/assembly.rs),
+[text enrichment](../src/prediction/enrichment.rs),
 [identity attachment](../src/scouting/identity/attachment.rs), and
 [grounding](../src/grounding.rs).
 
@@ -927,10 +924,10 @@ remote employment, multiple campuses and a parent visiting a child's school.
 
 ### Code areas and acceptance
 
-Extend [calendar](../src/connected/questions/calendar.rs),
-[sites](../src/connected/questions/sites.rs),
-[phases](../src/connected/questions/phases.rs),
-[occasions](../src/connected/occasions.rs), and publication/desktop timeline models.
+[Life domains](../src/prediction/domains.rs),
+[places](../src/prediction/geographic.rs),
+[routine](../src/prediction/routine.rs), [periods](../src/prediction/segments.rs),
+and [occasions](../src/connected/occasions.rs).
 
 Acceptance cases cover weekend-shifted parties, nearby birthdays for different
 people, invitation versus attendance, historical/current addresses, moves,
@@ -1013,7 +1010,7 @@ quality. Test rotated/mirrored images and crop-to-source correspondence.
 
 A1 must update `CandidatePlan`, bootstrap expansion, scouting dispatch/validation,
 recovery, follow-up probes, coverage reporting and sample selection together.
-Today candidate plans enumerate only faces/OCR, the native validator treats
+Before this work, candidate plans enumerated only faces/OCR, the native validator treats
 non-face responses as OCR, and selection requires exactly five buckets. Adding
 an animal worker response alone does not make animal-only sources discoverable.
 
@@ -1064,13 +1061,10 @@ compatible generation and cannot mix old/new vectors.
 
 ### Code areas
 
-[Native worker](../native/AtlasNative.swift), [scouting](../src/scouting.rs),
-[sampling](../src/sampling.rs), [profile selection](../src/profile.rs),
-[grounding](../src/grounding.rs), [entity types](../src/connected/types.rs),
-[joint context](../src/connected/context.rs),
-[relationship comparisons](../src/connected/questions/social.rs), and
-desktop report (`VisualProfile.swift`, since removed). Add a dedicated animal identity
-module rather than placing animals inside the existing human `Person` type.
+[Native worker](../native/AtlasNative.swift), [animals](../src/animals.rs) and its
+[modules](../src/animals), [animal findings](../src/prediction/animal_domain.rs),
+[scouting](../src/scouting.rs), [sampling](../src/sampling.rs), and the
+[desktop animal view](../desktop/DossierAnimalView.swift).
 
 ### Acceptance
 
@@ -1268,16 +1262,11 @@ fixtures in C1; tune spans only under a new viewport-policy version.
 
 ### Code areas and acceptance
 
-Map renderer (`DashboardViews.swift`, since removed),
-map bounds (`DashboardData.swift`, since removed),
-report views (`VisualProfile.swift`, since removed),
-[geography](../src/geography.rs), [GPS policy](../src/metadata.rs),
-[local names](../src/localities/site_names.rs),
-[site hypotheses](../src/connected/questions/sites.rs),
-[publication projection](../src/connected/presentation.rs),
-[export](../src/connected/export.rs), and [map data provenance](../data/README.md).
-New map-pack preparation and installation code belongs with existing build and
-resource-management code, with independent data manifests.
+[Renderer](../native/AtlasMap.swift), [map packs and queue](../src/maps),
+[regional preparation](../src/analysis_assets/regional.rs),
+[places](../src/prediction/geographic.rs), [geography](../src/geography.rs),
+[GPS policy](../src/metadata.rs), [desktop map view](../desktop/DossierMapView.swift),
+and [map data provenance](../data/README.md).
 
 Acceptance requires zero pan/zoom actions to understand an individual location,
 legible local labels at normal/Retina sizes, correct differentiation of nearby
@@ -1296,8 +1285,8 @@ for evidence that the source coordinates are equally precise.
 
 Evaluate models early, alongside the first implementation increment. Model
 selection must consider dossier quality, speed, memory, and deployment together.
-The candidate shortlist will be researched when evaluation begins; this plan
-does not assume an untested model is better.
+The [shortlist](predictive-model-animal-decision.md) is recorded but has not been
+compared; this plan does not assume an untested model is better.
 
 ### Baselines and candidate scope
 
@@ -1505,38 +1494,27 @@ not prediction quality. Missing evaluation data leaves the release quality gate
 open while independent engineering can finish. Optional user correction is not
 a substitute for passing that gate.
 
-## Using the existing inspection and correction capabilities
+## Inspection and correction
 
-Evidence browsing is an early optional feature. The broader correction interface
-is a later workstream and does not block automatic dossier delivery.
+The plan expected corrections to individual findings after analysis. The app
+shipped a simpler flow: identity choices are made once, before the analysis they
+affect, and the finished report is read-only.
 
-| User capability | Existing engine surface | Additional implementation |
-| --- | --- | --- |
-| Open supporting image | `extract ASSET --output PATH` | Managed preview cache, lazy loading, archive availability, and source navigation. |
-| Inspect text, metadata, and observations | `inspect ASSET`; `evidence --stage ...` | Typed Swift models, follow-up observation coverage, and publication-aware detail. |
-| Read the dossier and its full claims | `connected-profile`; `published-profile` | A structured prediction projection with stable subjects, source IDs, and periods. |
-| Set a relationship | `review-profile relationship` | Optional directed role picker with a time interval. |
-| Assign home/work/school | `review-profile place_role` | Resolve the selected dossier finding to the underlying supported place claim and basis. |
-| Assign a document subject | `review-profile link_subject` | Optional person picker; predicted associations remain a separate new capability. |
-| Confirm, correct, or reject a claim | `review-profile confirm/correct/reject` | Current claim/basis lookup and conflict handling. |
-| Exclude or restore a source | `exclude ASSET` / `exclude ASSET --restore` (removed: no edits after Continue analysis) | Optional source action and dependent refresh. |
-| Undo an edit | `review-profile undo`; identity `undo` | Separate the two histories and refresh affected views. |
-| Publish an updated dossier | `export-connected-profile` | Recompute dependent work when required, then publish and switch revisions coherently. |
-
-The existing interfaces are implemented in [CLI](../src/main.rs),
-[profile feedback](../src/connected/feedback.rs),
-[relationship review](../src/connected/relationships.rs), and
-[evidence](../src/evidence.rs).
-
-Future edit flow: resolve a live claim and basis, save the edit, invalidate the
-affected derived predictions, perform any necessary bounded recomputation, and
-publish a new revision. A read-only historical report must not be edited in
-place. Existing review operations do not provide this entire desktop workflow
-automatically. Review persistence must also account for changing claim IDs or
-bases after new evidence; an older rejection must not silently disappear through
-prediction regeneration.
+| User capability | Where it is now |
+| --- | --- |
+| Name, merge, split or hide people and pets; mark **This is me**; undo | The **People and animals** review, before **Continue analysis**. |
+| Open a finding's evidence and photo | The report window; `publication-evidence` and `extract-publication-source` on the command line. |
+| Inspect a photo's text, metadata and observations | `inspect ASSET` and `evidence --stage ...`. |
+| Read the saved dossier | The report window; `published-dossier`. |
+| Publish again from saved evidence | `export-dossier`. |
+| Set a relationship or place role, correct or reject a claim, exclude a source | Not available. Start a new run to change who is included. |
 
 ## Delivery milestones and dependencies
+
+The engineering work for every milestone below is done; the parts dropped or
+changed are under [what changed](#what-changed-while-building). Completion gates
+that depend on representative libraries or target hardware are still open; see
+[implementation status](predictive-dossier-progress.md).
 
 | Milestone | Scope | Dependencies | Completion gate |
 | --- | --- | --- | --- |
@@ -1552,7 +1530,7 @@ Model experiments begin in M0 and can inform any milestone. Promotion happens
 when evidence is sufficient; M4 is the release decision, not the start of model
 research. M5 is intentionally outside the required first dossier release.
 
-### Suggested implementation slices
+### Implementation slices
 
 | Slice | Deliverable | Depends on |
 | --- | --- | --- |
@@ -1578,9 +1556,6 @@ research. M5 is intentionally outside the required first dossier release.
 | V1 | Final integrated compatibility/recovery/publication and packaged acceptance. | U3, R2, D1, L1, A2, G1, G2 and E2; full product acceptance keeps unmet provider goals open. |
 | O1 | Optional correction interface and dependent refresh/publication. | U3 and W1; separately prioritized. |
 
-No calendar estimates or staffing assignments are committed here. Size the
-slices after M0 establishes inference costs and candidate deployment feasibility.
-
 M0's core comprises E1's baseline and C0's decisions; F0/G0 are independent
 provider-feasibility tracks. C0 can finish on fictional contract fixtures while
 E1 data is prepared, but R2 cannot claim quality improvement without E1.
@@ -1601,7 +1576,8 @@ claim. V1 integrates these checks; it does not postpone them until release.
 
 New inference, sampling, and workflow policies apply to explicitly versioned
 runs. Preserve existing stage/state wire values and do not reinterpret a saved
-face-review confirmation or frozen allowance. Older publications remain readable.
+face-review confirmation or frozen allowance. Reports from another app version are
+left untouched but not opened.
 Saved runs continue to enforce their model/worker pins; retain the original app
 to finish them when a replacement changes those pins.
 
@@ -1631,22 +1607,11 @@ installation changes require [release validation](releasing.md). Extend the
 [existing evaluation guidance](evaluation.md) with the benchmark definitions and
 promotion results when those are established.
 
-## Decisions for the first implementation increment
+## Next steps
 
-Use the current architecture and model as the initial baseline. Establish typed
-predictions and a person dossier before expanding every heuristic. Start model
-evaluation immediately, keeping model replacement contingent on measured gains.
-Use concise prediction wording in the main UI; detailed confidence presentation
-and correction controls are optional. Make focal-person selection separate from
-owner attribution, and make naming/review optional in the new workflow policy.
+The remaining work is mostly measurement:
 
-Add animal detection to early scouting, then recurring-animal identity and
-household signals. Deliver detailed local location cards as an early UX slice
-alongside the relationship dossier. Improve place naming and precision through
-local regional indexes, with automatic framing at every location entry point.
-
-The first demonstrable result is one person's automatically generated
-relationship dossier with partner/parent/friend candidates, multiple roles,
-relevant periods, and optional supporting photos. Subsequent milestones deepen
-the evidence, connect identity records and recurring animals, improve place
-resolution, and complete the life history.
+1. Prepare representative, annotated libraries and freeze the quality thresholds.
+2. Measure relationships, places, dates and recurring animals against them.
+3. Compare the shortlisted models only once that baseline exists.
+4. Run clean-machine acceptance on an M1 Mac with 16 GB of memory and macOS 15.

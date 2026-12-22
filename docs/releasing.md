@@ -1,6 +1,6 @@
 # Releasing
 
-Use the [source setup](../README.md#build-from-source) and
+Use the [source setup](../CONTRIBUTING.md#build-from-source) and
 [build notes](workflow.md#build-notes) for prerequisites. The app targets Apple
 Silicon M1+, 16 GB RAM, and macOS 15+. It uses ad hoc signing without Developer ID
 or notarization. CI uploads review artifacts. To publish, bump the version in
@@ -134,7 +134,7 @@ analysis on a newer Apple Silicon Mac.
 1. Download through a browser and verify the checksum with
    `shasum -a 256 -c Library-Atlas-VERSION-macOS-arm64.sha256`.
 2. Install in Applications and launch. Follow the README's
-   [per-app opening instructions](../README.md#install) if macOS blocks it.
+   [per-app opening instructions](../README.md#2-install) if macOS blocks it.
 3. Check model download, cancellation, retry, file verification, and reuse after
    quitting/relaunching. Partial downloads must not count as installed. Model
    download and bundled animal/map installation must begin automatically, with

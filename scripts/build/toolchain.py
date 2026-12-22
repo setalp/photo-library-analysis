@@ -23,7 +23,7 @@ def check():
                 'curl', 'patch', 'xcrun', 'codesign', 'ditto')
     missing = [name for name in required if not shutil.which(name)]
     if missing:
-        raise ValueError('Missing build prerequisites: ' + ', '.join(missing) + '. See README.md.')
+        raise ValueError('Missing build prerequisites: ' + ', '.join(missing) + '. See CONTRIBUTING.md.')
     if os.environ.get('CARGO_BUILD_TARGET'):
         raise ValueError('Unset CARGO_BUILD_TARGET for this native ARM64 build; the packaging scripts use target/release.')
     compiler = subprocess.check_output(['xcrun', '--find', 'swiftc'], text=True).strip()
