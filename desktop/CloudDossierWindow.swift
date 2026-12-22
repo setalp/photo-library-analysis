@@ -45,7 +45,7 @@ struct CloudDossierWindow: View {
             }
         } message: {
             Text(
-                "This deletes this dossier and the quiz, your answers included, from this Mac now. Sending again costs about \(CloudModel.dossierPrice) again."
+                "This deletes this dossier and the quiz, your answers included, from this Mac now. Sending again costs about \(cloud.dossier?.cost.map { String(format: "$%.0f", $0) } ?? CloudModel.dossierPriceRange) again."
             )
         }
         .confirmationDialog(
@@ -191,13 +191,6 @@ struct CloudDossierText: View {
                 header
                 ForEach(page.items) { item in
                     BlockView(block: item.block, text: item.text)
-                    ForEach(notes(item.block), id: \.self) { note in
-                        Label(note, systemImage: "exclamationmark.bubble")
-                            .font(.callout).foregroundStyle(.orange)
-                            .padding(8)
-                            .background(
-                                .orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                    }
                 }
                 buildings
                 footer
@@ -245,23 +238,6 @@ struct CloudDossierText: View {
         .padding(.bottom, 6)
     }
 
-    private func notes(_ block: DossierText.Block) -> [String] {
-        var notes: [String] = []
-        let hidden = dossier.notes.hidden.filter { !$0.alsoNamed && block.lines.contains($0.line) }
-        for who in Set(hidden.map(\.who)).sorted() {
-            notes.append(
-                "This names a possible child, sent only as a label (\(who)). It came from Gemini's research, not from what was sent, and it is kept out of the quiz."
-            )
-        }
-        // A "Spot names" line, however it was written: row, bullet or numbered.
-        if let spot = CloudChecks.spotLine(block.text)?.spot,
-            let problem = dossier.notes.clues[spot]
-        {
-            notes.append("\(spot): \(problem)")
-        }
-        return notes
-    }
-
     /// Google Maps' answers, each followed at once by its Google Maps sources, as Google's
     /// terms for Maps answers ask.
     @ViewBuilder private var buildings: some View {
@@ -289,16 +265,9 @@ struct CloudDossierText: View {
         }
     }
 
+    /// No list of sources: the dossier reads as a story. Google's search links stay, as
+    /// Google requires them beside an answer grounded in its search.
     @ViewBuilder private var footer: some View {
-        if !dossier.sources.isEmpty {
-            Text("Sources").font(.title3.weight(.semibold)).padding(.top, 18)
-            ForEach(Array(dossier.sources.enumerated()), id: \.offset) { index, source in
-                if let url = CloudModel.safeLink(source.url) {
-                    Link("\(index + 1). \(source.title)", destination: url)
-                        .help(url.absoluteString)
-                }
-            }
-        }
         if !dossier.suggestions.isEmpty {
             Text("Google searches used").font(.headline).padding(.top, 14)
             SearchSuggestionsView(html: dossier.suggestions.joined(separator: "\n"))
@@ -388,7 +357,8 @@ struct CloudWhosWho: View {
                         ForEach(people, id: \.label) { person in
                             row(
                                 person.label, legend?.explain(person.label) ?? "",
-                                note: personNote(person))
+                                // Only packs made by earlier versions sent people as labels.
+                                note: "sent as a label only")
                         }
                     }
                 }
@@ -402,9 +372,7 @@ struct CloudWhosWho: View {
                 if !places.isEmpty {
                     Section("Places") {
                         ForEach(places) { place in
-                            row(
-                                place.id, legend?.explain(place.id) ?? "",
-                                note: place.exact ? "sent exact" : "sent as the area only")
+                            row(place.id, legend?.explain(place.id) ?? "", note: nil)
                         }
                     }
                 }
@@ -418,12 +386,6 @@ struct CloudWhosWho: View {
             Text("Who's who").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16).padding(.top, 12)
         }
-    }
-
-    private func personNote(_ person: CloudLegend.Person) -> String {
-        if person.label == legend?.unclear { return "unclear who" }
-        if person.possibleChild { return "possibly under 18" }
-        return "sent as a label only"
     }
 
     private func row(_ label: String, _ meaning: String, note: String?) -> some View {

@@ -105,6 +105,10 @@ enum Action {
         /// building. Holds their positions: kept on this Mac, sent only to Google Maps.
         #[arg(long)]
         buildings: Option<PathBuf>,
+        /// Also write the web research requests about the people the owner named, one per
+        /// person, sent before the dossier.
+        #[arg(long)]
+        research: Option<PathBuf>,
     },
     /// Register a relocated original ZIP only after exact saved-source verification.
     LocatePublicationSource {
@@ -513,6 +517,7 @@ fn run() -> Result<()> {
             statements,
             legend,
             buildings,
+            research,
         } => {
             let choices = library_atlas::cloud_pack::Choices::read(&choices)?;
             let packs = library_atlas::maps::cli::default_packs_root().ok();
@@ -523,6 +528,7 @@ fn run() -> Result<()> {
                 (statements, pack.statements_prompt.as_str()),
                 (legend, pack.legend.to_string().as_str()),
                 (buildings, pack.buildings.to_string().as_str()),
+                (research, pack.research.to_string().as_str()),
             ] {
                 if let Some(path) = path {
                     library_atlas::cloud_pack::write_private(&path, text)?;

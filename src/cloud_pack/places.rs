@@ -1,19 +1,29 @@
 //! Spots: each home and work period, and every other located photo grouped
 //! within 75 m. Every spot is sent exactly, with its street and the places the
-//! local map names in and around it, except a school where a possible child
-//! is pictured, which is sent as its general area only. No coordinate or
-//! distance goes into the pack; a home's or workplace's busiest point goes
-//! only to Google Maps, to name the building there (see `map_hints`).
+//! local map names in and around it. No coordinate or distance goes into the
+//! pack; a home's or workplace's busiest point goes only to Google Maps, to
+//! name the building there (see `map_hints`).
 use super::names::fold;
 use super::text::{Line, Source, informative};
 use super::words;
 use crate::maps::FeatureKind;
+use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet};
 
 const GROUP_M: f64 = 75.0;
 const VERY_NEAR_M: f64 = 35.0;
 /// How close photos must be to count towards one point of a home or workplace.
 const POINT_M: f64 = 15.0;
+/// A home or workplace is chosen year by year, so a move in November starts
+/// the new home on 1 January and its first weeks look like another place.
+/// Photos within `EDGE_M` of it in the weeks either side of its period join
+/// it, each within `EDGE_DAYS` of the period or of the last one that joined,
+/// but never past the period of the same kind before or after it, nor more
+/// than `EDGE_MOST_DAYS` from where the period was: a year in which it was
+/// not chosen cannot have been spent there.
+const EDGE_M: f64 = 100.0;
+const EDGE_DAYS: i64 = 92;
+const EDGE_MOST_DAYS: i64 = 366;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SpotKind {
@@ -55,26 +65,21 @@ pub(crate) struct Spot {
     pub(crate) days: BTreeSet<String>,
     pub(crate) time: Option<&'static str>,
     pub(crate) away: bool,
-    /// The nearest district a map names, with its region and country (see
-    /// `where_general`): all the pack says of a spot that is not exact.
+    /// The nearest district a map names, with its region and country: never
+    /// a housing estate (see `maps::nearest_area`), else the nearest town in
+    /// the bundled list.
     pub(crate) general_area: Option<String>,
     /// The neighbourhood the map says the spot is inside.
     pub(crate) area: Option<String>,
-    pub(crate) exact: bool,
     pub(crate) street: Option<String>,
     pub(crate) inside: Vec<String>,
     pub(crate) very_near: Vec<String>,
     pub(crate) nearby: Vec<String>,
-    /// A school or nursery where a possible child is pictured: named only as "a school".
-    pub(crate) child_school: bool,
-    /// That school's names as their distinctive words: text holding every
-    /// word of one is hidden wherever it appears ("St Mary's sports day").
-    pub(crate) school_names: Vec<Vec<String>>,
     pub(crate) clues: Vec<Line>,
     /// The clue that matched a nearby name.
     pub(crate) matched: Option<String>,
     /// The local map's best name for the spot, for the owner's place list on
-    /// this Mac only. Never part of the pack unless the spot is exact.
+    /// this Mac.
     pub(crate) local: Option<String>,
     /// How many of its photos someone else shared into the library.
     pub(crate) shared: usize,
@@ -94,16 +99,6 @@ impl Spot {
             SpotKind::Other => "Place",
         }
     }
-    /// "near Ribeira, Porto, Portugal": the nearest district the maps name
-    /// (never a housing estate; see `maps::nearest_area`), else the nearest
-    /// town in the bundled list, so "near". `area`, the neighbourhood the
-    /// spot is inside, stays out: it can be one housing estate.
-    pub(crate) fn where_general(&self) -> String {
-        match self.general_area.as_deref() {
-            Some(general) => format!("near {general}"),
-            None => "in an unnamed area".into(),
-        }
-    }
 }
 
 pub(crate) struct Inputs<'a> {
@@ -112,15 +107,17 @@ pub(crate) struct Inputs<'a> {
     /// Photos taken on trips.
     pub(crate) away: &'a BTreeSet<String>,
     pub(crate) lines: &'a BTreeMap<String, Vec<Line>>,
-    /// Photos showing someone who could be under 18.
-    pub(crate) child_photos: &'a BTreeSet<String>,
     /// Photos someone else shared into the library.
     pub(crate) others: &'a BTreeSet<String>,
     /// Photos the owner is pictured in.
     pub(crate) owner_pictured: &'a BTreeSet<String>,
 }
 
-fn distance_m(a: [f64; 2], b: [f64; 2]) -> f64 {
+fn parse_day(day: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(day.get(..10)?, "%Y-%m-%d").ok()
+}
+
+pub(crate) fn distance_m(a: [f64; 2], b: [f64; 2]) -> f64 {
     let (la, lb) = (a[0].to_radians(), b[0].to_radians());
     let dlat = lb - la;
     let dlon = (b[1] - a[1]).to_radians();
@@ -308,102 +305,6 @@ const GENERIC: &[&str] = &[
     "national",
     "international",
 ];
-/// Words for schools and school life, matched as whole words.
-const SCHOOL: &[&str] = &[
-    "school",
-    "schools",
-    "nursery",
-    "kindergarten",
-    "preschool",
-    "montessori",
-    "creche",
-    "playschool",
-    "playgroup",
-    "daycare",
-    "academy",
-    "primary",
-    "vidyalaya",
-    "vidyalayam",
-    "gymnasium",
-    "lycee",
-    "kita",
-    "escola",
-    "escuela",
-    "colegio",
-    "ecole",
-    "scuola",
-    "schule",
-    "infant",
-    "infants",
-    "convent",
-    "ptm",
-    "skola",
-    "skole",
-    "szkola",
-    "okul",
-    "sekolah",
-];
-/// The same, written as several words.
-const SCHOOL_PHRASES: &[&str] = &[
-    "day care",
-    "pre school",
-    "sports day",
-    "annual day",
-    "report card",
-    "parent teacher",
-    "class teacher",
-    "first day of school",
-    "school run",
-    "class photo",
-];
-/// Endings of compound words: "Grundschule", "Grundskola", "Playschool".
-const SCHOOL_ENDINGS: &[&str] = &["schule", "school", "skola", "skole"];
-/// Scripts written without spaces: matched anywhere.
-const SCHOOL_SCRIPTS: &[&str] = &[
-    "学校",
-    "小学",
-    "中学",
-    "高校",
-    "幼稚園",
-    "保育園",
-    "幼儿园",
-    "学园",
-    "학교",
-    "유치원",
-    "어린이집",
-    "초등",
-    "विद्यालय",
-    "स्कूल",
-    "पाठशाला",
-    "مدرسة",
-    "школа",
-    "детский сад",
-    "σχολείο",
-];
-pub(crate) fn school_like(text: &str) -> bool {
-    let words = words(text);
-    let joined = format!(" {} ", words.join(" "));
-    let folded = fold(text);
-    words.iter().any(|w| {
-        SCHOOL.contains(&w.as_str())
-            || SCHOOL_ENDINGS
-                .iter()
-                .any(|e| w.len() >= e.len() + 3 && w.ends_with(e))
-    }) || SCHOOL_PHRASES
-        .iter()
-        .any(|p| joined.contains(&format!(" {p} ")))
-        || SCHOOL_SCRIPTS.iter().any(|s| folded.contains(s))
-}
-/// Whether `text` holds every word of any of these names, whole and folded.
-pub(crate) fn names_any(text: &str, names: &[Vec<String>]) -> bool {
-    if names.is_empty() {
-        return false;
-    }
-    let have = words(text);
-    names
-        .iter()
-        .any(|name| !name.is_empty() && name.iter().all(|w| have.contains(w)))
-}
 /// A clue names a place when it holds the whole name, or every distinctive word of it.
 fn clue_names(clue: &str, place: &str) -> bool {
     let clue_words = words(clue);
@@ -460,6 +361,79 @@ pub(crate) fn spots(
             Some((base.first.clone(), base.last.clone())),
         ));
     }
+    // Each period as chosen, before any photo joins it at its edges.
+    let chosen: Vec<Option<(SpotKind, NaiveDate, NaiveDate)>> = raw
+        .iter()
+        .map(|(kind, _, _, period)| {
+            let (first, last) = period.as_ref()?;
+            Some((*kind, parse_day(first)?, parse_day(last)?))
+        })
+        .collect();
+    // Before each period first, back to the end of the same kind's previous
+    // one; then after it, up to the start of the next as it now stands. So a
+    // move in the middle of a year starts the new home then, and later visits
+    // to the old one never stretch it.
+    for after in [false, true] {
+        let starts: Vec<Option<NaiveDate>> = raw
+            .iter()
+            .map(|(_, _, _, period)| period.as_ref().and_then(|(first, _)| parse_day(first)))
+            .collect();
+        for i in 0..raw.len() {
+            let Some((kind, start, end)) = chosen[i] else {
+                continue;
+            };
+            let others = || {
+                (0..raw.len())
+                    .filter(move |&j| j != i)
+                    .filter_map(|j| chosen[j].map(|c| (j, c)))
+            };
+            let bound = if after {
+                others()
+                    .filter(|(_, (k, s, _))| *k == kind && *s > end)
+                    .filter_map(|(j, _)| starts[j])
+                    .min()
+            } else {
+                others()
+                    .filter(|(_, (k, _, e))| *k == kind && *e < start)
+                    .map(|(_, (_, _, e))| e)
+                    .max()
+            };
+            let (_, point, photos, period) = &mut raw[i];
+            let Some((first, last)) = period.as_mut() else {
+                continue;
+            };
+            let mut near: Vec<(NaiveDate, &str)> = inputs
+                .photos
+                .iter()
+                .filter(|p| !taken.contains(&p.id) && distance_m(p.position, *point) <= EDGE_M)
+                .filter_map(|p| Some((parse_day(p.day.as_deref()?)?, p.id.as_str())))
+                .filter(|(d, _)| {
+                    if after {
+                        *d > end && bound.is_none_or(|b| *d < b)
+                    } else {
+                        *d < start && bound.is_none_or(|b| *d > b)
+                    }
+                })
+                .collect();
+            near.sort();
+            if !after {
+                near.reverse();
+            }
+            let (edge, from) = if after { (last, end) } else { (first, start) };
+            let mut reached = from;
+            for (day, id) in near {
+                if (day - reached).num_days().abs() > EDGE_DAYS
+                    || (day - from).num_days().abs() > EDGE_MOST_DAYS
+                {
+                    break;
+                }
+                reached = day;
+                photos.insert(id.to_owned());
+                taken.insert(id.to_owned());
+            }
+            *edge = reached.to_string();
+        }
+    }
     let mut rest: Vec<&Photo> = inputs
         .photos
         .iter()
@@ -488,15 +462,11 @@ pub(crate) fn spots(
                     .flat_map(|p| inputs.lines.get(p).into_iter().flatten())
                     .filter(|l| !l.screen && !l.document)
             };
-            // An album name alone does not make a place worth naming. Found
-            // before a child's school clues go, so spot numbers never depend
-            // on who could be under 18 today.
+            // An album name alone does not make a place worth naming.
             let clue = place_lines().any(|l| l.source != Source::Album);
-            // Where someone who could be under 18 is pictured, no clue names a school.
-            let child = photos.iter().any(|p| inputs.child_photos.contains(p));
             let mut seen = BTreeSet::new();
             let mut clues: Vec<Line> = place_lines()
-                .filter(|l| !(child && school_like(&l.text)) && seen.insert(fold(&l.text)))
+                .filter(|l| seen.insert(fold(&l.text)))
                 .cloned()
                 .collect();
             // Captions first, then signs that say most (up to four words),
@@ -527,13 +497,10 @@ pub(crate) fn spots(
                 away,
                 general_area: general_area(anchor),
                 area: None,
-                exact: false,
                 street: None,
                 inside: vec![],
                 very_near: vec![],
                 nearby: vec![],
-                child_school: false,
-                school_names: vec![],
                 clues,
                 matched: None,
                 local: None,
@@ -545,13 +512,20 @@ pub(crate) fn spots(
         })
         .collect();
     // Homes and work first, then places visited on several days, trip stops
-    // with a clue, and the rest; ties by first day.
+    // with a clue, and the rest; one-day places with nothing read last, as one
+    // line each. Ties by most days, then first day.
     spots.sort_by_key(|(spot, _, clue)| order(spot, *clue));
     for (i, (spot, anchor, _)) in spots.iter_mut().enumerate() {
         spot.id = format!("S{:03}", i + 1);
-        decide(spot, lookup(*anchor), inputs.child_photos);
+        decide(spot, lookup(*anchor));
     }
     spots.into_iter().map(|(s, _, _)| s).collect()
+}
+
+/// A place photographed on one day at most, where nothing worth reading was
+/// read: written as one line (see `brief_line`), after every other place.
+pub(crate) fn brief(spot: &Spot) -> bool {
+    spot.kind == SpotKind::Other && spot.days.len() < 2 && !spot.clues.iter().any(|c| c.worth)
 }
 
 /// `clue`: a caption or sign was read at the spot.
@@ -559,11 +533,11 @@ fn order(spot: &Spot, clue: bool) -> (u8, std::cmp::Reverse<usize>, Option<Strin
     let tier = match spot.kind {
         SpotKind::Home => 0,
         SpotKind::Work => 1,
+        SpotKind::Other if brief(spot) => 6,
         SpotKind::Other if spot.days.len() >= 2 && clue => 2,
         SpotKind::Other if spot.away && clue => 3,
         SpotKind::Other if spot.days.len() >= 2 => 4,
-        SpotKind::Other if clue => 5,
-        SpotKind::Other => 6,
+        SpotKind::Other => 5,
     };
     let first_photo = spot.photos.iter().next().cloned().unwrap_or_default();
     (
@@ -574,13 +548,11 @@ fn order(spot: &Spot, clue: bool) -> (u8, std::cmp::Reverse<usize>, Option<Strin
     )
 }
 
-/// What the pack says of a spot: every spot is exact, except a school where
-/// a possible child is pictured. A home or workplace near one stays exact,
-/// without the school's name.
-fn decide(spot: &mut Spot, nearby: Vec<Nearby>, child_photos: &BTreeSet<String>) {
-    let child = spot.photos.iter().any(|p| child_photos.contains(p));
+/// What the offline map names at a spot: its neighbourhood, street, and the
+/// places it is inside, very near and near.
+fn decide(spot: &mut Spot, nearby: Vec<Nearby>) {
     let mut seen = BTreeSet::new();
-    let mut named: Vec<(u8, String, bool)> = vec![];
+    let mut named: Vec<(u8, String)> = vec![];
     for place in nearby {
         // Addresses carry house numbers.
         if matches!(place.kind, FeatureKind::Address) || place.name.trim().is_empty() {
@@ -602,7 +574,6 @@ fn decide(spot: &mut Spot, nearby: Vec<Nearby>, child_photos: &BTreeSet<String>)
             }
             FeatureKind::Street => {}
             _ => {
-                let school = matches!(place.kind, FeatureKind::Campus) || school_like(&place.name);
                 let ring = if place.contained {
                     0
                 } else if place.distance_m.is_some_and(|d| d <= VERY_NEAR_M) {
@@ -610,49 +581,21 @@ fn decide(spot: &mut Spot, nearby: Vec<Nearby>, child_photos: &BTreeSet<String>)
                 } else {
                     2
                 };
-                named.push((ring, place.name.clone(), school));
+                named.push((ring, place.name.clone()));
             }
         }
     }
     spot.local = named
         .iter()
-        .min_by_key(|(ring, _, _)| *ring)
-        .map(|(_, name, _)| name.clone())
+        .min_by_key(|(ring, _)| *ring)
+        .map(|(_, name)| name.clone())
         .or_else(|| spot.street.clone());
-    if child && named.iter().any(|(_, _, school)| *school) {
-        spot.child_school = true;
-        // The school's own words ("St Mary's"), so a caption naming it
-        // without the word "school" is hidden too.
-        let own: Vec<Vec<String>> = named
-            .iter()
-            .filter(|(_, _, school)| *school)
-            .map(|(_, name, _)| {
-                words(name)
-                    .into_iter()
-                    .filter(|w| {
-                        w.chars().count() >= 3 && !GENERIC.contains(&w.as_str()) && !school_like(w)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|w| !w.is_empty())
-            .collect();
-        spot.school_names = own;
-        named.retain(|(_, _, school)| !school);
-        let hidden = spot.school_names.clone();
-        spot.clues
-            .retain(|c| !school_like(&c.text) && !names_any(&c.text, &hidden));
-    }
     spot.matched = spot
         .clues
         .iter()
-        .find(|c| named.iter().any(|(_, name, _)| clue_names(&c.text, name)))
+        .find(|c| named.iter().any(|(_, name)| clue_names(&c.text, name)))
         .map(|c| c.text.clone());
-    spot.exact = spot.kind != SpotKind::Other || !spot.child_school;
-    if !spot.exact {
-        spot.street = None;
-        return;
-    }
-    for (ring, name, _) in named {
+    for (ring, name) in named {
         match ring {
             0 => spot.inside.push(name),
             1 => spot.very_near.push(name),
@@ -702,17 +645,6 @@ pub(crate) fn map_hints(spot: &Spot) -> String {
     out
 }
 
-/// The general wording for a place the report names: its area when the spot
-/// holding most of its photos is not exact.
-pub(crate) fn spot_for<'a>(spots: &'a [Spot], photos: &BTreeSet<String>) -> Option<&'a Spot> {
-    spots
-        .iter()
-        .map(|s| (s.photos.intersection(photos).count(), s))
-        .filter(|(n, _)| *n > 0)
-        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.id.cmp(&a.1.id)))
-        .map(|(_, s)| s)
-}
-
 fn describe_days(days: &BTreeSet<String>) -> String {
     let days: Vec<&String> = days.iter().collect();
     match days.len() {
@@ -733,37 +665,27 @@ fn describe_days(days: &BTreeSet<String>) -> String {
     }
 }
 
-/// One spot's lines. `filter` hides names and numbers in a clue and drops
-/// the clue when it returns None. Place names are not filtered.
+/// One spot's lines. `filter` hides bank and card numbers in a clue and
+/// drops the clue when it returns None. Place names are not filtered.
 /// The spot's text, and the clue lines it shows (as read, before filtering).
 pub(crate) fn render(
     spot: &Spot,
     findings: &[String],
     filter: &mut dyn FnMut(&str) -> Option<String>,
 ) -> (String, Vec<String>) {
+    if brief(spot) {
+        return (brief_line(spot, findings, filter), vec![]);
+    }
     let mut out = format!("### {} · {}\n", spot.id, spot.kind_name());
     if let Some((first, last)) = &spot.period {
         out.push_str(&format!("- Period: {first} to {last}\n"));
     }
-    if spot.exact {
-        let (at, lists) = map_names(spot);
-        if let Some(at) = at {
-            out.push_str(&format!("- Where: {at}\n"));
-        }
-        for (label, names) in lists {
-            out.push_str(&format!("- {label}: {names}\n"));
-        }
-    } else {
-        out.push_str(&format!(
-            "- Where: exact place kept on the Mac; {}\n",
-            spot.where_general()
-        ));
+    let (at, lists) = map_names(spot);
+    if let Some(at) = at {
+        out.push_str(&format!("- Where: {at}\n"));
     }
-    if spot.child_school {
-        out.push_str(&format!(
-            "- A school {} (name kept on the Mac)\n",
-            spot.where_general()
-        ));
+    for (label, names) in lists {
+        out.push_str(&format!("- {label}: {names}\n"));
     }
     out.push_str(&format!("- Dates: {}\n", describe_days(&spot.days)));
     out.push_str(&format!("- Photos: {}", spot.photos.len()));
@@ -797,6 +719,39 @@ pub(crate) fn render(
         out.push('\n');
     }
     (out, shown)
+}
+
+/// A brief place in one line: "- S700 · Place · 2016-07-09 · 3 photos, mostly
+/// in the evening · Rua Nova, Baixa, near Lisbon · inside: …; very near: …".
+/// Everything a full entry says but the wider list of places nearby.
+fn brief_line(
+    spot: &Spot,
+    findings: &[String],
+    filter: &mut dyn FnMut(&str) -> Option<String>,
+) -> String {
+    let n = spot.photos.len();
+    let mut photos = format!("{n} {}", if n == 1 { "photo" } else { "photos" });
+    if let Some(time) = spot.time {
+        photos.push_str(&format!(", mostly in the {time}"));
+    }
+    let mut parts = vec![
+        format!("{} · {}", spot.id, spot.kind_name()),
+        describe_days(&spot.days),
+        photos,
+    ];
+    let (at, lists) = map_names(spot);
+    parts.extend(at);
+    for (label, names) in lists.into_iter().filter(|(label, _)| *label != "Nearby") {
+        parts.push(format!("{}: {names}", label.to_lowercase()));
+    }
+    if let Some(matched) = spot.matched.as_deref().and_then(&mut *filter) {
+        parts.push(format!("matching clue: {matched}"));
+    }
+    if !findings.is_empty() {
+        parts.push(format!("findings: {}", findings.join(", ")));
+    }
+    parts.extend(shared_note(spot.shared, n, spot.owner_pictured));
+    format!("- {}\n", parts.join(" · "))
 }
 
 /// What to say about photos someone else shared in: where they were taken
@@ -859,6 +814,7 @@ mod tests {
         let mut out = vec![];
         if close(CAFE) || close(FRIEND) {
             out.push(near("Café Lumière", FeatureKind::Building, 20.));
+            out.push(near("Jardim do Carregal", FeatureKind::Park, 80.));
             out.push(near("Rua das Flores", FeatureKind::Street, 10.));
             out.push(near("Cedofeita", FeatureKind::Neighborhood, 0.));
             out.push(near("12 Rua das Flores", FeatureKind::Address, 5.));
@@ -875,7 +831,7 @@ mod tests {
         out
     }
 
-    fn build(lines: BTreeMap<String, Vec<Line>>, children: BTreeSet<String>) -> Vec<Spot> {
+    fn build(lines: BTreeMap<String, Vec<Line>>) -> Vec<Spot> {
         let photos = vec![
             photo("f1", FRIEND, "2021-03-02"),
             photo("s1", SCHOOL_AT, "2023-09-14"),
@@ -895,7 +851,6 @@ mod tests {
             }],
             away: &BTreeSet::new(),
             lines: &lines,
-            child_photos: &children,
             others: &BTreeSet::new(),
             owner_pictured: &BTreeSet::new(),
         };
@@ -919,75 +874,190 @@ mod tests {
             "c1".to_owned(),
             vec![line(Source::Sign, "CAFÉ LUMIÈRE · galão 1,20")],
         )]);
-        let spots = build(lines, BTreeSet::new());
-        assert!(spots.iter().all(|s| s.exact));
-        // A friend's home near a café visited once, with no clue of its own.
+        let spots = build(lines);
+        // A friend's home near a café, on one day with nothing read: one line,
+        // last, with everything but the wider list of places nearby.
         let friend = spots.iter().find(|s| s.photos.contains("f1")).unwrap();
         assert!(!friend.photos.contains("c1") && friend.matched.is_none());
-        let text = render(friend, &[], &mut |s| Some(s.to_owned())).0;
-        assert!(
-            text.contains("- Where: Rua das Flores, Cedofeita, near Porto\n")
-                && text.contains("- Very near: Café Lumière\n"),
-            "{text}"
+        assert!(brief(friend) && friend.id == spots.last().unwrap().id);
+        assert_eq!(friend.nearby, ["Jardim do Carregal"]);
+        let text = render(friend, &["F-02".into()], &mut |s| Some(s.to_owned())).0;
+        assert_eq!(
+            text,
+            format!(
+                "- {} · Place · 2021-03-02 · 1 photo, mostly in the evening · Rua das Flores, Cedofeita, near Porto · very near: Café Lumière · findings: F-02\n",
+                friend.id
+            )
         );
 
+        // A place with a clue keeps its full entry, the wider list included.
         let cafe = spots.iter().find(|s| s.photos.contains("c1")).unwrap();
-        assert!(cafe.exact && cafe.photos.contains("c2"));
+        assert!(cafe.photos.contains("c2") && !brief(cafe));
         let text = render(cafe, &["F-03".into()], &mut |s| Some(s.to_owned())).0;
         assert!(
-            text.contains("Very near: Café Lumière") && text.contains("Matching clue"),
+            text.contains("- Very near: Café Lumière\n")
+                && text.contains("- Nearby: Jardim do Carregal\n")
+                && text.contains("Matching clue"),
             "{text}"
         );
         assert!(!text.contains("12 Rua"), "{text}");
     }
 
     #[test]
-    fn a_childs_school_is_only_a_school_in_its_area() {
-        let lines = BTreeMap::from([
-            (
-                "s1".to_owned(),
-                vec![line(Source::Sign, "Escola Básica do Lumiar — sports day")],
-            ),
-            ("s2".to_owned(), vec![line(Source::Caption, "first day!")]),
-        ]);
-        let spots = build(lines.clone(), BTreeSet::from(["s1".to_owned()]));
-        let school = spots.iter().find(|s| s.photos.contains("s1")).unwrap();
-        let text = render(school, &[], &mut |s| Some(s.to_owned())).0;
-        assert!(
-            school.child_school
-                && !school.exact
-                && !text.contains("Escola")
-                && !text.contains("Lumiar")
-                && text.contains("A school near Porto"),
-            "{text}"
+    fn a_home_takes_in_its_first_weeks_before_new_year() {
+        // About 40 m from home, and about 300 m.
+        let next_door = [HOME[0] + 0.00036, HOME[1]];
+        let down_the_road = [HOME[0] + 0.0027, HOME[1]];
+        let photos = vec![
+            photo("h1", HOME, "2020-01-06"),
+            photo("h2", HOME, "2020-05-04"),
+            photo("moved-in", next_door, "2019-11-21"),
+            photo("settling", HOME, "2019-12-23"),
+            photo("visit", HOME, "2019-03-04"),
+            photo("elsewhere", down_the_road, "2019-12-04"),
+            photo("stayed", HOME, "2020-06-18"),
+        ];
+        let inputs = Inputs {
+            photos,
+            bases: vec![Base {
+                kind: SpotKind::Home,
+                anchor: HOME,
+                photos: vec!["h1".into(), "h2".into()],
+                first: "2020-01-06".into(),
+                last: "2020-05-04".into(),
+            }],
+            away: &BTreeSet::new(),
+            lines: &BTreeMap::new(),
+            others: &BTreeSet::new(),
+            owner_pictured: &BTreeSet::new(),
+        };
+        let found = spots(&inputs, &mut map, &mut |_| Some("Porto".into()));
+        let home = &found[0];
+        assert_eq!(
+            home.period,
+            Some(("2019-11-21".into(), "2020-06-18".into()))
         );
-        // Without a possible child it is named like any other place.
-        let spots = build(lines, BTreeSet::new());
-        let school = spots.iter().find(|s| s.photos.contains("s1")).unwrap();
-        assert!(school.exact && school.inside == ["Escola Básica do Lumiar"]);
+        let ids: Vec<&str> = home.photos.iter().map(String::as_str).collect();
+        assert_eq!(ids, ["h1", "h2", "moved-in", "settling", "stayed"]);
+        // A visit months before, and a spot down the road, stay places of their own.
+        assert!(found.iter().any(|s| s.photos.contains("visit")));
+        assert!(found.iter().any(|s| s.photos.contains("elsewhere")));
     }
 
     #[test]
-    fn spot_numbers_do_not_depend_on_who_could_be_a_child() {
-        // Whether someone is under 18 depends on today's date; spot numbers
-        // stay the same from one day to the next.
+    fn visits_to_a_home_with_none_after_it_stretch_it_a_year_at_most() {
+        // Every two months for three years after the last year it was chosen.
+        let mut photos = vec![
+            photo("o1", HOME, "2018-01-08"),
+            photo("o2", HOME, "2018-12-20"),
+        ];
+        for (i, day) in (0..18).map(|i| {
+            let month = i * 2 % 12 + 1;
+            (i, format!("{}-{month:02}-15", 2019 + i * 2 / 12))
+        }) {
+            photos.push(photo(&format!("v{i}"), HOME, &day));
+        }
+        let inputs = Inputs {
+            photos,
+            bases: vec![Base {
+                kind: SpotKind::Home,
+                anchor: HOME,
+                photos: vec!["o1".into(), "o2".into()],
+                first: "2018-01-08".into(),
+                last: "2018-12-20".into(),
+            }],
+            away: &BTreeSet::new(),
+            lines: &BTreeMap::new(),
+            others: &BTreeSet::new(),
+            owner_pictured: &BTreeSet::new(),
+        };
+        let found = spots(&inputs, &mut map, &mut |_| Some("Porto".into()));
+        assert_eq!(
+            found[0].period,
+            Some(("2018-01-08".into(), "2019-11-15".into()))
+        );
+        assert!(
+            !found[0].photos.contains("v6"),
+            "2020-01-15 is past the year"
+        );
+    }
+
+    #[test]
+    fn a_move_starts_the_new_home_and_later_visits_leave_the_old_one_as_it_was() {
+        // The new home about 1 km from the old one.
+        let new_home = [HOME[0] + 0.01, HOME[1]];
+        let photos = vec![
+            photo("o1", HOME, "2018-01-08"),
+            photo("o2", HOME, "2019-06-30"),
+            photo("n1", new_home, "2020-01-10"),
+            photo("n2", new_home, "2020-12-20"),
+            // At the new home before its year: since the move, and a visit
+            // there before it, while the old home's period ran.
+            photo("before-move", new_home, "2019-05-01"),
+            photo("moved", new_home, "2019-07-10"),
+            photo("settled", new_home, "2019-09-15"),
+            photo("winter", new_home, "2019-11-20"),
+            // At the old home after the move: visits every two months.
+            photo("v1", HOME, "2019-08-20"),
+            photo("v2", HOME, "2019-10-15"),
+            photo("v3", HOME, "2019-12-10"),
+        ];
+        let base = |anchor, ids: [&str; 2], first: &str, last: &str| Base {
+            kind: SpotKind::Home,
+            anchor,
+            photos: ids.map(str::to_owned).to_vec(),
+            first: first.into(),
+            last: last.into(),
+        };
+        let inputs = Inputs {
+            photos,
+            bases: vec![
+                base(HOME, ["o1", "o2"], "2018-01-08", "2019-06-30"),
+                base(new_home, ["n1", "n2"], "2020-01-10", "2020-12-20"),
+            ],
+            away: &BTreeSet::new(),
+            lines: &BTreeMap::new(),
+            others: &BTreeSet::new(),
+            owner_pictured: &BTreeSet::new(),
+        };
+        let found = spots(&inputs, &mut map, &mut |_| Some("Porto".into()));
+        let period = |id: &str| {
+            found
+                .iter()
+                .find(|s| s.photos.contains(id))
+                .and_then(|s| s.period.clone())
+        };
+        // The new home starts when its photos do, after the old one ended.
+        assert_eq!(
+            period("n1"),
+            Some(("2019-07-10".into(), "2020-12-20".into()))
+        );
+        // The old home ends where it did: the visits after the move are not it.
+        assert_eq!(
+            period("o1"),
+            Some(("2018-01-08".into(), "2019-06-30".into()))
+        );
+        assert!(!found[0].photos.contains("v1") && !found[1].photos.contains("before-move"));
+    }
+
+    #[test]
+    fn a_school_is_named_like_any_other_place() {
         let lines = BTreeMap::from([(
             "s1".to_owned(),
             vec![line(Source::Sign, "Escola Básica do Lumiar — sports day")],
         )]);
-        let ids = |children: BTreeSet<String>| -> Vec<(String, BTreeSet<String>)> {
-            build(lines.clone(), children)
-                .into_iter()
-                .map(|s| (s.id, s.photos))
-                .collect()
-        };
-        assert_eq!(ids(BTreeSet::new()), ids(BTreeSet::from(["s1".to_owned()])));
+        let spots = build(lines);
+        let school = spots.iter().find(|s| s.photos.contains("s1")).unwrap();
+        let text = render(school, &[], &mut |s| Some(s.to_owned())).0;
+        assert!(
+            school.inside == ["Escola Básica do Lumiar"] && text.contains("sports day"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn an_exact_spot_the_map_names_nothing_at_has_no_empty_where_line() {
-        let mut spot = build(BTreeMap::new(), BTreeSet::new())[0].clone();
-        assert!(spot.exact);
+    fn a_spot_the_map_names_nothing_at_has_no_empty_where_line() {
+        let mut spot = build(BTreeMap::new())[0].clone();
         (spot.street, spot.area, spot.general_area) = (None, None, None);
         let text = render(&spot, &[], &mut |s| Some(s.to_owned())).0;
         assert!(
@@ -1000,7 +1070,7 @@ mod tests {
 
     #[test]
     fn home_is_named_without_its_house_number_and_comes_first() {
-        let spots = build(BTreeMap::new(), BTreeSet::new());
+        let spots = build(BTreeMap::new());
         assert_eq!(spots[0].kind, SpotKind::Home);
         let text = render(&spots[0], &[], &mut |s| Some(s.to_owned())).0;
         assert!(
@@ -1013,7 +1083,7 @@ mod tests {
     #[test]
     fn no_coordinates_or_distances_are_written() {
         let lines = BTreeMap::from([("c1".to_owned(), vec![line(Source::Sign, "Café Lumière")])]);
-        for spot in build(lines, BTreeSet::new()) {
+        for spot in build(lines) {
             let text = render(&spot, &[], &mut |s| Some(s.to_owned())).0;
             for bad in ["41.1", "-8.6", " m ", "metres", "km"] {
                 assert!(!text.contains(bad), "{bad} in {text}");
@@ -1023,7 +1093,7 @@ mod tests {
 
     #[test]
     fn only_a_home_or_workplace_has_a_point_and_map_hints() {
-        let spots = build(BTreeMap::new(), BTreeSet::new());
+        let spots = build(BTreeMap::new());
         assert_eq!(spots[0].point, Some(HOME));
         assert!(spots[1..].iter().all(|s| s.point.is_none()));
         assert_eq!(

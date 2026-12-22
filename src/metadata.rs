@@ -1,5 +1,5 @@
 use crate::model::{Asset, Metadata};
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Timelike};
+use chrono::{DateTime, Datelike, NaiveDateTime, SecondsFormat, Timelike};
 use serde_json::{Value, json};
 use std::{fs::File, io::BufReader, path::Path};
 
@@ -469,6 +469,27 @@ pub fn clear_placeholder_dates<'a>(assets: impl IntoIterator<Item = &'a mut Asse
     cleared
 }
 
+/// The 1 January a photo `clear_placeholder_dates` left undated was given,
+/// as "YYYY-01-01": 1970 for Unix time zero, else the year of the local New
+/// Year its instant fell on. Read back from the warning it left.
+pub fn cleared_placeholder(asset: &Asset) -> Option<String> {
+    asset.metadata.warnings.iter().find_map(|warning| {
+        let rest = warning.strip_prefix("capture time ")?;
+        if !warning.ends_with("left undated") {
+            return None;
+        }
+        let instant = DateTime::parse_from_rfc3339(rest.split(' ').next()?).ok()?;
+        let year = if epoch_zero(&instant) {
+            1970
+        } else if instant.month() == 12 {
+            instant.year() + 1
+        } else {
+            instant.year()
+        };
+        Some(format!("{year}-01-01"))
+    })
+}
+
 /// Camera EXIF outranks Google's sidecar instant. Disagreement a timezone can
 /// explain keeps the camera's date and is recorded; only disagreement no
 /// timezone explains, or sidecars contradicting each other with no camera
@@ -726,5 +747,9 @@ mod placeholder_tests {
                 .any(|w| w.contains("Unix time zero"))
         );
         assert_eq!(assets[2].capture_day.as_deref(), Some("1969-12-31"));
+        assert_eq!(
+            cleared_placeholder(&assets[0]).as_deref(),
+            Some("1970-01-01")
+        );
     }
 }

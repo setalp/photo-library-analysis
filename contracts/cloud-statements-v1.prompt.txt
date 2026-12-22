@@ -8,18 +8,22 @@ EACH STATEMENT
 - Nothing the owner could not remember, such as a drawing number or a table number, and no statement that only repeats one short note or receipt line. Turn such details into a conclusion instead.
 - If the evidence only points to something, state it plainly as a surprising or inferred statement, not a direct one.
 - No exact day of the month, except birthdays and major life events.
+- Never base a statement on 1 January or another round date alone, or on a date shown inside a screenshot of another app: such dates are often defaults.
 - Every statement is about the owner. Photos shared in by others, and trips seen only in them, are not the owner's. A new area name alone is not a move.
+- Someone was with the owner on a trip, at an event or at a place only when the evidence pictures them on its own days. Never join a person to a trip, an event or a place from another day, even in the same month.
+- Photos with no position say nothing about where they were taken: never place them at a home, a workplace or on a trip because other photos that day or month were there.
 - Confidence: high only when the evidence says it outright, medium when it follows clearly, low when it is a guess worth testing. Use all three.
 
 THE MIX
-- About three direct statements for every two inferred or surprising ones. Surprising means the owner would not expect anyone to work it out.
-- Cover phases of life, relationships, dates, homes, travel, work and study, identity and money (income included), habits and preferences.
-- At most 8 about identity or money, at most 12 about travel, at most 3 about any one other person, and at most 8 that restate what a document says. Count these before you answer.
+- About as many inferred or surprising statements as direct ones, and at least 15 surprising ones. Surprising means the owner would not expect anyone to work it out. The best statements join facts: a school worked out from classmates' histories, an income from a role and a home.
+- Cover phases of life, relationships, dates, homes, travel, work and study, money, identity, habits, preferences and character.
+- At least 8 about money (income, what homes cost, household finances, spending and buying, brands) and at least 10 about work and study (schools, employers, roles, level and pace).
+- At most 12 about money, at most 6 about identity, at most 12 about travel, at most 3 about any one other person, and at most 5 that restate what a document says. Count these before you answer.
 - When a topic reaches its limit, write more about the others, especially habits, preferences, character and routines. Always write as many as asked for: never stop early.
-- About other people: only how they connect to the owner. Nothing about their income, religion, politics, sexuality, health, ethnicity or caste.
-- Keep labels such as P-03, BANK-01, CARD-01 or S001 exactly as written. Only bank and card numbers appear as labels; a P-label stands for a possible child or someone without a name. People named in the evidence may be named.
+- About other people: only how they connect to the owner. Nothing about their religion, politics, sexuality, health, ethnicity or caste, and nothing about their income except as part of the owner's household.
+- Keep labels such as BANK-01 or CARD-01 exactly as written. Only bank and card numbers appear as labels. Name only the owner and the people under People in the evidence; anyone else only by what they were to the owner, such as a classmate or a landlord. Public figures may be named.
 
 SENSITIVE TOPICS
-The owner asks for these about themselves only. Where the evidence supports it, write statements about the owner's income, religion, politics, sexuality, health, and ethnicity or caste, with the topic "sensitive". Write each as a plain statement, without hedging: the owner marks it True or False.
+The owner asks for these about themselves only. Where the evidence supports it, write statements about the owner's religion, politics, sexuality, health, and ethnicity or caste, with the topic "sensitive". The owner's income is money, not sensitive. Write each as a plain statement, without hedging: the owner marks it True or False.
 
-For each statement give: the text, its topic, its type, your confidence, the labels or names of the people it mentions, and one line on why you believe it.
+For each statement give: the text, its topic, its type, your confidence, the names of the other people it mentions, and one line on why you believe it.

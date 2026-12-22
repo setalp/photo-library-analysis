@@ -14,7 +14,7 @@ enum Fixture {
         - Corvane Vantoskey: the owner, pictured on 310 days
         - Ottilie Brack: a colleague, pictured on 64 days
         - Maelis Quorndon: a friend, pictured on 41 days
-        - P-12: possibly under 18, pictured on 9 days
+        - Pim Brack: possibly under 18, researched lightly, pictured on 9 days
 
         ## Labels
         - BANK-01: bank account, on a statement photographed in 2021
@@ -52,17 +52,13 @@ enum Fixture {
         ## People and how they connect
         - Ottilie Brack: a colleague; a public profile lists the same studio.
         - Maelis Quorndon: a close friend.
-        - P-12: a younger relative seen at family meals; Pim is named on a public page.
+        - Pim Brack: a younger relative seen at family meals.
 
         ## Habits and interests
         Weekend walks by the river, coffee at the same café, and film photography.
 
         ## What is uncertain
         Whether S002 was a one-off visit or a regular stop.
-
-        ## Spot names
-        S001 | confirmed | Rua das Flores building | none | "Rua das Flores" street sign
-        S002 | confirmed | Cafe Lumen | Cafe Sol | "Lumen Bakery" receipt
         """
 
     static let suggestion = """
@@ -88,12 +84,12 @@ enum Fixture {
             as: UTF8.self)
     }
 
-    /// 98 statements unless asked otherwise: one hedged and one naming a possible child, so
-    /// 96 pass.
+    /// 98 statements unless asked otherwise: one hedged and one with an exact day, so 96
+    /// pass.
     static func firstStatements(_ count: Int = 98) -> String {
         var rows = (1...count).map { statement($0, topic: $0 % 10 == 0 ? "travel" : "habit") }
         rows[2]["text"] = "You probably prefer tea to coffee every morning."
-        rows[9]["text"] = "You and Pim went to the same school."
+        rows[9]["text"] = "You moved into the flat near the river on 3 March."
         return statements(rows)
     }
     static var replacementStatements: String {
@@ -105,6 +101,8 @@ enum Fixture {
 final class FakeCloudEngine: EngineCalling, @unchecked Sendable {
     private let lock = NSLock()
     private var log: [[String]] = []
+    /// The web research requests it writes: none unless a check asks for them.
+    var research: [[String: Any]] = []
     var calls: [[String]] { lock.withLock { log } }
 
     func resetCancellation() {}
@@ -139,15 +137,16 @@ final class FakeCloudEngine: EngineCalling, @unchecked Sendable {
         try write("--send", Fixture.send)
         try write("--statements", Fixture.statementsPrompt)
         try write("--buildings", json(["version": "cloud-pack-v1", "spots": Self.buildings]))
+        try write("--research", json(["version": "cloud-pack-v1", "people": research]))
         let spots: [[String: Any]] = [
             [
-                "id": "S001", "kind": "home", "exact": true, "town": "Lisbon",
+                "id": "S001", "kind": "home", "town": "Lisbon",
                 "local": "Rua das Flores building",
             ],
-            ["id": "S002", "kind": "place", "exact": true, "town": "Porto", "local": "Cafe Lumen"],
+            ["id": "S002", "kind": "place", "town": "Porto", "local": "Cafe Lumen"],
         ]
         let legend: [String: Any] = [
-            "version": "cloud-pack-v1", "unclear": "P-00", "spots": spots,
+            "version": "cloud-pack-v1", "spots": spots,
             "values": [
                 "BANK-01": [
                     "value": "PT50 0002 0123 1234 5678 9015 4",
@@ -155,16 +154,18 @@ final class FakeCloudEngine: EngineCalling, @unchecked Sendable {
                 ]
             ],
             "people": [
-                [
-                    "label": "Corvane Vantoskey", "name": "Corvane Vantoskey", "owner": true,
-                    "possible_child": false,
-                ],
-                ["label": "P-12", "name": "Pim Brack", "owner": false, "possible_child": true],
+                ["label": "Corvane Vantoskey", "name": "Corvane Vantoskey", "owner": true]
             ],
         ]
         try write("--legend", json(legend))
         return Data(#"{"version":"cloud-pack-v1","characters":900}"#.utf8)
     }
+
+    /// Two people to research, for the checks that ask for them.
+    static let people: [[String: Any]] = [
+        ["id": "R01", "name": "Rina Ferreira", "input": "Research R01: Rina Ferreira, 2019-2024"],
+        ["id": "R02", "name": "Samuel Okafor", "input": "Research R02: Samuel Okafor, 2021"],
+    ]
 
     /// One Google Maps request per home and workplace.
     static let buildings: [[String: Any]] = [
@@ -197,12 +198,20 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
     /// Maps requests are held by `holdBuildings` instead.
     var hold = false
     var holdBuildings = false
+    /// Research requests stay "in_progress" while this is set.
+    var holdResearch = false
     /// Spots whose Google Maps request fails.
     var failSpots = Set<String>()
+    /// Spots whose start request is lost on the way, so no job number comes back.
+    var loseSpots = Set<String>()
     var deletedJobs: Set<String> { lock.withLock { deleted } }
     var blockDossier = false
+    /// The dossier ends at Google without a result.
+    var failDossier = false
     /// How many statements the first statements reply holds.
     var firstCount = 98
+    /// Both statements replies come back as an empty list.
+    var emptyStatements = false
 
     var requests: [Request] { lock.withLock { log } }
     func started(_ kind: String) -> [Request] {
@@ -238,13 +247,30 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
                 }
                 if !held { start.resume() }
             }
+            let body =
+                request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) }
+                as? [String: Any] ?? [:]
+            if lock.withLock({ loseSpots.contains(Self.spot(body)) }) {
+                throw URLError(.notConnectedToInternet)
+            }
         }
         return try lock.withLock { try handle(request) }
+    }
+
+    /// The spot a building or research request is about, else "".
+    static func spot(_ body: [String: Any]) -> String {
+        let input = body["input"] as? String ?? ""
+        switch kind(body) {
+        case "building": return String(input.prefix { $0 != " " })
+        case "research": return String(input.dropFirst(9).prefix(3))
+        default: return ""
+        }
     }
 
     static func kind(_ body: [String: Any]) -> String {
         let tools = (body["tools"] as? [[String: Any]] ?? []).compactMap { $0["type"] as? String }
         if tools.contains("google_maps") { return "building" }
+        if (body["input"] as? String)?.hasPrefix("Research ") == true { return "research" }
         if body["tools"] != nil { return "dossier" }
         let input = body["input"] as? String ?? ""
         return input.contains("ALREADY WRITTEN") ? "replacements" : "statements"
@@ -282,9 +308,7 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
             created += 1
             let id = "job\(created)"
             kinds[id] = Self.kind(body)
-            if kinds[id] == "building" {
-                spots[id] = String((body["input"] as? String ?? "").prefix { $0 != " " })
-            }
+            spots[id] = Self.spot(body)
             return (Data(#"{"id":"\#(id)","status":"in_progress"}"#.utf8), 200)
         case "POST":
             cancelled.insert(String(path.split(separator: "/")[1]))
@@ -295,21 +319,37 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
         default:
             let id = String(path.split(separator: "/")[1])
             if cancelled.contains(id) { return (Self.reply(id, "cancelled", ""), 200) }
-            let building = kinds[id] == "building"
-            if building ? holdBuildings : hold { return (Self.reply(id, "in_progress", ""), 200) }
+            let held =
+                switch kinds[id] {
+                case "building": holdBuildings
+                case "research": holdResearch
+                default: hold
+                }
+            if held { return (Self.reply(id, "in_progress", ""), 200) }
             switch kinds[id] {
+            case "research":
+                let person = spots[id] ?? ""
+                if failSpots.contains(person) { return (Self.reply(id, "failed", ""), 200) }
+                return (
+                    Self.reply(id, "completed", "\(person) | studied at Escola Lumen", web: true),
+                    200
+                )
             case "building":
                 let spot = spots[id] ?? ""
                 if failSpots.contains(spot) { return (Self.reply(id, "failed", ""), 200) }
                 return (Self.reply(id, "completed", Self.answer(spot), maps: true), 200)
             case "dossier":
+                if failDossier { return (Self.reply(id, "failed", ""), 200) }
                 return (
                     Self.reply(id, "completed", blockDossier ? "" : Fixture.dossier, web: true), 200
                 )
             case "replacements":
-                return (Self.reply(id, "completed", Fixture.replacementStatements), 200)
+                let text = emptyStatements ? Fixture.statements([]) : Fixture.replacementStatements
+                return (Self.reply(id, "completed", text), 200)
             default:
-                return (Self.reply(id, "completed", Fixture.firstStatements(firstCount)), 200)
+                let text =
+                    emptyStatements ? Fixture.statements([]) : Fixture.firstStatements(firstCount)
+                return (Self.reply(id, "completed", text), 200)
             }
         }
     }

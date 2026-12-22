@@ -155,13 +155,94 @@ pub fn typed_in(sources: &BTreeMap<String, Asset>) -> BTreeSet<String> {
         .collect()
 }
 
+/// A camera's photos are dated by a reset clock when they start on a
+/// 1 January, the default most cameras fall back to, with nothing from that
+/// camera in the `RESET_GAP_DAYS` before; end within `RESET_RUN_DAYS` of it;
+/// and are followed by a gap of at least `RESET_GAP_DAYS` and then more of
+/// its photos. The run is then dated long before the camera's real use. A
+/// camera also used in the weeks before New Year is never reset, nor one with
+/// such runs in two years or more: a reset clock falls back to the same
+/// default, so that is a camera taken out on New Year's Day. Phones set their
+/// own clocks, so this is mostly old cameras.
+const RESET_GAP_DAYS: i64 = 180;
+const RESET_RUN_DAYS: i64 = 31;
+
+/// Photos dated by a camera whose clock had been reset (see `RESET_GAP_DAYS`):
+/// their day is not when they were taken.
+pub fn clock_resets(sources: &BTreeMap<String, Asset>) -> BTreeSet<String> {
+    let mut cameras = BTreeMap::<(&str, &str), Vec<(NaiveDate, &str)>>::new();
+    for asset in sources.values().filter(|a| !a.date_conflict) {
+        if dated(asset) != Dated::Taken {
+            continue;
+        }
+        let Some(day) = asset.capture_day.as_deref().and_then(parse) else {
+            continue;
+        };
+        let exif = |field: &str| {
+            asset
+                .metadata
+                .values
+                .iter()
+                .find(|v| v.source == "exif" && v.field == field)
+                .and_then(|v| v.value.as_str())
+        };
+        let Some(model) = exif("camera_model") else {
+            continue;
+        };
+        let make = exif("camera_make").unwrap_or_default();
+        cameras
+            .entry((make, model))
+            .or_default()
+            .push((day, &asset.id));
+    }
+    let mut reset = BTreeSet::new();
+    for photos in cameras.values_mut() {
+        photos.sort();
+        let mut runs = vec![];
+        let mut i = 0;
+        while i < photos.len() {
+            let start = photos[i].0;
+            let new_year = start.month() == 1 && start.day() == 1;
+            let alone = i == 0 || (start - photos[i - 1].0).num_days() >= RESET_GAP_DAYS;
+            if !(new_year && alone) {
+                i += 1;
+                continue;
+            }
+            let mut end = i;
+            while photos
+                .get(end + 1)
+                .is_some_and(|(day, _)| (*day - photos[end].0).num_days() < RESET_GAP_DAYS)
+            {
+                end += 1;
+            }
+            if end + 1 < photos.len() && (photos[end].0 - start).num_days() <= RESET_RUN_DAYS {
+                runs.push(i..=end);
+            }
+            i = end + 1;
+        }
+        let years: BTreeSet<i32> = runs
+            .iter()
+            .map(|run| photos[*run.start()].0.year())
+            .collect();
+        if years.len() == 1 {
+            for run in runs {
+                reset.extend(photos[run].iter().map(|(_, id)| (*id).to_owned()));
+            }
+        }
+    }
+    reset
+}
+
 /// The photos the day counts use, each with whether its camera dated it:
-/// screenshots, scans and dates typed in by hand are left out.
+/// screenshots, scans, dates typed in by hand and dates from a reset camera
+/// clock are left out.
 pub fn counted(sources: &BTreeMap<String, Asset>) -> BTreeMap<String, bool> {
     let typed = typed_in(sources);
+    let reset = clock_resets(sources);
     sources
         .values()
         .filter(|a| !a.date_conflict && a.capture_day.as_deref().and_then(parse).is_some())
+        .filter(|a| !reset.contains(&a.id))
         .filter_map(|asset| match dated(asset) {
             Dated::Taken => Some((asset.id.clone(), true)),
             Dated::Sidecar if !typed.contains(&asset.id) => Some((asset.id.clone(), false)),
@@ -460,6 +541,50 @@ mod tests {
             gps_conflict: false,
             origin: "unknown".into(),
         }
+    }
+
+    fn camera(id: &str, day: &str, model: &str) -> Asset {
+        let mut asset = photo(id, day, true, None);
+        asset.metadata.add("exif", "camera_model", model);
+        asset
+    }
+
+    #[test]
+    fn a_reset_camera_clock_is_told_from_a_real_new_year() {
+        let mut sources = BTreeMap::new();
+        let mut add = |asset: Asset| {
+            sources.insert(asset.id.clone(), asset);
+        };
+        // Reset: New Year's Day of 2004, then nothing until 2006.
+        for n in 0..10 {
+            add(camera(&format!("reset-{n}"), "2004-01-01", "Snapper 1"));
+        }
+        add(camera("reset-next-day", "2004-01-03", "Snapper 1"));
+        add(camera("real-use", "2006-04-22", "Snapper 1"));
+        // A real New Year: the same camera took photos in December too.
+        add(camera("december", "2012-12-19", "Snapper 2"));
+        add(camera("new-year", "2013-01-01", "Snapper 2"));
+        add(camera("later", "2013-08-27", "Snapper 2"));
+        // A camera's only photo says nothing about its clock.
+        add(camera("only", "1999-01-01", "Snapper 3"));
+        // A long first run from 1 January is a camera bought then.
+        add(camera("bought", "2016-01-01", "Snapper 4"));
+        add(camera("used", "2016-03-02", "Snapper 4"));
+        add(camera("stored", "2017-06-11", "Snapper 4"));
+        // Taken out on New Year's Day only, year after year.
+        for year in 2001..2005 {
+            add(camera(
+                &format!("party-{year}"),
+                &format!("{year}-01-01"),
+                "Snapper 5",
+            ));
+        }
+        let reset = clock_resets(&sources);
+        let mut expected: BTreeSet<String> = (0..10).map(|n| format!("reset-{n}")).collect();
+        expected.insert("reset-next-day".into());
+        assert_eq!(reset, expected);
+        let counted = counted(&sources);
+        assert!(!counted.contains_key("reset-0") && counted.contains_key("new-year"));
     }
 
     #[test]

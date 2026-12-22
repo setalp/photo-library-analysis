@@ -11,7 +11,7 @@ enum DossierText {
         case numbered(String)
         case quote
         case rule
-        /// A line of the "Spot names" answers, or another line with columns.
+        /// A line with columns, such as one of Google Maps' answers.
         case row
     }
     struct Block: Identifiable, Equatable, Sendable {

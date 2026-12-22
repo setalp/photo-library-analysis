@@ -1,10 +1,11 @@
-//! Who is in the pack and what each is called. The owner and every named
-//! adult are called by their name, and an adult with a full name is
-//! researched lightly; possible children and people without a name are
-//! P-labels. Every name ever given to a possible child is collected, so a
-//! renamed or merged one is still hidden. Life-stage readings flag anyone who
-//! could be under 18 today.
-use super::names::{NamedPerson, Names, UNCLEAR, fold};
+//! Who is in the pack and what each is called: the owner, and everyone the
+//! owner named, by that name. Everyone else is left out entirely: people
+//! without a name, and names read from documents, unless the name is the
+//! owner's or one the owner gave someone (then it is them). The text such a
+//! name was read from is still sent as photo text. Names are never hidden: a
+//! possible child named at review is sent too, and researched lightly.
+//! Life-stage readings flag anyone who could be under 18 today.
+use super::names::fold;
 use super::{Choices, Dates, words};
 use crate::prediction::{
     EntityOrigin, EvidenceFeature, index::EvidenceIndex, pair_scene, relationship_scene,
@@ -14,53 +15,41 @@ use anyhow::Result;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// People with no name are counted by label when pictured on this many days.
-const LISTED_DAYS: usize = 3;
-
 #[derive(Clone, Debug)]
 pub(crate) struct Person {
     pub(crate) id: String,
-    /// What the pack calls them: their name, or P-NN for a possible child or
-    /// someone without a name.
+    /// What the pack calls them: their name, or "the owner" for an owner
+    /// without one.
     pub(crate) label: String,
-    /// The name given at review or read from documents.
+    /// The name given at review.
     pub(crate) name: Option<String>,
     pub(crate) owner: bool,
-    /// Researched lightly on the web: an adult the owner named with a full
-    /// name of two words or more, not read only from documents.
+    /// Researched on the web: anyone but the owner with a full name of two
+    /// words or more; a possible child only lightly.
     pub(crate) researched: bool,
-    pub(crate) from_documents: bool,
     pub(crate) photos: usize,
     pub(crate) days: usize,
     /// The first and last year they are pictured, for the pack's people part.
     pub(crate) years: Option<(i32, i32)>,
     pub(crate) possible_child: bool,
 }
-impl Person {
-    /// Counted by label in the pack: the owner, anyone named, and anyone
-    /// pictured on `LISTED_DAYS` days or more.
-    pub(crate) fn listed(&self) -> bool {
-        self.owner || self.name.is_some() || self.days >= LISTED_DAYS
-    }
-    /// Whose names are hidden: a possible child.
-    pub(crate) fn hidden(&self) -> bool {
-        !self.owner && self.possible_child
-    }
-    /// Called by a P-label in the pack: a possible child, or someone without a name.
-    pub(crate) fn labelled(&self) -> bool {
-        !self.owner && (self.possible_child || self.name.is_none())
-    }
-}
 
 pub(crate) struct People {
     pub(crate) list: Vec<Person>,
-    pub(crate) names: Names,
     /// The owner's other names in the run (see `owner_names`), for the web research.
     pub(crate) owner_names: Vec<String>,
     by_id: BTreeMap<String, usize>,
+    /// Names read from documents that are only the owner's own name: the owner.
+    as_owner: BTreeSet<String>,
+    /// Names read from documents that are a name the owner gave someone: that
+    /// person's id.
+    as_named: BTreeMap<String, String>,
+    /// People left out: no name, or a name read from documents that is not
+    /// the owner's or one the owner gave.
+    left_out: BTreeSet<String>,
 }
 impl People {
-    pub(crate) fn new(list: Vec<Person>, names: Names) -> Self {
+    pub(crate) fn new(list: Vec<Person>) -> Self {
         let by_id = list
             .iter()
             .enumerate()
@@ -68,9 +57,11 @@ impl People {
             .collect();
         People {
             list,
-            names,
             owner_names: vec![],
             by_id,
+            as_owner: BTreeSet::new(),
+            as_named: BTreeMap::new(),
+            left_out: BTreeSet::new(),
         }
     }
     pub(crate) fn get(&self, id: &str) -> Option<&Person> {
@@ -78,6 +69,28 @@ impl People {
     }
     pub(crate) fn owner(&self) -> Option<&Person> {
         self.list.iter().find(|p| p.owner)
+    }
+    /// What the pack calls this person, or None for someone left out.
+    pub(crate) fn label(&self, id: &str) -> Option<String> {
+        match self.get(id) {
+            Some(person) => Some(person.label.clone()),
+            None if self.as_owner.contains(id) => {
+                Some(self.owner().map_or("the owner".into(), |o| o.label.clone()))
+            }
+            None => self
+                .as_named
+                .get(id)
+                .and_then(|named| self.get(named))
+                .map(|p| p.label.clone()),
+        }
+    }
+    /// Someone the pack leaves out: no finding or line about them is sent.
+    pub(crate) fn left_out(&self, id: &str) -> bool {
+        self.left_out.contains(id)
+    }
+    #[cfg(test)]
+    pub(crate) fn leave_out(&mut self, id: &str) {
+        self.left_out.insert(id.to_owned());
     }
 }
 
@@ -104,17 +117,23 @@ pub(crate) fn collect(
     let readings = age_readings(store, index, dates)?;
 
     let mut list = Vec::new();
+    let mut left_out = BTreeSet::new();
+    // Names read from documents: the owner, someone the owner named, or no one.
+    let mut documents: Vec<(&String, &str)> = Vec::new();
     for (id, entity) in &index.entities {
-        let documentary = match entity.origin {
-            EntityOrigin::FaceCluster => false,
-            EntityOrigin::Documentary => true,
+        match entity.origin {
+            EntityOrigin::FaceCluster => {}
+            EntityOrigin::Documentary => {
+                documents.push((id, entity.display_label.trim()));
+                continue;
+            }
             _ => continue,
-        };
-        let name = if documentary {
-            Some(entity.display_label.trim().to_owned()).filter(|n| !n.is_empty())
-        } else {
-            current.get(id.as_str()).map(|s| s.to_string())
-        };
+        }
+        let name = current.get(id.as_str()).map(|s| s.to_string());
+        if name.is_none() && !entity.owner {
+            left_out.insert(id.clone());
+            continue;
+        }
         let photos = index.appearances.get(id).map_or(0, BTreeSet::len);
         let years = index.appearances.get(id).and_then(|assets| {
             let years: Vec<i32> = assets.iter().filter_map(|a| dates.year(a)).collect();
@@ -128,7 +147,6 @@ pub(crate) fn collect(
             name,
             owner: entity.owner,
             researched: false,
-            from_documents: documentary,
             photos,
             days: entity.distinct_days,
             years,
@@ -136,59 +154,94 @@ pub(crate) fn collect(
         });
     }
     let known = known_names(store, index, &groups)?;
-    let child_names = hidden_names(&list, &known);
-    let owner_names = owner_names(list.iter().find(|p| p.owner), &known, &child_names);
-    // A name read from documents that is only the owner's own name is not a person.
-    let owner_words: BTreeSet<String> = list
+    let owner_names = owner_names(list.iter().find(|p| p.owner), &known);
+    let all_owner_names: Vec<&str> = list
         .iter()
         .filter(|p| p.owner)
         .filter_map(|p| p.name.as_deref())
         .chain(owner_names.iter().map(String::as_str))
-        .flat_map(name_words)
         .collect();
-    list.retain(|p| {
-        !(p.from_documents && p.name.as_deref().is_some_and(|n| subset(n, &owner_words)))
-    });
-    taken_for_children(&mut list, &child_names);
+    let (as_owner, as_named, documents_out) = documents_of(&documents, &list, &all_owner_names);
+    left_out.extend(documents_out);
 
-    // Most-pictured first, so the numbers mean the same thing for the same library.
+    // Most-pictured first, so the list reads the same way for the same library.
     list.sort_by(|a, b| {
         (
-            a.from_documents,
             std::cmp::Reverse(a.days),
             std::cmp::Reverse(a.photos),
             &a.id,
         )
             .cmp(&(
-                b.from_documents,
                 std::cmp::Reverse(b.days),
                 std::cmp::Reverse(b.photos),
                 &b.id,
             ))
     });
-    let mut next = 0;
     for person in &mut list {
-        // Research needs a full name, given in Photos: two words or more.
+        // Research needs a full name.
         person.researched = !person.owner
-            && !person.from_documents
-            && !person.possible_child
             && person
                 .name
                 .as_deref()
-                .is_some_and(|n| name_words(n).len() >= 2);
-        person.label = if person.owner {
-            person.name.clone().unwrap_or_else(|| "the owner".into())
-        } else if let Some(name) = person.name.clone().filter(|_| !person.possible_child) {
-            name
-        } else {
-            next += 1;
-            format!("P-{next:02}")
-        };
+                .is_some_and(|n| full_name(&bare_words(n)));
+        person.label = person.name.clone().unwrap_or_else(|| "the owner".into());
     }
-    let names = Names::new(&named_people(&list, &known));
-    let mut people = People::new(list, names);
+    let mut people = People::new(list);
     people.owner_names = owner_names;
+    people.as_owner = as_owner;
+    people.as_named = as_named;
+    people.left_out = left_out;
     Ok(people)
+}
+
+/// Whose each name read from documents is: someone's the owner named when it
+/// is their name, titles and case aside; else the owner's when it is a full
+/// name and every word is one of the owner's names (`owner_names`); else no
+/// one's, and it is left out. A name the owner gave two people is no one's,
+/// and so is one that is both someone's and the owner's own: a father "Idris
+/// Bello" is never his son "Tariq Idris Bello". Returns the owner's, the
+/// named people's (with whose) and the left out.
+fn documents_of(
+    documents: &[(&String, &str)],
+    list: &[Person],
+    owner_names: &[&str],
+) -> (BTreeSet<String>, BTreeMap<String, String>, BTreeSet<String>) {
+    let owner_words: BTreeSet<String> = owner_names.iter().copied().flat_map(name_words).collect();
+    let owner_full: BTreeSet<BTreeSet<String>> =
+        owner_names.iter().copied().map(bare_words).collect();
+    let mut given = BTreeMap::<BTreeSet<String>, Option<&str>>::new();
+    for person in list.iter().filter(|p| !p.owner) {
+        if let Some(name) = person.name.as_deref() {
+            given
+                .entry(bare_words(name))
+                .and_modify(|id| *id = None)
+                .or_insert(Some(&person.id));
+        }
+    }
+    let mut as_owner = BTreeSet::new();
+    let mut as_named = BTreeMap::new();
+    let mut out = BTreeSet::new();
+    for (id, name) in documents {
+        let words = bare_words(name);
+        let given = Some(&words)
+            .filter(|w| !w.is_empty())
+            .and_then(|w| given.get(w));
+        match given {
+            Some(Some(named)) if !owner_full.contains(&words) => {
+                as_named.insert((*id).clone(), (*named).to_owned());
+            }
+            Some(_) => {
+                out.insert((*id).clone());
+            }
+            None if subset(name, &owner_words) => {
+                as_owner.insert((*id).clone());
+            }
+            None => {
+                out.insert((*id).clone());
+            }
+        }
+    }
+    (as_owner, as_named, out)
 }
 
 /// A name's words of two letters or more, folded.
@@ -198,71 +251,57 @@ fn name_words(name: &str) -> Vec<String> {
         .filter(|w| w.chars().count() >= 2)
         .collect()
 }
-fn subset(name: &str, kept: &BTreeSet<String>) -> bool {
-    let w = name_words(name);
-    !w.is_empty() && w.iter().all(|w| kept.contains(w))
-}
-/// Whether `name` holds every word of any of these full names (two words or more).
-fn holds_any(name: &str, full_names: &[Vec<String>]) -> bool {
-    let have: BTreeSet<String> = name_words(name).into_iter().collect();
-    full_names
-        .iter()
-        .any(|f| f.len() >= 2 && f.iter().all(|w| have.contains(w)))
-}
-
-/// Every name a possible child has held: their own, and each the run's
-/// history gave them.
-fn hidden_names(list: &[Person], known: &[Known]) -> Vec<String> {
-    let children: BTreeSet<&str> = list
-        .iter()
-        .filter(|p| p.hidden())
-        .map(|p| p.id.as_str())
-        .collect();
-    list.iter()
-        .filter(|p| p.hidden())
-        .filter_map(|p| p.name.clone())
-        .chain(
-            known
-                .iter()
-                .filter(|k| k.person.as_deref().is_some_and(|p| children.contains(p)))
-                .map(|k| k.name.clone()),
-        )
+/// A name's words without titles: "Ms JO RIVERS" and "Jo Rivers" are one name.
+pub(super) fn bare_words(name: &str) -> BTreeSet<String> {
+    name_words(name)
+        .into_iter()
+        .filter(|w| !TITLES.contains(&w.as_str()))
         .collect()
 }
-
-/// Anyone else whose name holds a possible child's full name is taken for
-/// that child and hidden too: "Mia Ferreira" read from her school report, or
-/// an adult given her name. Only the owner keeps their own name.
-fn taken_for_children(list: &mut [Person], child_names: &[String]) {
-    let full: Vec<Vec<String>> = child_names.iter().map(|n| name_words(n)).collect();
-    for person in list.iter_mut().filter(|p| !p.owner && !p.possible_child) {
-        if person.name.as_deref().is_some_and(|n| holds_any(n, &full)) {
-            person.possible_child = true;
-        }
-    }
+/// Whether `name` is a full name, titles and initials aside, and every word
+/// is one of `kept`: "Mr Jo Rivers" is Jo Rivers. One word alone ("Mr
+/// Rivers", "R. RIVERS") may be anyone in the family, so it is no one's.
+fn subset(name: &str, kept: &BTreeSet<String>) -> bool {
+    let w = bare_words(name);
+    full_name(&w) && w.iter().all(|w| kept.contains(w))
 }
+/// A name's words, titles aside, that name one person: two words or more, or
+/// one of two characters or more in Chinese, Japanese or Korean script, which
+/// writes a whole name without a space ("王伟", "김민준"). One word in other
+/// scripts is a first name or a family name, which many people share.
+fn full_name(words: &BTreeSet<String>) -> bool {
+    let whole = |w: &String| {
+        w.chars().count() >= 2
+            && w.chars().all(|c| {
+                matches!(c,
+                    '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+                    | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{2FA1F}')
+            })
+    };
+    words.len() >= 2 || words.iter().next().is_some_and(whole)
+}
+/// Words written beside a name on documents, folded. Not ones that are also
+/// names or common name words ("Sri", "Kumari", "Don", "Pan", "Tuan", "Eng").
+const TITLES: &[&str] = &[
+    "mr", "mrs", "ms", "miss", "mx", "dr", "prof", "sir", "madam", "jr", "shri", "smt", "mme",
+    "mlle", "herr", "frau", "sr", "sra", "srta", "sig", "sigra", "dott", "dhr", "mevr", "drs",
+    "ir", "pani", "bapak", "ibu", "encik", "puan", "adv",
+];
 
 /// The owner's other names in the run, each once, in the order given:
 /// earlier names at review, Google people tags matched to them, and names read
-/// for them from documents. Undone edits are left out, and so is any name
-/// holding a word of a possible child's name that is not also a word of the
-/// owner's own name, since the list is not filtered again.
-fn owner_names(owner: Option<&Person>, known: &[Known], child_names: &[String]) -> Vec<String> {
+/// for them from documents. Undone edits are left out.
+fn owner_names(owner: Option<&Person>, known: &[Known]) -> Vec<String> {
     let Some(owner) = owner else {
         return vec![];
     };
     let current = owner.name.as_deref().unwrap_or_default().trim();
-    let hidden = Names::new(&[NamedPerson {
-        names: child_names.to_vec(),
-        label: Some(UNCLEAR.into()),
-    }]);
-    let own: Vec<&str> = current.split_whitespace().collect();
     let mut seen = BTreeSet::from([fold(current)]);
     known
         .iter()
         .filter(|k| k.standing && k.person.as_deref() == Some(owner.id.as_str()))
         .map(|k| k.name.trim())
-        .filter(|n| !n.is_empty() && hidden.filter(n, &own) == *n && seen.insert(fold(n)))
+        .filter(|n| !n.is_empty() && seen.insert(fold(n)))
         .map(str::to_owned)
         .collect()
 }
@@ -347,53 +386,6 @@ fn strings_under(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Names sent as written: the owner's, and every name of anyone not hidden.
-/// A possible child's names, earlier ones included, are replaced by their
-/// label. A name from the run's history given to nobody in the list now
-/// (hidden at review, undone, an unmatched tag) is no one known to be a
-/// child, and is left as written. A name holding a possible child's full name
-/// is the child's, wherever it was given ("Mia Ferreira", once an adult's
-/// name by mistake): only the owner's own name is kept whatever it holds.
-fn named_people(people: &[Person], known: &[Known]) -> Vec<NamedPerson> {
-    let full: Vec<Vec<String>> = hidden_names(people, known)
-        .iter()
-        .map(|n| name_words(n))
-        .collect();
-    let kept = |name: &str| NamedPerson {
-        names: vec![name.to_owned()],
-        label: None,
-    };
-    let mut out: Vec<NamedPerson> = vec![];
-    for person in people {
-        let Some(name) = person.name.as_deref() else {
-            continue;
-        };
-        if person.hidden() {
-            out.push(NamedPerson {
-                names: vec![name.to_owned()],
-                label: Some(person.label.clone()),
-            });
-        } else if person.owner || !holds_any(name, &full) {
-            out.push(kept(name));
-        }
-    }
-    let by_id: BTreeMap<&str, &Person> = people.iter().map(|p| (p.id.as_str(), p)).collect();
-    for k in known {
-        let Some(person) = k.person.as_deref().and_then(|id| by_id.get(id)) else {
-            continue;
-        };
-        if person.hidden() {
-            out.push(NamedPerson {
-                names: vec![k.name.clone()],
-                label: Some(person.label.clone()),
-            });
-        } else if !holds_any(&k.name, &full) {
-            out.push(kept(&k.name));
-        }
-    }
-    out
-}
-
 /// Each life stage's youngest possible age; generous, since a teenager can be read as an adult.
 fn youngest(stage: &str) -> Option<i32> {
     Some(match stage {
@@ -469,15 +461,13 @@ fn age_readings(
 mod tests {
     use super::*;
 
-    /// Someone named `name` (or nobody), with the pack's label for them.
-    fn person(id: &str, label: &str, name: Option<&str>) -> Person {
+    fn person(id: &str, name: Option<&str>) -> Person {
         Person {
             id: id.into(),
-            label: label.into(),
+            label: name.unwrap_or("the owner").into(),
             name: name.map(str::to_owned),
             owner: false,
             researched: false,
-            from_documents: false,
             photos: 1,
             days: 1,
             years: None,
@@ -491,77 +481,132 @@ mod tests {
             standing: true,
         }
     }
-    /// The owner; two adults; a name read from a document; a possible
-    /// child; someone unnamed.
-    fn everyone() -> Vec<Person> {
-        let mut owner = person("me", "Ilsa Ferreira", Some("Ilsa Ferreira"));
+
+    #[test]
+    fn labels_are_names_and_left_out_people_have_none() {
+        let mut owner = person("me", Some("Ilsa Ferreira"));
         owner.owner = true;
-        let mut document = person("d", "Odile Varga", Some("Odile Varga"));
-        document.from_documents = true;
-        let mut child = person("c", "P-01", Some("Mia Ferreira"));
+        let mut child = person("c", Some("Mia Ferreira"));
         child.possible_child = true;
-        vec![
+        let mut people = People::new(vec![owner, person("a", Some("Maelis Quorndon")), child]);
+        people.as_owner.insert("d-me".into());
+        people.left_out.insert("u".into());
+        assert_eq!(people.label("c").as_deref(), Some("Mia Ferreira"));
+        assert_eq!(people.label("d-me").as_deref(), Some("Ilsa Ferreira"));
+        assert_eq!(people.label("u"), None);
+        assert!(people.left_out("u") && !people.left_out("a"));
+    }
+
+    #[test]
+    fn a_document_name_of_the_owners_words_and_a_title_is_the_owner() {
+        let owner: BTreeSet<String> = ["ilsa", "ferreira"].map(str::to_owned).into();
+        for name in [
+            "Ilsa Ferreira",
+            "MR ILSA FERREIRA",
+            "Dr Ferreira Ilsa",
+            "Sra. Ilsa Ferreira",
+            "Prof. ILSA FERREIRA",
+        ] {
+            assert!(subset(name, &owner), "{name}");
+        }
+        // One word alone may be a relative's name, or anyone's.
+        for name in [
+            "Rina Ferreira",
+            "Mr",
+            "Ms Rina",
+            "Ms. Ilsa",
+            "R. FERREIRA",
+            "Mrs Ferreira",
+        ] {
+            assert!(!subset(name, &owner), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_document_name_is_the_owner_someone_named_or_no_one() {
+        let mut owner = person("me", Some("Ilsa Ferreira"));
+        owner.owner = true;
+        let list = [
             owner,
-            person("a", "Maelis Quorndon", Some("Maelis Quorndon")),
-            person("b", "Rina Ferreira", Some("Rina Ferreira")),
-            document,
-            child,
-            person("u", "P-02", None),
-        ]
-    }
-
-    #[test]
-    fn only_a_possible_childs_names_are_hidden() {
-        let people = everyone();
-        assert_eq!(
-            people.iter().map(Person::labelled).collect::<Vec<_>>(),
-            [false, false, false, false, true, true]
-        );
-        let known = vec![
-            known(Some("b"), "Rin"),             // an adult renamed
-            known(Some("c"), "Mimi"),            // the child, renamed
-            known(Some("gone"), "Jordan Lee"),   // hidden at review
-            known(None, "Ottoline"),             // undone, or an unmatched tag
-            known(Some("me"), "I. R. Ferreira"), // the owner's earlier name
+            person("a", Some("Maelis Quorndon")),
+            person("b", Some("Tobias Renn")),
+            person("c", Some("Tobias Renn")),
         ];
-        let names = Names::new(&named_people(&people, &known));
-        let adults =
-            "Ilsa Ferreira, Maelis Quorndon, Rina Ferreira, Rin, Odile Varga, Jordan Lee, Ottoline";
-        assert_eq!(names.filter(adults, &[]), adults);
+        let ids: Vec<String> = (0..6).map(|i| format!("d{i}")).collect();
+        let documents: Vec<(&String, &str)> = ids
+            .iter()
+            .zip([
+                "MS ILSA FERREIRA",
+                "maelis quorndon",
+                "Ms. Maelis Quorndon",
+                "Odile Varga",
+                "Tobias Renn",
+                "Maelis",
+            ])
+            .collect();
+        let (as_owner, as_named, out) = documents_of(&documents, &list, &["Ilsa Ferreira"]);
+        assert_eq!(as_owner, BTreeSet::from(["d0".to_owned()]));
         assert_eq!(
-            names.filter("Mia Ferreira, Mia, Mimi, Ferreira", &[]),
-            "P-01, P-01, P-01, P-00"
+            as_named,
+            BTreeMap::from([("d1".to_owned(), "a".to_owned()), ("d2".into(), "a".into())])
         );
-        // The leak scan finds a child's earlier name, by line only.
-        assert_eq!(
-            names.problems("Maelis met Rin.\nMimi came.", &[]),
-            ["line 2: a hidden name"]
-        );
+        // Not a name the owner gave, a name given twice, or only part of one.
+        assert_eq!(out, ["d3", "d4", "d5"].map(str::to_owned).into());
+
+        let mut people = People::new(list.to_vec());
+        people.as_named = as_named;
+        people.left_out = out;
+        assert_eq!(people.label("d2").as_deref(), Some("Maelis Quorndon"));
+        assert!(people.label("d3").is_none() && people.left_out("d3"));
     }
 
     #[test]
-    fn a_childs_full_name_wins_wherever_else_it_was_given() {
-        let mut people = everyone();
-        // A school report read as "Mia Ferreira", and an adult once given her name.
-        let mut report = person("r", "Mia Ferreira", Some("Mia Ferreira"));
-        report.from_documents = true;
-        people.push(report);
-        let known = vec![known(Some("a"), "Mia Ferreira")];
-        let child_names = hidden_names(&people, &known);
-        taken_for_children(&mut people, &child_names);
-        assert!(people.iter().find(|p| p.id == "r").unwrap().possible_child);
-        assert!(!people.iter().find(|p| p.id == "a").unwrap().possible_child);
-        people.last_mut().unwrap().label = "P-03".into();
-        let names = Names::new(&named_people(&people, &known));
-        let out = names.filter("Mia Ferreira's report, with Maelis Quorndon", &[]);
-        assert_eq!(out, "P-00's report, with Maelis Quorndon");
-        assert!(names.problems(&out, &[]).is_empty());
-        assert!(!names.problems("Mia Ferreira's report", &[]).is_empty());
+    fn a_relatives_name_inside_the_owners_is_the_relatives() {
+        let mut owner = person("me", Some("Tariq Idris Bello"));
+        owner.owner = true;
+        let list = [
+            owner,
+            person("f", Some("Idris Bello")),
+            person("t", Some("Tobias Renn")),
+        ];
+        let ids: Vec<String> = (0..4).map(|i| format!("d{i}")).collect();
+        let documents: Vec<(&String, &str)> = ids
+            .iter()
+            .zip([
+                "MR IDRIS BELLO",
+                "Tariq Idris Bello",
+                "Tariq Bello",
+                "Tobias Renn",
+            ])
+            .collect();
+        // The owner bears a named person's name too: no one can tell whose it is.
+        let owners = ["Tariq Idris Bello", "Tobias Renn"];
+        let (as_owner, as_named, out) = documents_of(&documents, &list, &owners);
+        assert_eq!(as_owner, ["d1", "d2"].map(str::to_owned).into());
+        assert_eq!(
+            as_named,
+            BTreeMap::from([("d0".to_owned(), "f".to_owned())])
+        );
+        assert_eq!(out, BTreeSet::from(["d3".to_owned()]));
     }
 
     #[test]
-    fn the_owners_other_names_leave_out_a_childs_and_undone_ones() {
-        let people = everyone();
+    fn one_word_is_a_full_name_only_in_scripts_written_without_spaces() {
+        let full = |name: &str| full_name(&bare_words(name));
+        for name in ["王伟", "김민준", "やまだ", "Jo Rivers", "Mr Jo Rivers"] {
+            assert!(full(name), "{name}");
+        }
+        for name in ["Rivers", "Dr Rivers", "王", "Mr", ""] {
+            assert!(!full(name), "{name}");
+        }
+        let owner: BTreeSet<String> = BTreeSet::from(["王伟".to_owned()]);
+        assert!(subset("王伟", &owner) && !subset("王", &owner) && !subset("王伟明", &owner));
+    }
+
+    #[test]
+    fn the_owners_other_names_leave_out_undone_ones() {
+        let mut owner = person("me", Some("Ilsa Ferreira"));
+        owner.owner = true;
         let mut undone = known(Some("me"), "Sam Quorne");
         undone.standing = false;
         let known = vec![
@@ -569,13 +614,11 @@ mod tests {
             known(Some("me"), "I. R. Ferreira"),
             known(Some("me"), "ILSA FERREIRA"), // the current name again
             known(Some("me"), "i. r. ferreira"),
-            known(Some("me"), "Mia"), // a possible child's name, given by mistake
             known(Some("b"), "Rin"),
             undone,
         ];
-        let child_names = hidden_names(&people, &known);
         assert_eq!(
-            owner_names(people.first(), &known, &child_names),
+            owner_names(Some(&owner), &known),
             ["Ilsa", "I. R. Ferreira"]
         );
     }

@@ -109,36 +109,85 @@ deleted; the app asks for a new run.
 
 The engine stays offline. `cloud-pack` is a read-only command
 ([`cloud_pack.rs`](../src/cloud_pack.rs)): it builds a filtered text pack from the
-run, with bank and card numbers and the names of possible children replaced by
-labels and schools where a possible child appears reduced to their area, and
-returns the exact request text with built-in prompts and a private legend of what
-each label stands for. The owner makes no choices: the only input after the local
-report is the Gemini key, and the engine's choices file holds just the day the
-pack is for.
+run, with bank and card numbers replaced by labels and people the owner did not
+name left out, and returns the exact request text with built-in prompts and a
+private legend of what each label stands for. Every name the owner gave, a
+possible child's included, is sent as written; a name read from documents is a
+person only when it is the owner's or one the owner gave, and is then that
+person. The owner makes no choices: the only input after the
+local report is the Gemini key, and the engine's choices file holds just the day
+the pack is for.
+
+The pack opens with an overview ([`cloud_pack/life.rs`](../src/cloud_pack/life.rs))
+so the dossier can join facts through people: each named person's photos by year,
+where and with whom they are pictured most, the owner's life year by year with
+homes and workplaces in order, the camera and phone models the photos name, and
+every amount of money read in a photo; then the stretches of years with no home
+or workplace, with the people pictured most then, and the circles: named people
+often pictured together on the same days, each linked to most of the others, so
+that one person in most photos (a partner) or two pairs pictured years apart do
+not tie everyone together. Photos someone else shared in count towards the
+owner's years only when the owner is in them. Its header lists the dates set aside as
+not when the photos were taken: a camera's default (cleared at import), a date
+typed in by hand, or one from a reset camera clock
+(`photo_dates::clock_resets`); the cameras list marks a camera used on one day
+only as a date nothing checks, unless another camera took photos that day or
+someone in its photos is in another camera's photos within three days: not the
+owner, nor anyone pictured on so many days that they are near any date by
+chance. A home or
+workplace within 2 km of an earlier one says how far apart they are. The
+day-by-day part gives each day with someone pictured, an album or such a camera a
+line of its own, with the people of its photos with a position and of those
+without kept apart, so a person is never joined to a trip, an album or a place
+from another day. Homes and workplaces are chosen year by year, so the pack
+lets each take in nearby photos from the weeks either side of its period, so
+that a move in November starts the new home then; never past the home or
+workplace before or after it, nor by more than a year, so visits to an old home
+after a move do not stretch it.
 
 The app does all networking. `GeminiClient` talks only to Google's Interactions
 API; the key lives in the Keychain (`KeychainStore`) and goes only in a request
 header. `CloudJobs` saves "starting" before each paid request and the job number
 after it, keeps a job list outside the runs, and holds a lock per run, so quitting
 or a second app copy never loses a job or pays twice without asking. `CloudModel`
-is owned by the app, not a window; `CloudChecks` checks replies for children's names,
-place clues and the statement rules. Results are saved with owner-only permissions
+is owned by the app, not a window; `CloudChecks` checks replies for labels and
+the statement rules. Results are saved with owner-only permissions
 in the run's `cloud` folder, and Google's stored copy is deleted once saved; a
 delete that fails is noted on the job and tried again later.
 
 Building names come from Google Maps, which Gemini cannot use in the same request
 as Google Search. The engine writes one request per home and workplace, for the
-12 with the most days, in the pack's order (each with its busiest 15 m point and
-what the offline map has there); the app sends them one after another as one
-conversation (`previous_interaction_id`), then sends the dossier as the next turn
-of it.
+20 with the most days, in the pack's order (each with its busiest 15 m point and
+what the offline map has there); the app sends them one after another, each a
+request of its own, and deletes each one's copy at Google once its answer is
+saved. The dossier request then carries them as earlier turns of its own input
+(`user_input` and `model_output` steps before the pack), so each answer is billed
+once more, not again with every later place. A saved answer is reused when the
+dossier is tried again with the same request (each job keeps a hash of what it
+asked, as the numbering follows the pack's order); **Create again** or **Delete
+AI dossier** asks anew.
 Each answer is one line: the building, a runner-up, street, neighbourhood and
 city. Google Maps' answers reach the dossier only as conversation history, never
 written into the pack. The dossier may repeat a building name in its own text,
-and that text is part of the later quiz request. Each Maps turn re-reads the
-earlier ones, so the chain costs more with each place: about $3 for ten.
-Their copies stay at Google until the dossier ends, then are deleted; the dossier
-window shows each answer followed by its Google Maps sources.
+and that text is part of the later quiz request. The dossier window shows each
+answer followed by its Google Maps sources.
+
+People research comes next, the same way. The engine writes one request per adult
+the owner named with a full name (two words, or one in a script that writes a
+whole name without spaces, such as Chinese), a name given twice once, for the 40
+pictured on the most days
+([research prompt](../contracts/cloud-research-v1.prompt.txt)), each with what
+the photos say about them: years, areas, who they are pictured with, their
+circle, and the open stretches they appear in. The app sends four at a time, each
+with Google Search and URL context and nothing else, and adds the answers to the
+dossier's conversation history after Google Maps'. A request that fails leaves
+that person out; quitting lets each request already sent end as it would leave it
+alone. Once the pack is sent there is no Stop until the dossier is back: Google
+Maps, research and the dossier run to the end, and only a request still running
+at Google is carried on when the run is shown again. The quiz can be stopped. The research replies' search links are shown with the
+dossier's, as Google requires. `scripts/evaluation/cloud_scores.py` compares the
+dossiers made on a Mac by numbers only (searches, cost, labels left in, the
+quiz's True shares by type and topic).
 
 Source-cache readers lock and hash the opened file under the cache lock, preventing
 eviction or replacement while a source is in use. Build/install scripts also stage
