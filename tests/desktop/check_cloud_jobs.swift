@@ -84,7 +84,7 @@ func expectThrows<E: Error & Equatable>(
         try await runningJobsNothingPicksUp()
         try replacedStaysReplaced()
         try parsing()
-        try keyStores()
+        try keyShape()
         print("cloud jobs: all checks passed")
     }
 
@@ -602,28 +602,13 @@ func expectThrows<E: Error & Equatable>(
         precondition(parsed.searches == ["https://example.org/p"] && parsed.usable)
     }
 
-    static func keyStores() throws {
+    static func keyShape() throws {
         do {
-            _ = try KeyStoreProblem.check("not a key")
+            _ = try GeminiKey.check("not a key")
             preconditionFailure("A pasted sentence passed")
-        } catch KeyStoreProblem.notLikeAKey {}
-        let trimmed = try KeyStoreProblem.check("  \(key)\n")
+        } catch is GeminiKey.NotLikeAKey {}
+        let trimmed = try GeminiKey.check("  \(key)\n")
         precondition(trimmed == key, "Kept without spaces")
-        // The real Keychain, only when asked: it touches the login keychain.
-        if ProcessInfo.processInfo.environment["ATLAS_KEYCHAIN_TEST"] == "1" {
-            let suite = "atlas-keychain-check-\(UUID().uuidString)"
-            let store = KeychainStore(
-                service: "Library Atlas check \(UUID().uuidString)", suite: suite)
-            precondition(try! store.load() == nil)
-            try store.save(key)
-            precondition(try! store.load() == key)
-            try store.save(key + "x")
-            precondition(try! store.load() == key + "x")
-            try store.delete()
-            precondition(try! store.load() == nil)
-            UserDefaults().removePersistentDomain(forName: suite)
-            print("cloud jobs: real Keychain checked")
-        }
     }
 }
 

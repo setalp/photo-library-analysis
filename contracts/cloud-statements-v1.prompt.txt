@@ -11,6 +11,8 @@ EACH STATEMENT
 - Never base a statement on 1 January or another round date alone, or on a date shown inside a screenshot of another app: such dates are often defaults.
 - Every statement is about the owner. Photos shared in by others, and trips seen only in them, are not the owner's. A new area name alone is not a move.
 - Someone was with the owner on a trip, at an event or at a place only when the evidence pictures them on its own days. Never join a person to a trip, an event or a place from another day, even in the same month.
+- One card, receipt, ticket, sign, app screen or screenshot shows only that it was there on that day, and it may be someone else's. A membership, a habit, a tool or an app the owner uses, or something they own needs signs of it on two separate days or more, or a document or an account in the owner's name. A web page that places a business on a street the owner visits does not say they went there: name it only when a photo's own text, Google Maps or a page about the owner does.
+- When someone or a pet came into the owner's life comes from the year their line under People or Pets says they are regularly pictured from, never from their first photo. The family the owner was born into were there before any photo.
 - Photos with no position say nothing about where they were taken: never place them at a home, a workplace or on a trip because other photos that day or month were there.
 - Confidence: high only when the evidence says it outright, medium when it follows clearly, low when it is a guess worth testing. Use all three.
 

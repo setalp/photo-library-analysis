@@ -61,7 +61,8 @@ photos behind it.
 ## Optional: the AI dossier
 
 After the report, you can have Google's Gemini write a longer version: your life
-told as a story, followed by a quiz to see how much it got right. It is off unless
+told as a story, with a quiz to see how much it got right. One click makes both, and
+they are ready together. It is off unless
 you add your own Gemini API key, from a Google project with billing enabled.
 
 Before you use it, know that:
@@ -74,11 +75,11 @@ Before you use it, know that:
   terms require the consent the law asks for to use other people's data.
 - **It makes sensitive guesses about you**, such as your income, religion, politics
   and health.
-- **It costs money.** About $3–6, plus about $0.50 for each person researched. With
-  40 people, the most it researches first, that is about $20–30. The quiz is about
+- **It costs money.** About $3–6, plus about $0.25 for each person researched, you included. With
+  40 people, the most it researches first, that is about $10–20. The quiz adds about
   $1–4.
 
-Nothing in the dossier is sent until you select **Create my dossier**. You can read
+Nothing in the dossier is sent until you select **Create my dossier and quiz**. You can read
 the exact text first with **See exactly what will be sent…**. See
 [AI dossier and privacy](docs/ai-dossier.md) for the full list and how long Google
 keeps it.

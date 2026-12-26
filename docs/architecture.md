@@ -146,14 +146,15 @@ workplace before or after it, nor by more than a year, so visits to an old home
 after a move do not stretch it.
 
 The app does all networking. `GeminiClient` talks only to Google's Interactions
-API; the key lives in the Keychain (`KeychainStore`) and goes only in a request
-header. `CloudJobs` saves "starting" before each paid request and the job number
+API; the key is kept in memory until the app quits, never saved, and goes only in a
+request header. A job left at Google by a quit waits for the key to be entered again. `CloudJobs` saves "starting" before each paid request and the job number
 after it, keeps a job list outside the runs, and holds a lock per run, so quitting
 or a second app copy never loses a job or pays twice without asking. `CloudModel`
 is owned by the app, not a window; `CloudChecks` checks replies for labels and
 the statement rules. Results are saved with owner-only permissions
 in the run's `cloud` folder, and Google's stored copy is deleted once saved; a
-delete that fails is noted on the job and tried again later.
+delete that fails is noted on the job and tried again while the app has the key it was
+sent with, or when that key is next entered.
 
 Building names come from Google Maps, which Gemini cannot use in the same request
 as Google Search. The engine writes one request per home and workplace, for the
@@ -172,19 +173,38 @@ written into the pack. The dossier may repeat a building name in its own text,
 and that text is part of the later quiz request. The dossier window shows each
 answer followed by its Google Maps sources.
 
-People research comes next, the same way. The engine writes one request per adult
+Research comes next, the same way. The engine's first request (R00) is about the
+owner, when they have a full name
+([owner prompt](../contracts/cloud-owner-v1.prompt.txt)): their other names and
+usernames to try, their homes, workplaces and long stays with the years, their
+circles, and the years the photos do not place. Then it writes one request per adult
 the owner named with a full name (two words, or one in a script that writes a
 whole name without spaces, such as Chinese), a name given twice once, for the 40
 pictured on the most days
 ([research prompt](../contracts/cloud-research-v1.prompt.txt)), each with what
 the photos say about them: years, areas, who they are pictured with, their
-circle, and the open stretches they appear in. The app sends four at a time, each
+circle, and the open stretches they appear in. The app sends R00 alone and waits for it;
+its question and answer, when a page fits, then start every other request's
+conversation, so a school or employer it names can find people whose pages write
+their name differently. If it fails, the others go without it, and an answer
+already paid for without it is kept if it works on a later try. Google bills every search, so this
+first look is short; when it finds a page about the person, the app sends a second
+request in the same conversation for their work, schools and cities
+([second prompt](../contracts/cloud-research-more-v1.prompt.txt)), and its answer
+replaces the first. If that one fails, the first answer stands. The app sends the others four at a time, each
 with Google Search and URL context and nothing else, and adds the answers to the
-dossier's conversation history after Google Maps'. A request that fails leaves
+dossier's conversation history after Google Maps'. An answer that found no page about
+a person is passed on as not to be searched for again, so the dossier does not take
+someone else of the same name for them. A request that fails leaves
 that person out; quitting lets each request already sent end as it would leave it
 alone. Once the pack is sent there is no Stop until the dossier is back: Google
 Maps, research and the dossier run to the end, and only a request still running
-at Google is carried on when the run is shown again. The quiz can be stopped. The research replies' search links are shown with the
+at Google is carried on when the run is shown again and the key entered. The quiz follows the
+dossier without another click, as a job of its own: the click that creates the dossier
+leaves `sent/quiz.wanted`, and the job list shows whether its quiz was sent, so a quit or a switch to another
+run in between only delays it, and a dossier without that file never sends a quiz unasked.
+The window shows the dossier once the quiz has ended too, however it ended. The quiz can be
+stopped, and only the owner's Write the quiz sends another. The research replies' search links are shown with the
 dossier's, as Google requires. `scripts/evaluation/cloud_scores.py` compares the
 dossiers made on a Mac by numbers only (searches, cost, labels left in, the
 quiz's True shares by type and topic).

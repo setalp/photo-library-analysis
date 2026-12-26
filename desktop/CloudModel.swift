@@ -99,17 +99,40 @@ struct CloudBuildings: Decodable, Sendable {
     }
 }
 
-/// The engine's web research requests about the people the owner named, one per person,
-/// most days first, sent after the Google Maps requests and before the dossier, the same
+/// The engine's web research requests: one about the owner, then one per person the owner
+/// named, most days first, sent after the Google Maps requests and before the dossier, the same
 /// way: each answer reaches the dossier as an earlier turn of its conversation.
 struct CloudResearch: Decodable, Sendable {
     struct Request: Decodable, Equatable, Sendable {
-        /// R01 and so on.
+        /// R00 for the owner, then R01 and so on.
         var id: String
         var name: String
         var input: String
+        /// Missing in a file written before the owner had a request of their own.
+        var owner: Bool?
+        /// The second look, sent in the same conversation once a page about them is found.
+        /// Missing for the owner, and in a file written before there was one.
+        var more: String?
+        /// The second look's own place in the job list and the run's folder.
+        var moreID: String { id + "-more" }
     }
     var people: [Request]
+
+    /// The answer found no page about the person.
+    static func nothingFits(_ answer: String) -> Bool {
+        let first = answer.split(whereSeparator: \.isNewline).first?.lowercased() ?? ""
+        return first.contains("no page fits")
+    }
+
+    /// An answer as the dossier's conversation carries it. One that found no page about the
+    /// person says so in full, so the dossier does not look again and take someone else of
+    /// the same name for them. The owner's stays as it came: the dossier researches them on.
+    static func told(_ answer: String, about request: Request) -> String {
+        guard request.owner != true, nothingFits(answer) else { return answer }
+        return "Match: no page fits. Nothing on the web is known to be about "
+            + "\(request.name): do not search for them again, and write about them only from "
+            + "the evidence."
+    }
 
     static func read(_ file: URL) -> [Request] {
         guard let data = try? Data(contentsOf: file) else { return [] }
@@ -221,14 +244,15 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         var progressText: String {
             let writing = { (kind: CloudJob.Kind) in
                 kind == .dossier
-                    ? "Gemini is researching and writing your dossier" : "Writing your statements"
+                    ? "Gemini is researching and writing your dossier"
+                    : "Your dossier is done. Gemini is writing your quiz"
             }
             switch self {
             case .naming(let done, let of):
                 return "Google Maps is naming the buildings at your homes and workplaces · "
                     + "\(done) of \(of)"
             case .researching(let done, let of):
-                return "Gemini is researching the people you named · \(done) of \(of)"
+                return "Gemini is researching you and the people you named · \(done) of \(of)"
             case .waiting(let kind, let minutes, _): return "\(writing(kind)) · \(minutes) min"
             case .sending(let kind): return writing(kind)
             default: return writing(.dossier)
@@ -267,7 +291,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         var text: String
         /// The Google Maps requests sent first, one per home and workplace.
         var buildings: [CloudBuildings.Request] = []
-        /// The web research requests sent next, one per person the owner named.
+        /// The web research requests sent next: the owner's, then one per person they named.
         var research: [CloudResearch.Request] = []
         /// The file the engine read to make it.
         var file: Data
@@ -276,7 +300,38 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     @Published private(set) var run: URL?
     @Published private(set) var offered = false
-    @Published private(set) var keySaved = false
+    /// The owner's Gemini key, in memory only until the app quits: never saved, so each launch
+    /// asks for it again.
+    @Published private var key: String?
+    var hasKey: Bool { key != nil }
+    /// What goes on once the key is entered: a job left at Google by an earlier launch, or a
+    /// step the owner asked for.
+    @Published private var pending: Pending?
+    private struct Pending {
+        let run: URL
+        let kind: CloudJob.Kind
+        let mayPayAgain: Bool
+        let resume: Bool
+        let body: Data?
+    }
+    /// Why the key is asked for, while something waits for it.
+    var keyReason: String? {
+        guard let pending else { return nil }
+        let what = pending.kind == .dossier ? "your dossier" : "your quiz"
+        return pending.resume
+            ? "Enter your Gemini key to pick up \(what), already sent to Google."
+            : "Enter your Gemini key to go on with \(what)."
+    }
+    /// The owner let go of the key to enter another.
+    @Published private var keyForgotten = false
+    /// Ended requests whose copies Google still stores, counted while there is no key to
+    /// delete them with.
+    @Published private(set) var leftAtGoogle = 0
+    /// Whether the finish card shows the key or its field: not for a finished dossier opened
+    /// later, which needs no key, unless something waits for one.
+    var asksForKey: Bool {
+        dossier == nil || hasKey || keyForgotten || keyReason != nil || leftAtGoogle > 0
+    }
     @Published private(set) var activity: Activity?
     @Published var notice: String?
     @Published var payAgain: PayAgain?
@@ -294,7 +349,6 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     @Published private var taskRun: URL?
 
     let engine: any EngineCalling
-    let keys: any KeyStore
     let gemini: GeminiClient
     let jobs: CloudJobList
     var clock: any CloudClock = SystemClock()
@@ -312,11 +366,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     }
 
     init(
-        engine: any EngineCalling, keys: any KeyStore = KeychainStore(),
-        gemini: GeminiClient = GeminiClient(), jobs: CloudJobList = CloudJobList()
+        engine: any EngineCalling, gemini: GeminiClient = GeminiClient(),
+        jobs: CloudJobList = CloudJobList()
     ) {
         self.engine = engine
-        self.keys = keys
         self.gemini = gemini
         self.jobs = jobs
     }
@@ -338,11 +391,11 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     /// What a dossier costs with its Google Maps and research requests, in whole dollars,
     /// from what fresh runs cost at Gemini's prices: the dossier itself about $3–5.50, each
-    /// Google Maps request about $0.05–0.08 and each person researched about $0.40–0.60,
-    /// the most of it.
+    /// Google Maps request about $0.05–0.08 and each person researched about $0.15–0.35:
+    /// the least for someone with no page, the most for one looked at twice.
     nonisolated static func dossierCost(buildings: Int, research: Int) -> (low: Int, high: Int) {
-        let low = 3 + 0.05 * Double(buildings) + 0.4 * Double(research)
-        let high = 5.5 + 0.08 * Double(buildings) + 0.6 * Double(research)
+        let low = 3 + 0.05 * Double(buildings) + 0.15 * Double(research)
+        let high = 5.5 + 0.08 * Double(buildings) + 0.35 * Double(research)
         return (Int(low.rounded(.down)), Int(high.rounded(.up)))
     }
     nonisolated static func dossierPrice(buildings: Int, research: Int) -> String {
@@ -350,10 +403,18 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         return "$\(cost.low)–\(cost.high)"
     }
     /// Before the text is made: from no one researched up to the engine's ceilings of 20
-    /// Google Maps requests and 40 people.
+    /// Google Maps requests, the owner and 40 people.
     nonisolated static let dossierPriceRange =
-        "$\(dossierCost(buildings: 0, research: 0).low)–\(dossierCost(buildings: 20, research: 40).high)"
-    nonisolated static let quizPrice = "$1–4"
+        "$\(dossierCost(buildings: 0, research: 0).low)–\(dossierCost(buildings: 20, research: 41).high)"
+    nonisolated static let quizCost = (low: 1, high: 4)
+    nonisolated static let quizPrice = "$\(quizCost.low)–\(quizCost.high)"
+    /// What the one click costs: the dossier and the quiz written after it.
+    var totalPrice: String {
+        let dossier = Self.dossierCost(
+            buildings: preview?.buildings.count ?? 0, research: preview?.research.count ?? 0)
+        let most = preview == nil ? Self.dossierCost(buildings: 20, research: 41) : dossier
+        return "$\(dossier.low + Self.quizCost.low)–\(most.high + Self.quizCost.high)"
+    }
     /// The price for this run's text once it is made, else the range.
     var dossierPrice: String {
         preview.map {
@@ -369,7 +430,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
                 ? .scored : .quiz(answered: quiz.answered, of: quiz.statements.count)
         }
         if dossier != nil { return .dossier }
-        return keySaved ? .ready : .needsKey
+        return hasKey ? .ready : .needsKey
     }
 
     // MARK: Run
@@ -386,14 +447,20 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             blocked = false
             notice = nil
             payAgain = nil
+            pending = nil
             activity = running ? activity : nil
         }
         self.offered = offered && run != nil
-        // The Keychain is read only for a run the dossier is offered for.
         guard self.offered else { return }
-        refreshKey()
         // First, so nothing below keeps a failed delete from being tried again.
         cleanUpLater()
+        leftAtGoogle =
+            hasKey
+            ? 0
+            : jobs.all().filter {
+                $0.id != nil && !$0.deletedAtGoogle && $0.state != .running
+                    && today().timeIntervalSince($0.started) < 55 * 86_400
+            }.count
         legend = try? decode(CloudLegend.self, sentFile("legend.json"))
         loadDossier()
         quiz = try? JSONDecoder().decode(CloudQuiz.self, from: Data(contentsOf: file("quiz.json")))
@@ -402,9 +469,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     /// Picks up what this run left waiting: Google Maps requests sent before a dossier, a job
     /// still running at Google, a request that may have started, or statements still to
-    /// check. Called when the run is shown, and when another run's job frees the task slot.
+    /// check. Called when the run is shown, when the key is entered, and when another run's job
+    /// frees the task slot; not while something already waits for the key.
     private func resume() {
-        guard offered, let run, task == nil, !leaving.value else { return }
+        guard offered, let run, task == nil, pending == nil, !leaving.value else { return }
         // Quit while Google Maps was naming buildings or people were being researched: carry
         // on, then send the dossier. A request older than the last dossier try is not one it
         // waits for, nor one whose start was lost, which was left out.
@@ -440,40 +508,57 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         if dossier != nil && quiz == nil, jobs.current(run: run, kind: .statements)?.state == .done
         {
             settleStatements()
+        } else if dossier != nil && quiz == nil, let lastDossier,
+            FileManager.default.fileExists(atPath: quizWanted.path),
+            // In the list's order, oldest first: saved times are too coarse to compare.
+            !jobs.all().drop(while: { $0.ref != lastDossier.ref }).contains(where: {
+                $0.run == run.path && $0.kind == .statements
+            })
+        {
+            // The dossier is back and its quiz was never sent. Once it was, whatever became of
+            // it, another try is the owner's to ask for.
+            start(.statements, mayPayAgain: false)
         }
     }
 
     // MARK: Key
 
-    func refreshKey() {
-        keySaved = ((try? keys.load()) ?? nil) != nil
-    }
-
-    /// Checks the key with a tiny request holding no personal data, then saves it.
-    @discardableResult func saveKey(_ typed: String) async -> Bool {
+    /// Checks the key with a tiny request holding no personal data, keeps it until the app
+    /// quits, and goes on with what waited for it.
+    @discardableResult func useKey(_ typed: String) async -> Bool {
         activity = .checkingKey
-        defer { activity = nil }
         do {
-            let key = try KeyStoreProblem.check(typed)
-            try await gemini.checkKey(key)
-            try keys.save(key)
-            keySaved = true
-            notice = nil
-            cleanUpLater()
-            return true
+            let checked = try GeminiKey.check(typed)
+            try await gemini.checkKey(checked)
+            key = checked
+            keyForgotten = false
+            leftAtGoogle = 0
         } catch {
+            activity = nil
             notice = error.localizedDescription
             return false
         }
+        activity = nil
+        notice = nil
+        cleanUpLater()
+        let waiting = pending
+        pending = nil
+        if let waiting, waiting.run == run {
+            start(
+                waiting.kind, mayPayAgain: waiting.mayPayAgain, resume: waiting.resume,
+                body: waiting.body)
+        } else {
+            resume()
+        }
+        return true
     }
 
     /// Only the key a request was sent with can delete Google's copy, so the owner is told
     /// what is left that only the forgotten key can delete.
     func forgetKey() {
-        let old = (try? keys.load()) ?? nil
-        try? keys.delete()
-        refreshKey()
-        guard let old else { return }
+        guard let old = key else { return }
+        key = nil
+        keyForgotten = true
         let hash = CloudJob.keyHash(old)
         let left = jobs.all().filter { $0.keyHash == hash && $0.id != nil && !$0.deletedAtGoogle }
         guard !left.isEmpty else { return }
@@ -551,10 +636,11 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     // MARK: Sending
 
-    /// Sends exactly the text made for the preview. The preview's files become the run's
+    /// Sends exactly the text made for the preview; once the dossier is back, the quiz is
+    /// written without another click (`quizWanted`). The preview's files become the run's
     /// record of what was sent, so never while a dossier exists or its job runs or is done.
     func createDossier() {
-        guard let run, offered, let preview, previewCurrent, keySaved, task == nil,
+        guard let run, offered, let preview, previewCurrent, hasKey, task == nil,
             dossier == nil
         else { return }
         switch jobs.current(run: run, kind: .dossier)?.state {
@@ -575,6 +661,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             try? FileManager.default.removeItem(at: sent)
             try FileManager.default.moveItem(
                 at: folder.appendingPathComponent("preview", isDirectory: true), to: sent)
+            try writePrivately(Data(), to: quizWanted)
             legend = preview.legend
             self.preview = nil
         } catch {
@@ -585,7 +672,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         start(.dossier, mayPayAgain: false)
     }
 
-    /// The owner's Continue to the quiz.
+    /// The owner's Write the quiz, for a dossier whose quiz failed, was stopped, or was never
+    /// asked for.
     func writeStatements() {
         guard dossier != nil, quiz == nil, task == nil else { return }
         forgetRefused(.statements)
@@ -618,23 +706,16 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         try? jobs.update(job.ref) { $0.replaced = true }
     }
 
-    /// `resume` picks up a job already running at Google; no new request can be sent.
+    /// `resume` picks up a job already running at Google; no new request can be sent. Without
+    /// the key, it waits for it (`pending`).
     private func start(
         _ kind: CloudJob.Kind, mayPayAgain: Bool, resume: Bool = false, body ready: Data? = nil
     ) {
         // Nothing new is sent while the app quits.
         guard let run, task == nil, !leaving.value else { return }
-        let key: String
-        do {
-            guard let saved = try keys.load() else {
-                keySaved = false
-                notice = "Add your Gemini key first."
-                return
-            }
-            key = saved
-        } catch {
-            keySaved = false
-            notice = error.localizedDescription
+        guard let key else {
+            pending = Pending(
+                run: run, kind: kind, mayPayAgain: mayPayAgain, resume: resume, body: ready)
             return
         }
         let body: Data
@@ -740,7 +821,9 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         ended(run, key: key)
         guard run == self.run else { return }
         switch kind {
-        case .dossier: checkDossier(outcome.interaction)
+        case .dossier:
+            checkDossier(outcome.interaction)
+            resume()
         case .statements, .replacements: settleStatements()
         case .building, .research: break
         }
@@ -804,7 +887,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             var message = error.localizedDescription
             if kind == .dossier {
                 message +=
-                    " Sending again also sends any research request that failed, about $0.50 each."
+                    " Sending again also sends any research request that failed, about $0.25 each."
             }
             payAgain = PayAgain(run: run, kind: kind, message: message)
         case GeminiProblem.blocked where kind == .dossier:
@@ -923,7 +1006,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         return answers
     }
 
-    /// Web research about one person the owner named: a request of its own, with search,
+    /// Web research about the owner or one person they named: a request of its own, with search,
     /// so it is billed for nothing but itself.
     nonisolated static func researchBody(_ request: CloudResearch.Request) throws -> Data {
         try JSONSerialization.data(withJSONObject: [
@@ -936,24 +1019,40 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     /// How many research requests run at once.
     nonisolated static let researchWidth = 4
 
-    /// Researches each person, `researchWidth` at a time, and returns the answers in the
-    /// engine's order for the dossier's conversation history. Each request is deleted at
-    /// Google once its answer is saved. A person whose request fails is left out; quitting
+    /// Researches the owner, then each person, `researchWidth` at a time, and returns the
+    /// answers in the engine's order for the dossier's conversation history. The owner's
+    /// answer, when a page fits, starts everyone else's conversation: the schools and
+    /// employers it names find people whose pages write their name differently. Someone a
+    /// page was found about is looked at a second time, for the rest of their story; anyone
+    /// else is not. Each request is deleted at Google once its answer is saved. A person whose request fails is left out; quitting
     /// ends it all, and every request already sent ends first, each as quitting leaves it:
     /// one ending never cancels the others. A saved answer is reused,
     /// until Create again or Delete. A request that failed, or may have been paid for, is
     /// sent again only with the owner's yes to try the dossier again (`mayPayAgain`), as
-    /// each costs about $0.50; else that person is left out. The caller holds the run's lock.
+    /// each costs about $0.25; else that person is left out. The caller holds the run's lock.
     nonisolated static func researchPeople(
         _ requests: [CloudResearch.Request], runner: CloudJobRunner, jobs: CloudJobList,
         run: URL, key: String, mayPayAgain: Bool, progress: @escaping @Sendable (Int) -> Void
     ) async throws -> [CloudBuildings.Answer] {
         progress(0)
         var answers = [CloudBuildings.Answer?](repeating: nil, count: requests.count)
+        var ownersAnswer: CloudBuildings.Answer?
+        var first = 0
+        if let owner = requests.first, owner.owner == true {
+            answers[0] = try await researchOne(
+                owner, after: nil, runner: runner, jobs: jobs, run: run, key: key,
+                mayPayAgain: mayPayAgain)
+            ownersAnswer = answers[0].flatMap {
+                CloudResearch.nothingFits($0.answered) ? nil : $0
+            }
+            first = 1
+            progress(first)
+        }
+        let background = ownersAnswer
         var ended: (any Error)?
         await withTaskGroup(of: (Int, Result<CloudBuildings.Answer?, any Error>).self) { group in
-            var next = 0
-            var done = 0
+            var next = first
+            var done = first
             func add() {
                 guard ended == nil, next < requests.count else { return }
                 let (index, request) = (next, requests[next])
@@ -964,8 +1063,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
                             index,
                             .success(
                                 try await researchOne(
-                                    request, runner: runner, jobs: jobs, run: run, key: key,
-                                    mayPayAgain: mayPayAgain))
+                                    request, after: background, runner: runner, jobs: jobs,
+                                    run: run, key: key, mayPayAgain: mayPayAgain))
                         )
                     } catch {
                         return (index, .failure(error))
@@ -987,24 +1086,61 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         return answers.compactMap { $0 }
     }
 
-    /// One person's research: nil when the request fails, thrown when it all must end.
+    /// One person's research: nil when the request fails, thrown when it all must end. The
+    /// dossier gets the last answer, which repeats what the first look found; if the second
+    /// look fails, the first look's answer stands. `background` is the owner's own question
+    /// and answer; someone already asked about without it keeps that answer, so an owner's
+    /// request that works only on a later try never has everyone paid for again.
     private nonisolated static func researchOne(
-        _ request: CloudResearch.Request, runner: CloudJobRunner, jobs: CloudJobList,
+        _ request: CloudResearch.Request, after background: CloudBuildings.Answer?,
+        runner: CloudJobRunner, jobs: CloudJobList,
         run: URL, key: String, mayPayAgain: Bool
     ) async throws -> CloudBuildings.Answer? {
-        try Task.checkCancellation()
+        let ask = { (spot: String, body: Data) in
+            try await researchAnswer(
+                spot, body, runner: runner, jobs: jobs, run: run, key: key,
+                mayPayAgain: mayPayAgain)
+        }
+        let alone = try researchBody(request)
+        var before = background.map { [$0] } ?? []
         if let earlier = jobs.current(run: run, kind: .research, spot: request.id),
+            [.done, .running].contains(earlier.state),
+            earlier.asked == CloudJob.requestHash(alone)
+        {
+            before = []
+        }
+        guard var answered = try await ask(request.id, try withHistory(alone, before)) else {
+            return nil
+        }
+        if let more = request.more, !CloudResearch.nothingFits(answered) {
+            var second = request
+            second.input = more
+            let body = try withHistory(
+                researchBody(second), before + [.init(asked: request.input, answered: answered)])
+            answered = try await ask(request.moreID, body) ?? answered
+        }
+        return .init(asked: request.input, answered: CloudResearch.told(answered, about: request))
+    }
+
+    /// One research request's answer: nil when it fails or is empty, thrown when it all must
+    /// end.
+    private nonisolated static func researchAnswer(
+        _ spot: String, _ body: Data, runner: CloudJobRunner, jobs: CloudJobList,
+        run: URL, key: String, mayPayAgain: Bool
+    ) async throws -> String? {
+        try Task.checkCancellation()
+        if let earlier = jobs.current(run: run, kind: .research, spot: spot),
             earlier.state == .running, !earlier.sentWith(key)
         {
             try jobs.update(earlier.ref) { $0.markReplaced() }
         }
         do {
             let outcome = try await runner.run(
-                .research, spot: request.id, body: try researchBody(request), run: run,
-                key: key, mayPayAgain: mayPayAgain)
+                .research, spot: spot, body: body, run: run, key: key,
+                mayPayAgain: mayPayAgain)
             let answered = outcome.interaction.text.trimmingCharacters(
                 in: .whitespacesAndNewlines)
-            return answered.isEmpty ? nil : .init(asked: request.input, answered: answered)
+            return answered.isEmpty ? nil : answered
         } catch let problem as CloudJobProblem
             where [.stopped, .leftRunning, .otherCopy, .unreadableList].contains(problem)
         {
@@ -1143,10 +1279,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             notes: notes)
     }
 
-    /// The saved answer of each person researched.
+    /// The saved answers about each person researched, both looks.
     private func researchReplies() -> [GeminiInteraction] {
-        CloudResearch.read(sentFile("research.json")).compactMap {
-            CloudJobRunner.usableReply(file(CloudJobRunner.replyName(.research, $0.id)))
+        CloudResearch.read(sentFile("research.json")).flatMap { [$0.id, $0.moreID] }.compactMap {
+            CloudJobRunner.usableReply(file(CloudJobRunner.replyName(.research, $0)))
         }
     }
 
@@ -1170,9 +1306,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         let buildings = CloudBuildings.read(sentFile("buildings.json")).reduce(cost) {
             $0 + (jobs.current(run: run, kind: .building, spot: $1.spot)?.cost ?? 0)
         }
-        return CloudResearch.read(sentFile("research.json")).reduce(buildings) {
-            $0 + (jobs.current(run: run, kind: .research, spot: $1.id)?.cost ?? 0)
-        }
+        return CloudResearch.read(sentFile("research.json")).flatMap { [$0.id, $0.moreID] }
+            .reduce(buildings) {
+                $0 + (jobs.current(run: run, kind: .research, spot: $1)?.cost ?? 0)
+            }
     }
 
     /// Google's search links: `search_suggestions` in each search result.
@@ -1200,7 +1337,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     /// Drops what breaks the rules; asks once for replacements (unless `mayAsk` is false,
     /// as after they failed); then the quiz, scored out of what is left. A reply that can't
     /// be read counts as no statements. With none left at all, no quiz is kept: both
-    /// replies give way, so Continue to the quiz asks Gemini afresh. For the run on screen,
+    /// replies give way, so Write the quiz asks Gemini afresh. For the run on screen,
     /// at once: nothing is awaited, so the owner can't open another run halfway.
     private func settleStatements(mayAsk: Bool = true) {
         guard let run, quiz == nil else { return }
@@ -1221,8 +1358,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
                     try? FileManager.default.removeItem(at: replyFile(kind))
                 }
                 notice =
-                    "Gemini wrote no statements that could be used. Continue to the quiz to ask "
-                    + "again, about \(Self.quizPrice)."
+                    "Gemini wrote no statements that could be used. Write the quiz asks again, "
+                    + "for about \(Self.quizPrice)."
                 return
             }
             kept = Array(kept.prefix(CloudChecks.wanted))
@@ -1295,7 +1432,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     /// Deletes the dossier and the quiz from this Mac now, answers included, so setup can
     /// send again; what was sent stays. Google's copies are deleted, and a delete that failed
-    /// is tried again later. False, deleting nothing, while this run is busy or another copy
+    /// is tried again while the app has the key. False, deleting nothing, while this run is busy or another copy
     /// of the app works on it.
     @discardableResult func createAgain() -> Bool {
         guard let run, let lock = startOver(run) else { return false }
@@ -1344,14 +1481,15 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         blocked = false
         notice = nil
         payAgain = nil
+        pending = nil
         cleanUpLater()
         return lock
     }
 
     /// Deletes in the background what Google still stores for any run: with the key a job
-    /// was just sent with, or else the saved one.
+    /// was just sent with, or else the one entered.
     private func cleanUpLater(key: String? = nil) {
-        guard let key = key ?? ((try? keys.load()) ?? nil) else { return }
+        guard let key = key ?? self.key else { return }
         let runner = runner()
         Task.detached { _ = await runner.cleanUp(key: key) }
     }
@@ -1363,6 +1501,9 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         (run ?? URL(fileURLWithPath: "/nonexistent")).appendingPathComponent("cloud/\(name)")
     }
     private func sentFile(_ name: String) -> URL { file("sent/\(name)") }
+    /// Left by the click that creates the dossier, which paid for its quiz too. A dossier from
+    /// before there was one click for both has none, so opening it never sends a quiz unasked.
+    private var quizWanted: URL { sentFile("quiz.wanted") }
     private func replyFile(_ kind: CloudJob.Kind) -> URL {
         file(CloudJobRunner.replyName(kind))
     }

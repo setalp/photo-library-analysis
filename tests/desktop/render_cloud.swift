@@ -19,7 +19,7 @@ import SwiftUI
 
         cloud.prepare(run: world.run, offered: true)
         try await render(card(), 860, 300, out, "1-finish-needs-key")
-        _ = await cloud.saveKey(Fixture.key)
+        _ = await cloud.useKey(Fixture.key)
         try await render(card(), 860, 300, out, "2-finish-ready")
 
         await cloud.build()
@@ -33,7 +33,11 @@ import SwiftUI
         }
         try await render(card(), 860, 300, out, "5-finish-running")
         try await render(CloudDossierWindow(cloud: cloud), 1180, 600, out, "6-progress")
+        world.google.holdStatements = true
         world.google.hold = false
+        await until("the quiz") { cloud.stage == .running(.statements) }
+        try await render(CloudDossierWindow(cloud: cloud), 1180, 600, out, "6-progress-quiz")
+        world.google.holdStatements = false
         await settle(cloud)
         try await render(card(), 860, 300, out, "7-finish-dossier")
         try await render(CloudDossierWindow(cloud: cloud), 1180, 860, out, "8-dossier")
@@ -46,8 +50,6 @@ import SwiftUI
                 dossier: cloud.dossier!, legend: cloud.legend, selected: .constant("BANK-01")),
             290, 700, out, "10-whos-who")
 
-        cloud.writeStatements()
-        await settle(cloud)
         for i in 0..<7 { cloud.answer(i, i == 3 ? .unsure : .yes) }
         try await render(card(), 860, 300, out, "11-finish-quiz")
         try await render(CloudQuizView(cloud: cloud), 1180, 860, out, "12-quiz")

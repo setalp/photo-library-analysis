@@ -179,11 +179,7 @@ pub(crate) fn collect(
     });
     for person in &mut list {
         // Research needs a full name.
-        person.researched = !person.owner
-            && person
-                .name
-                .as_deref()
-                .is_some_and(|n| full_name(&bare_words(n)));
+        person.researched = !person.owner && person.name.as_deref().is_some_and(searchable);
         person.label = person.name.clone().unwrap_or_else(|| "the owner".into());
     }
     let mut people = People::new(list);
@@ -192,6 +188,11 @@ pub(crate) fn collect(
     people.as_named = as_named;
     people.left_out = left_out;
     Ok(people)
+}
+
+/// Whether a name is full enough to search for, titles aside.
+pub(crate) fn searchable(name: &str) -> bool {
+    full_name(&bare_words(name))
 }
 
 /// Whose each name read from documents is: someone's the owner named when it

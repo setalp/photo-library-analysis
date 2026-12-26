@@ -7,6 +7,7 @@ use super::people::Person;
 use super::places::{Spot, SpotKind};
 use super::{Dates, Located, Whose, by_count, count, fit, text};
 use crate::model::Asset;
+use crate::prediction::animal_domain::AnimalCard;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -17,11 +18,15 @@ pub(super) const CAMERAS_LIMIT: usize = 30_000;
 pub(super) const AMOUNTS_LIMIT: usize = 50_000;
 pub(super) const CIRCLES_LIMIT: usize = 20_000;
 pub(super) const QUESTIONS_LIMIT: usize = 15_000;
+const PETS_LIMIT: usize = 10_000;
 /// People researched one by one before the dossier, most days first.
 const RESEARCH_LIMIT: usize = 40;
 /// In a person's line: their places and companions, most first.
 const PLACES_PER_PERSON: usize = 3;
 const PEOPLE_PER_PERSON: usize = 4;
+/// Days in one region in one year that make a stay worth naming in the
+/// owner's own research: work or study away, more than a holiday.
+const LONG_STAY_DAYS: usize = 10;
 /// In a year's line.
 const CAMERAS_PER_YEAR: usize = 3;
 const PEOPLE_PER_YEAR: usize = 6;
@@ -101,11 +106,115 @@ fn kind_words(kind: SpotKind) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// A year counts as regular with at least this many days, and at least one in
+/// `REGULAR_SHARE` of the days in the busiest year.
+const REGULAR_DAYS: usize = 3;
+const REGULAR_SHARE: usize = 10;
+
+/// From when someone, or a pet, is regularly pictured: the first regular year,
+/// and the days before it. A stray early photo, a look-alike or one chance
+/// meeting, is not when they came into the owner's life, so the pack says both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Regular {
+    from: Option<String>,
+    days_before: usize,
+}
+impl Regular {
+    fn new<'a>(days: impl Iterator<Item = &'a str>) -> Regular {
+        let days: BTreeSet<&str> = days.collect();
+        let mut by_year = BTreeMap::<&str, usize>::new();
+        for year in days.iter().filter_map(|d| d.get(..4)) {
+            *by_year.entry(year).or_default() += 1;
+        }
+        let busiest = by_year.values().copied().max().unwrap_or_default();
+        let from = by_year
+            .iter()
+            .find(|(_, n)| **n >= REGULAR_DAYS && **n * REGULAR_SHARE >= busiest)
+            .map(|(year, _)| *year);
+        Regular {
+            days_before: from.map_or(0, |from| days.iter().filter(|d| **d < from).count()),
+            from: from.map(str::to_owned),
+        }
+    }
+
+    /// "regularly pictured from 2009 (on 4 days before that)".
+    fn words(&self) -> String {
+        match &self.from {
+            Some(from) if self.days_before > 0 => format!(
+                "regularly pictured from {from} (on {} before that)",
+                count(self.days_before, "day")
+            ),
+            Some(from) => format!("regularly pictured from {from}"),
+            None => "pictured only now and then".into(),
+        }
+    }
+}
+
+/// "2003 (2), 2004 (7)": photos by year.
+fn year_counts(by_year: &BTreeMap<&str, usize>) -> String {
+    by_year
+        .iter()
+        .map(|(y, n)| format!("{y} ({n})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The animals the owner named, by year like the people: a photo of another
+/// animal put with a pet by its looks stands out as a stray year.
+pub(super) fn pets_part(
+    animals: &[AnimalCard],
+    dates: Dates,
+    whose: &Whose,
+    clean: &mut dyn FnMut(&str) -> String,
+) -> String {
+    let lines: Vec<String> = animals
+        .iter()
+        .map(|animal| {
+            let photos: BTreeSet<&str> = animal
+                .occurrences
+                .iter()
+                .map(|o| o.source_id.as_str())
+                .filter(|p| !whose.automatic.contains(*p))
+                .collect();
+            let mut by_year = BTreeMap::<&str, usize>::new();
+            for year in photos.iter().filter_map(|p| dates.day(p)?.get(..4)) {
+                *by_year.entry(year).or_default() += 1;
+            }
+            let days = photos
+                .iter()
+                .filter(|p| whose.owners_life(p))
+                .filter_map(|p| dates.day(p));
+            let mut line = format!(
+                "- {}: in {}",
+                clean(&animal.display_label),
+                count(photos.len(), "photo")
+            );
+            if !by_year.is_empty() {
+                let _ = write!(
+                    line,
+                    "; photos by year {}; {}",
+                    year_counts(&by_year),
+                    Regular::new(days).words()
+                );
+            }
+            line.push('\n');
+            line
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let heading = "## Pets\n\nAnimals the owner named. Their photos were put together by looks, so a few from years before the regular ones may show another animal.\n\n";
+    fit(heading, lines.into_iter(), PETS_LIMIT).text
+}
+
 /// Where and with whom one named person other than the owner is pictured
 /// (see `whereabouts`).
 pub(super) struct Around<'a> {
     /// Photos by year.
     by_year: BTreeMap<&'a str, usize>,
+    /// From when they are regularly in photos of the owner's own life.
+    regular: Regular,
     /// Their places, most days first: as the pack names them, in plain words
     /// for a web search, and the days and years there.
     places: Vec<(String, String, usize, String)>,
@@ -119,12 +228,10 @@ impl Around<'_> {
         // Which years they were around: the people of one school, college or
         // workplace share them, wherever the photos were taken.
         if self.by_year.len() > 1 {
-            let years: Vec<String> = self
-                .by_year
-                .iter()
-                .map(|(y, n)| format!("{y} ({n})"))
-                .collect();
-            let _ = write!(text, "; photos by year {}", years.join(", "));
+            let _ = write!(text, "; photos by year {}", year_counts(&self.by_year));
+        }
+        if !self.by_year.is_empty() {
+            let _ = write!(text, "; {}", self.regular.words());
         }
         let at: Vec<String> = self
             .places
@@ -218,6 +325,12 @@ pub(super) fn whereabouts<'a>(
             person.id.clone(),
             Around {
                 by_year,
+                regular: Regular::new(
+                    photos
+                        .iter()
+                        .filter(|p| whose.owners_life(p))
+                        .filter_map(|p| dates.day(p)),
+                ),
                 places,
                 with,
             },
@@ -560,6 +673,109 @@ pub(super) fn questions_part(stretches: &[Stretch]) -> String {
     fit(heading, items, QUESTIONS_LIMIT).text
 }
 
+/// The web research request about the owner, sent first: their other names and
+/// usernames, homes and workplaces with their years, long stays away, the
+/// years the photos do not place and the circles around them, in words a
+/// search can use, with no spot labels. None without a full name to search
+/// for. Like the others' requests, it names only people who may be researched.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn owner_request(
+    prompt: &str,
+    owner: &Person,
+    other_names: &[String],
+    usernames: &[String],
+    dates: Dates,
+    spots: &[Spot],
+    located: &Located,
+    whose: &Whose,
+    circles: &[Circle],
+    stretches: &[Stretch],
+) -> Option<(String, String, String)> {
+    let name = owner.name.as_deref()?;
+    if !super::people::searchable(name) {
+        return None;
+    }
+    let mut lines: Vec<String> = vec![];
+    if !other_names.is_empty() {
+        lines.push(format!("Also goes by: {}", other_names.join(", ")));
+    }
+    if !usernames.is_empty() {
+        lines.push(format!(
+            "Usernames made from their name, to try: {}",
+            usernames.join(", ")
+        ));
+    }
+    let mut bases: Vec<(&String, &String, &'static str, &str)> = spots
+        .iter()
+        .filter_map(|s| {
+            let (kind, _) = kind_words(s.kind)?;
+            let (first, last) = s.period.as_ref()?;
+            Some((first, last, kind, s.general_area.as_deref()?))
+        })
+        .collect();
+    bases.sort();
+    for (first, last, kind, area) in bases {
+        lines.push(format!(
+            "A {kind} around {}, {}",
+            in_words(area),
+            span([first.as_str(), last.as_str()].into_iter())
+        ));
+    }
+    let mut away = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
+    for (id, day) in dates.dated() {
+        if whose.owners_life(id)
+            && located.trips.contains(id)
+            && let (Some(year), Some(area)) = (day.get(..4), located.areas.get(id).copied())
+        {
+            away.entry((year, wider(area))).or_default().insert(day);
+        }
+    }
+    for ((year, region), days) in away {
+        if days.len() >= LONG_STAY_DAYS {
+            lines.push(format!(
+                "A long stay in {region} in {year}: photos on {}",
+                count(days.len(), "day")
+            ));
+        }
+    }
+    for circle in circles {
+        let members: Vec<&str> = circle
+            .members
+            .iter()
+            .filter(|m| m.researched && !m.possible_child)
+            .map(|m| m.label.as_str())
+            .collect();
+        if !members.is_empty() {
+            lines.push(format!(
+                "Around a group of {}; days together by year: {}",
+                members.join(", "),
+                circle.years()
+            ));
+        }
+    }
+    for stretch in stretches {
+        lines.push(format!(
+            "In {} their photos do not show {}",
+            stretch.years(),
+            stretch.missing
+        ));
+    }
+    let context = if lines.is_empty() {
+        "- Nothing beyond their name".to_owned()
+    } else {
+        lines
+            .iter()
+            .map(|l| format!("- {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let input = prompt
+        .trim_end()
+        .replace("{{OWNER}}", &owner.label)
+        .replace("{{CONTEXT}}", &context);
+    Some(("R00".into(), owner.label.clone(), input))
+}
+
 /// One web research request per named adult who may be researched, most
 /// days first, up to `RESEARCH_LIMIT`: what the photos say about them in
 /// words a search can use, with no spot labels. A name given to two people,
@@ -604,12 +820,11 @@ pub(super) fn research(
             context.push('\n');
             if let Some(around) = around.get(&person.id) {
                 if around.by_year.len() > 1 {
-                    let years: Vec<String> = around
-                        .by_year
-                        .iter()
-                        .map(|(y, n)| format!("{y} ({n})"))
-                        .collect();
-                    let _ = writeln!(context, "- Photos by year: {}", years.join(", "));
+                    let _ = writeln!(
+                        context,
+                        "- Photos by year: {}",
+                        year_counts(&around.by_year)
+                    );
                 }
                 let at: Vec<String> = around
                     .places
@@ -1258,6 +1473,106 @@ mod tests {
                 .collect();
             Library { people, photos }
         }
+    }
+
+    #[test]
+    fn a_stray_early_photo_is_not_when_someone_came_into_the_owners_life() {
+        let days = |year: i32, n: usize| -> Vec<String> {
+            (1..=n).map(|d| format!("{year}-05-{d:02}")).collect()
+        };
+        let words =
+            |days: &[Vec<String>]| Regular::new(days.iter().flatten().map(String::as_str)).words();
+        // Two early days, then years of photos.
+        assert_eq!(
+            words(&[days(2005, 1), days(2008, 1), days(2012, 6), days(2013, 20)]),
+            "regularly pictured from 2012 (on 2 days before that)"
+        );
+        // Three days are too few beside a year of sixty.
+        let mut busy = days(2016, 30);
+        busy.extend((1..=30).map(|d| format!("2016-07-{d:02}")));
+        assert_eq!(
+            words(&[days(2010, 3), busy]),
+            "regularly pictured from 2016 (on 3 days before that)"
+        );
+        // From the start, with a thin year after.
+        assert_eq!(
+            words(&[days(2010, 4), days(2011, 1)]),
+            "regularly pictured from 2010"
+        );
+        // Many photos on one day are one day.
+        let party = vec!["2010-05-01".to_owned(); 9];
+        assert_eq!(words(&[party]), "pictured only now and then");
+        assert_eq!(words(&[]), "pictured only now and then");
+    }
+
+    #[test]
+    fn pets_are_told_by_year_and_from_when_they_are_regular() {
+        use crate::animals::{SceneStatus, Species, SpeciesCandidate};
+        use crate::prediction::animal_domain::{IdentityState, Occurrence};
+        use crate::prediction::*;
+        let sighted = ["2011-02-03", "2019-06-01", "2019-06-02", "2019-06-03"];
+        let sources: BTreeMap<String, Asset> = sighted
+            .iter()
+            .enumerate()
+            .map(|(i, day)| (format!("p{i}"), dated(day)))
+            .collect();
+        let typed = BTreeSet::new();
+        let dates = Dates {
+            sources: &sources,
+            typed: &typed,
+        };
+        let whose = Whose {
+            automatic: BTreeSet::new(),
+            others: BTreeSet::new(),
+            partner: BTreeSet::new(),
+            owner: BTreeSet::new(),
+        };
+        let card = AnimalCard {
+            subject: SubjectRef {
+                kind: SubjectKind::Animal,
+                id: "a1".into(),
+                generation: "fixture".into(),
+                membership_revision: None,
+            },
+            display_label: "Biscuit".into(),
+            species_candidates: vec![SpeciesCandidate {
+                species: Species::Dog,
+                score: 0.9,
+            }],
+            identity_state: IdentityState::Experimental,
+            empirical_validation: DomainCoverage {
+                state: CoverageState::Unavailable,
+                reason: "fixture".into(),
+                examined_sources: 4,
+            },
+            occurrences: (0..sighted.len())
+                .map(|i| Occurrence {
+                    observation_id: format!("o{i}"),
+                    source_id: format!("p{i}"),
+                    scene_status: SceneStatus::Unknown,
+                    bbox: [0.1, 0.1, 0.5, 0.5],
+                    thumbnail: String::new(),
+                    detector_generation: "fixture".into(),
+                    scene_evidence_ids: BTreeSet::new(),
+                    participant_link: false,
+                    embedding_available: None,
+                })
+                .collect(),
+            first_day: None,
+            last_day: None,
+            uncertain_associations: vec![],
+            predecessor_revisions: BTreeSet::new(),
+            associated_people: BTreeSet::new(),
+            associated_places: BTreeSet::new(),
+        };
+        let text = pets_part(&[card], dates, &whose, &mut |l| l.to_owned());
+        assert!(
+            text.starts_with("## Pets\n") && text.contains(
+                "- Biscuit: in 4 photos; photos by year 2011 (1), 2019 (3); regularly pictured from 2019 (on 1 day before that)\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(pets_part(&[], dates, &whose, &mut |l| l.to_owned()), "");
     }
 
     #[test]

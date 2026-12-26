@@ -341,7 +341,7 @@ fn only_bank_and_card_numbers_are_kept_back() {
     }
     // Each person's line says where and with whom they are pictured.
     assert!(
-        people.contains("- Maelis Quorndon: named by the owner; may be researched; in 3 photos on 3 days, 2022–2023; photos by year 2022 (2), 2023 (1); pictured most around ")
+        people.contains("- Maelis Quorndon: named by the owner; may be researched; in 3 photos on 3 days, 2022–2023; photos by year 2022 (2), 2023 (1); pictured only now and then; pictured most around ")
             && people.contains("most often in photos with Ada Quillfeather (3)"),
         "{people}"
     );
@@ -357,7 +357,26 @@ fn only_bank_and_card_numbers_are_kept_back() {
     assert_eq!(pack.stats["characters"], text.len());
     // One research request per adult who may be researched, most days first, each
     // naming the owner and its person, with no spot label and nobody else's request.
-    let research = pack.research["people"].as_array().unwrap();
+    let (about_owner, research) = pack.research["people"]
+        .as_array()
+        .unwrap()
+        .split_first()
+        .unwrap();
+    // The owner's own request comes first.
+    assert_eq!(about_owner["id"], "R00");
+    assert_eq!(about_owner["name"], "Ada Quillfeather");
+    assert_eq!(about_owner["owner"], true);
+    let input = about_owner["input"].as_str().unwrap();
+    assert!(
+        input.contains("Research Ada Quillfeather on the web") && !input.contains("Tobias"),
+        "{input}"
+    );
+    // Everyone else's research starts from the owner's, so it says who its pages name.
+    assert!(input.contains("People named above whom these pages name too"));
+    assert!(!input.contains("{{"), "{input}");
+    // The owner is researched in one request; the others get a second look once found.
+    assert!(about_owner["more"].is_null());
+    assert!(research.iter().all(|r| r["owner"] == false));
     let names: Vec<&str> = research
         .iter()
         .map(|r| r["name"].as_str().unwrap())
@@ -395,7 +414,19 @@ fn only_bank_and_card_numbers_are_kept_back() {
             !input.contains("S00") && !input.contains("Tobias"),
             "{input}"
         );
-        assert!(input.contains("You have at most 20 searches in all"));
+        assert!(input.contains("at most 10 queries in all"));
+        // It starts from the owner's own research, and shared names alone prove nothing.
+        assert!(input.contains("If the owner's research names a page"));
+        assert!(input.contains("too young or not yet born"));
+        // The owner may spell a name differently from the person's own pages.
+        assert!(input.contains("their full name without quotes"));
+        assert!(!input.contains("{{"), "{input}");
+        let more = request["more"].as_str().unwrap();
+        assert!(
+            more.starts_with(&format!("You found {}.", names[i])),
+            "{more}"
+        );
+        assert!(more.contains("at most 8 queries in all") && !more.contains("{{"));
         assert!(input.contains("If no page has two, write only \"Match: no page fits\""));
     }
 }
@@ -442,6 +473,16 @@ fn the_request_text_prompts_and_private_legend() {
     for text in [&pack.send, statements] {
         assert!(text.contains("round date"), "{text}");
     }
+    // Both take nothing from one card or screenshot, nor a start from a first
+    // photo; the dossier neither guesses employers nor looks again for someone
+    // research did not find.
+    for text in [&pack.send, statements] {
+        assert!(text.contains("- One card, receipt, ticket"), "{text}");
+        assert!(text.contains("regularly pictured from"), "{text}");
+        assert!(text.contains("the owner was born into"), "{text}");
+    }
+    assert!(pack.send.contains("Never search a list of employers"));
+    assert!(pack.send.contains("do not search for them again"));
     // Both say what the labels stand for, and who may be researched.
     for text in [&pack.send, statements] {
         assert!(text.contains("Only bank and card numbers"), "{text}");

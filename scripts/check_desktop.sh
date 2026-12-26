@@ -22,7 +22,7 @@ swiftc -O -parse-as-library -module-cache-path .local/module-cache desktop/Engin
 .local/checks/model-setup
 swiftc -O -parse-as-library -target arm64-apple-macos15.0 -module-cache-path .local/module-cache desktop/EngineResources.swift desktop/EngineProcess.swift desktop/EngineClient.swift desktop/AnalysisAssetSetup.swift tests/desktop/check_analysis_asset_setup.swift -o .local/checks/analysis-asset-setup
 .local/checks/analysis-asset-setup
-atlas_cloud="desktop/EngineResources.swift desktop/EngineProcess.swift desktop/EngineClient.swift desktop/GeminiClient.swift desktop/KeychainStore.swift desktop/CloudJobs.swift desktop/CloudChecks.swift desktop/CloudModel.swift desktop/DossierText.swift"
+atlas_cloud="desktop/EngineResources.swift desktop/EngineProcess.swift desktop/EngineClient.swift desktop/GeminiClient.swift desktop/CloudJobs.swift desktop/CloudChecks.swift desktop/CloudModel.swift desktop/DossierText.swift"
 for atlas_check in cloud_jobs cloud_checks cloud_flow; do
   # shellcheck disable=SC2086
   swiftc -parse-as-library -target arm64-apple-macos15.0 -module-cache-path .local/module-cache \
