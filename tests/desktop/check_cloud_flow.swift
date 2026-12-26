@@ -16,6 +16,11 @@ import Foundation
         try await blockedDossier()
         try await buildingsFirst()
         try await peopleResearchedNext()
+        try await peopleNotFound()
+        try await onlyPeopleFoundAreLookedAtTwice()
+        try await aFailedSecondLookKeepsTheFirst()
+        try await theOwnersAnswerStartsEveryOther()
+        try await anOwnerFoundLaterPaysForNobodyAgain()
         try await quitWhileResearching()
         try await aPlaceThatFailsIsLeftOut()
         try await quitWhileNaming()
@@ -461,6 +466,142 @@ import Foundation
         precondition(
             abs(model.dossier!.cost! - (alone + buildings.reduce(0, +) + research.reduce(0, +)))
                 < 0.000_001, "The cost includes the research")
+    }
+
+    /// The owner is researched first. Someone no page is about is passed on as not to be
+    /// searched for again; the owner's own answer stays as it came.
+    @MainActor static func peopleNotFound() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.engine.research = [FakeCloudEngine.owner] + FakeCloudEngine.people
+        world.google.noPageSpots = ["R00", "R02"]
+        let model = try await ready(world)
+        precondition(model.preview?.research.map(\.id) == ["R00", "R01", "R02"])
+        model.createDossier()
+        await settle(model)
+        let history = turns(world.google.started("dossier")[0])
+        precondition(history.count == 11, "\(history.map(\.type))")
+        precondition(history[4].text.hasPrefix("Research R00"), "The owner first")
+        precondition(history[5].text == "- Match: no page fits.", history[5].text)
+        precondition(history[7].text == "R01 | studied at Escola Lumen", history[7].text)
+        precondition(
+            history[9].text.hasPrefix("Match: no page fits.")
+                && history[9].text.contains("Samuel Okafor: do not search for them again"),
+            history[9].text)
+    }
+
+    /// Only someone a page was found about is looked at a second time, in the same
+    /// conversation; the dossier gets that answer in place of the first, and the cost and
+    /// Google's copies cover both.
+    @MainActor static func onlyPeopleFoundAreLookedAtTwice() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.engine.research = [FakeCloudEngine.owner] + FakeCloudEngine.peopleTwice
+        world.google.noPageSpots = ["R02"]
+        let model = try await ready(world)
+        model.createDossier()
+        await settle(model)
+        let asked = world.google.started("research")
+        precondition(asked.count == 4, "The owner once, R01 twice, R02 once: \(asked.count)")
+        let second = asked.map(turns).filter { $0.last?.text.contains(" again: ") == true }
+        precondition(second.count == 1, "\(second.count)")
+        precondition(
+            second[0].map(\.type) == [
+                "user_input", "model_output", "user_input", "model_output", "user_input",
+            ]
+                && second[0].map(\.text) == [
+                    "Research R00: Ada Quillfeather, 2019-2024", "R00 | studied at Escola Lumen",
+                    "Research R01: Rina Ferreira, 2019-2024", "R01 | studied at Escola Lumen",
+                    "Research R01 again: jobs",
+                ], "\(second[0])")
+        let history = turns(world.google.started("dossier")[0])
+        precondition(history.count == 11, "One question and answer each: \(history.count)")
+        precondition(history[6].text == "Research R01: Rina Ferreira, 2019-2024")
+        precondition(history[7].text == "R01-more | studied at Escola Lumen", history[7].text)
+        precondition(history[9].text.hasPrefix("Match: no page fits."), history[9].text)
+        let kept = world.jobs.all().filter { $0.kind == .research }
+        precondition(kept.count == 4 && kept.allSatisfy { $0.state == .done && $0.deletedAtGoogle })
+        let others = world.jobs.all().filter { [.building, .dossier].contains($0.kind) }
+        let all = (kept + others).compactMap(\.cost).reduce(0, +)
+        precondition(abs(model.dossier!.cost! - all) < 0.000_001, "The cost includes both looks")
+    }
+
+    /// A second look that fails leaves the first look's answer.
+    @MainActor static func aFailedSecondLookKeepsTheFirst() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.engine.research = FakeCloudEngine.peopleTwice
+        world.google.failSpots = ["R01-more"]
+        let model = try await ready(world)
+        model.createDossier()
+        await settle(model)
+        let history = turns(world.google.started("dossier")[0])
+        precondition(history.count == 9, "\(history.count)")
+        precondition(history[5].text == "R01 | studied at Escola Lumen", history[5].text)
+        precondition(history[7].text == "R02-more | studied at Escola Lumen", history[7].text)
+    }
+
+    /// The owner is researched alone first; everyone else's conversation then starts with that
+    /// question and answer. When no page fits the owner, theirs start without it.
+    @MainActor static func theOwnersAnswerStartsEveryOther() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.engine.research = [FakeCloudEngine.owner] + FakeCloudEngine.people
+        world.google.holdResearch = true
+        let model = try await ready(world)
+        model.createDossier()
+        await until("the owner's request") { world.google.started("research").count == 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        precondition(world.google.started("research").count == 1, "The others wait")
+        world.google.holdResearch = false
+        await settle(model)
+        let asked = world.google.started("research").map(turns)
+        precondition(asked.count == 3 && asked[0].isEmpty, "\(asked)")
+        for request in asked.dropFirst() {
+            precondition(request.count == 3, "\(request)")
+            precondition(request[0].text == "Research R00: Ada Quillfeather, 2019-2024")
+            precondition(request[1].text == "R00 | studied at Escola Lumen", request[1].text)
+            precondition(request[2].text.hasPrefix("Research R0"), request[2].text)
+        }
+        let history = turns(world.google.started("dossier")[0])
+        precondition(history.count == 11, "The owner's answer once: \(history.count)")
+
+        let unknown = FlowWorld()
+        defer { unknown.remove() }
+        unknown.engine.research = world.engine.research
+        unknown.google.noPageSpots = ["R00"]
+        let other = try await ready(unknown)
+        other.createDossier()
+        await settle(other)
+        precondition(
+            unknown.google.started("research").allSatisfy { turns($0).isEmpty },
+            "An owner no page fits tells the others nothing")
+    }
+
+    /// The owner's request fails and the others go without it. When it works on a later try,
+    /// their saved answers are kept: nobody is paid for twice.
+    @MainActor static func anOwnerFoundLaterPaysForNobodyAgain() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.engine.research = [FakeCloudEngine.owner] + FakeCloudEngine.peopleTwice
+        world.google.failSpots = ["R00"]
+        world.google.failDossier = true
+        let model = try await ready(world)
+        model.createDossier()
+        await settle(model)
+        precondition(world.google.started("research").count == 5)
+        world.google.failSpots = []
+        world.google.failDossier = false
+        await model.build()
+        model.createDossier()
+        await settle(model)
+        model.answerPayAgain(model.payAgain!, true)
+        await settle(model)
+        let asked = world.google.started("research")
+        precondition(asked.count == 6, "Only the owner is asked again: \(asked.count)")
+        let history = turns(world.google.started("dossier").last!)
+        precondition(history.count == 11, "\(history.count)")
+        precondition(history[7].text == "R01-more | studied at Escola Lumen", history[7].text)
     }
 
     /// Quitting while people are researched: nothing is cancelled, and the next launch picks

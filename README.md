@@ -74,8 +74,8 @@ Before you use it, know that:
   terms require the consent the law asks for to use other people's data.
 - **It makes sensitive guesses about you**, such as your income, religion, politics
   and health.
-- **It costs money.** About $3–6, plus about $0.50 for each person researched. With
-  40 people, the most it researches first, that is about $20–30. The quiz is about
+- **It costs money.** About $3–6, plus about $0.25 for each person researched, you included. With
+  40 people, the most it researches first, that is about $10–20. The quiz is about
   $1–4.
 
 Nothing in the dossier is sent until you select **Create my dossier**. You can read

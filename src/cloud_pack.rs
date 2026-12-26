@@ -38,7 +38,11 @@ pub const VERSION: &str = "cloud-pack-v1";
 const DOSSIER_PROMPT: &str = include_str!("../contracts/cloud-dossier-v1.prompt.txt");
 const STATEMENTS_PROMPT: &str = include_str!("../contracts/cloud-statements-v1.prompt.txt");
 const BUILDINGS_PROMPT: &str = include_str!("../contracts/cloud-buildings-v1.prompt.txt");
+const OWNER_PROMPT: &str = include_str!("../contracts/cloud-owner-v1.prompt.txt");
 const RESEARCH_PROMPT: &str = include_str!("../contracts/cloud-research-v1.prompt.txt");
+/// Sent after a person's first answer, in the same conversation, and only when it found a
+/// page about them: every search is billed, and most of them went on people with no page.
+const RESEARCH_MORE_PROMPT: &str = include_str!("../contracts/cloud-research-more-v1.prompt.txt");
 /// Homes and workplaces whose building Google Maps is asked for: those with
 /// photos on the most days.
 const BUILDINGS_LIMIT: usize = 20;
@@ -270,7 +274,7 @@ pub struct Pack {
     /// One Google Maps request per home and workplace, sent before the
     /// dossier in the same conversation (see `buildings`).
     pub buildings: Value,
-    /// One web research request per named adult, most days first, sent after
+    /// One web research request about the owner, then one per named adult, most days first, sent after
     /// the Google Maps requests and before the dossier, the same way (see
     /// `life::research`).
     pub research: Value,
@@ -433,22 +437,46 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
         + &life::circles_part(&circles)
         + &cameras
         + &amounts;
-    let research: Vec<Value> = life::research(
+    // The owner first: their own history settles more of the story than anyone
+    // else's.
+    let about_owner = people.owner().and_then(|owner| {
+        life::owner_request(
+            OWNER_PROMPT,
+            owner,
+            &people.owner_names,
+            &usernames(owner),
+            dates,
+            &spots,
+            &located,
+            &whose,
+            &circles,
+            &stretches,
+        )
+    });
+    let about_others = life::research(
         RESEARCH_PROMPT,
         &labels.owner(),
         &people.list,
         &whereabouts,
         &circles,
         &stretches,
-    )
-    .into_iter()
-    .map(|(id, name, input)| json!({"id": id, "name": name, "input": input}))
-    .collect();
+    );
+    let research: Vec<Value> = about_owner
+        .into_iter()
+        .map(|request| (request, true))
+        .chain(about_others.into_iter().map(|request| (request, false)))
+        .map(|((id, name, input), owner)| {
+            let more = (!owner).then(|| RESEARCH_MORE_PROMPT.trim_end().replace("{{NAME}}", &name));
+            json!({"id": id, "name": name, "owner": owner, "input": input, "more": more})
+        })
+        .collect();
+    let pets = life::pets_part(&dossier.animals, dates, &whose, &mut |l| filter.clean(l));
     let whereabouts: BTreeMap<String, String> = whereabouts
         .iter()
         .map(|(id, around)| (id.clone(), around.line()))
         .collect();
     let so_far: usize = glance.len()
+        + pets.len()
         + [&report, &evidence, &places, &partner, &months]
             .iter()
             .map(|p| p.text.len())
@@ -473,6 +501,7 @@ pub fn pack(store: &Store, choices: &Choices, packs_root: Option<&Path>) -> Resu
         &owner_research(people),
         &whereabouts,
     ));
+    text.push_str(&pets);
     text.push_str(&values);
     text.push_str(&body);
     ensure!(
@@ -867,6 +896,8 @@ fn report(
     let mut animals = dossier.animals.clone();
     for animal in &mut animals {
         animal.display_label = filter.clean(&animal.display_label);
+        // The pets part gives their years, a stray early photo apart.
+        (animal.first_day, animal.last_day) = (None, None);
     }
     let rendered = publication::reader::render_owner(
         &entities,
@@ -1731,15 +1762,19 @@ fn owner_research(people: &People) -> String {
     if !people.owner_names.is_empty() {
         let _ = write!(text, "; also goes by {}", people.owner_names.join(", "));
     }
-    let guesses = owner
-        .name
-        .as_deref()
-        .map(username_guesses)
-        .unwrap_or_default();
+    let guesses = usernames(owner);
     if !guesses.is_empty() {
         let _ = write!(text, "; usernames to try: {}", guesses.join(", "));
     }
     text
+}
+
+fn usernames(owner: &Person) -> Vec<String> {
+    owner
+        .name
+        .as_deref()
+        .map(username_guesses)
+        .unwrap_or_default()
 }
 
 /// The usernames most often made from a full name: "adaquillfeather",
@@ -2247,6 +2282,93 @@ The owner's own camera: at home or the usual places on 2 days"
             owner_pictured: true,
             point,
         }
+    }
+
+    #[test]
+    fn the_owner_is_researched_from_places_years_and_long_stays() {
+        use places::SpotKind::{Home, Other};
+        let person = |name: &str, owner: bool| Person {
+            id: name.into(),
+            label: name.into(),
+            name: Some(name.into()),
+            owner,
+            researched: !owner,
+            photos: 1,
+            days: 1,
+            years: None,
+            possible_child: false,
+        };
+        // A home, a stay of twelve days and a weekend.
+        let away = |id: &str, area: &str, days: std::ops::Range<usize>| {
+            let mut trip = spot(id, Other, 0, None);
+            trip.away = true;
+            trip.general_area = Some(area.into());
+            trip.photos = days.map(|d| format!("d{d}")).collect();
+            trip
+        };
+        let spots = [
+            spot("S001", Home, 9, None),
+            away("S002", "Leith, Edinburgh, Scotland", 0..12),
+            away("S003", "Alfama, Lisbon, Portugal", 12..14),
+        ];
+        let sources: BTreeMap<String, Asset> = (0..14)
+            .map(|d| {
+                let id = format!("d{d}");
+                let asset = Asset {
+                    id: id.clone(),
+                    kind: "still".into(),
+                    copies: vec![],
+                    metadata: Default::default(),
+                    capture_day: Some(format!("2021-03-{:02}", d + 1)),
+                    capture_utc: None,
+                    date_conflict: false,
+                    gps: None,
+                    gps_conflict: false,
+                    origin: "camera".into(),
+                };
+                (id, asset)
+            })
+            .collect();
+        let typed = BTreeSet::new();
+        let dates = Dates {
+            sources: &sources,
+            typed: &typed,
+        };
+        let whose = Whose {
+            automatic: BTreeSet::new(),
+            others: BTreeSet::new(),
+            partner: BTreeSet::new(),
+            owner: BTreeSet::new(),
+        };
+        let located = Located::new(&spots);
+        let ask = |owner: &Person| {
+            life::owner_request(
+                OWNER_PROMPT,
+                owner,
+                &["Ada Q".into()],
+                &usernames(owner),
+                dates,
+                &spots,
+                &located,
+                &whose,
+                &[],
+                &[],
+            )
+        };
+        let (id, name, input) = ask(&person("Ada Quillfeather", true)).unwrap();
+        assert_eq!((id.as_str(), name.as_str()), ("R00", "Ada Quillfeather"));
+        for line in [
+            "- Also goes by: Ada Q\n",
+            "to try: adaquillfeather, ",
+            "- A home around Porto in Portugal, 2019–2023\n",
+            "- A long stay in Edinburgh, Scotland in 2021: photos on 12 days\n",
+            "Never search a list of employers",
+        ] {
+            assert!(input.contains(line), "{line:?} in {input}");
+        }
+        assert!(!input.contains("Lisbon") && !input.contains("S00") && !input.contains("{{"));
+        // One word is not enough to search for.
+        assert!(ask(&person("Ada", true)).is_none());
     }
 
     #[test]

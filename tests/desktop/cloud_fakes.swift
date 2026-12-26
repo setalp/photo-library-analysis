@@ -161,11 +161,22 @@ final class FakeCloudEngine: EngineCalling, @unchecked Sendable {
         return Data(#"{"version":"cloud-pack-v1","characters":900}"#.utf8)
     }
 
+    /// The owner's own request, which comes first.
+    static let owner: [String: Any] = [
+        "id": "R00", "name": "Ada Quillfeather", "owner": true,
+        "input": "Research R00: Ada Quillfeather, 2019-2024",
+    ]
+
     /// Two people to research, for the checks that ask for them.
     static let people: [[String: Any]] = [
         ["id": "R01", "name": "Rina Ferreira", "input": "Research R01: Rina Ferreira, 2019-2024"],
         ["id": "R02", "name": "Samuel Okafor", "input": "Research R02: Samuel Okafor, 2021"],
     ]
+
+    /// The same two, each with a second look for once a page about them is found.
+    static let peopleTwice = people.map { person in
+        person.merging(["more": "Research \(person["id"]!) again: jobs"]) { $1 }
+    }
 
     /// One Google Maps request per home and workplace.
     static let buildings: [[String: Any]] = [
@@ -202,6 +213,8 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
     var holdResearch = false
     /// Spots whose Google Maps request fails.
     var failSpots = Set<String>()
+    /// Research requests that find no page about the person.
+    var noPageSpots: Set<String> = []
     /// Spots whose start request is lost on the way, so no job number comes back.
     var loseSpots = Set<String>()
     var deletedJobs: Set<String> { lock.withLock { deleted } }
@@ -262,15 +275,25 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
         let input = body["input"] as? String ?? ""
         switch kind(body) {
         case "building": return String(input.prefix { $0 != " " })
-        case "research": return String(input.dropFirst(9).prefix(3))
+        case "research":
+            let again = lastTurn(body)
+            let asked = again.isEmpty ? input : again
+            return asked.dropFirst(9).prefix(3) + (asked.contains(" again: ") ? "-more" : "")
         default: return ""
         }
+    }
+
+    /// The last turn of a request that continues a conversation, else "".
+    static func lastTurn(_ body: [String: Any]) -> String {
+        let last = (body["input"] as? [[String: Any]])?.last?["content"] as? [[String: Any]]
+        return last?.first?["text"] as? String ?? ""
     }
 
     static func kind(_ body: [String: Any]) -> String {
         let tools = (body["tools"] as? [[String: Any]] ?? []).compactMap { $0["type"] as? String }
         if tools.contains("google_maps") { return "building" }
         if (body["input"] as? String)?.hasPrefix("Research ") == true { return "research" }
+        if lastTurn(body).hasPrefix("Research ") { return "research" }
         if body["tools"] != nil { return "dossier" }
         let input = body["input"] as? String ?? ""
         return input.contains("ALREADY WRITTEN") ? "replacements" : "statements"
@@ -330,6 +353,9 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
             case "research":
                 let person = spots[id] ?? ""
                 if failSpots.contains(person) { return (Self.reply(id, "failed", ""), 200) }
+                if noPageSpots.contains(person) {
+                    return (Self.reply(id, "completed", "- Match: no page fits.", web: true), 200)
+                }
                 return (
                     Self.reply(id, "completed", "\(person) | studied at Escola Lumen", web: true),
                     200

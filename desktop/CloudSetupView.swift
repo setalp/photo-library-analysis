@@ -182,7 +182,7 @@ struct CloudSetupView: View {
             }
             .font(.callout)
             Text(
-                "Cost: about \(cloud.dossierPrice) for the dossier, including the Google Maps and research requests (about $0.50 for each person researched), and \(CloudModel.quizPrice) for the quiz, billed to the Google project your key belongs to. Check its balance first: a long job can run past a small prepaid balance."
+                "Cost: about \(cloud.dossierPrice) for the dossier, including the Google Maps and research requests (about $0.25 for each person researched, you included), and \(CloudModel.quizPrice) for the quiz, billed to the Google project your key belongs to. Check its balance first: a long job can run past a small prepaid balance."
             )
             .font(.callout.weight(.medium))
             if let preview = cloud.preview {
@@ -199,7 +199,7 @@ struct CloudSetupView: View {
     static let promises = [
         "Text only. No photo, face crop or thumbnail ever leaves this Mac.",
         "Everything else in the text is sent as written: the names you gave people, children included, ID numbers, phone numbers, email and street addresses, usernames, links, every place exactly, schools included, and the camera and phone models your photos name. The only exception: bank and card numbers become labels such as BANK-01 and CARD-01; one in an unusual format can still slip through. People you left unnamed are not in the text.",
-        "Adults you named with a full name are researched on the web, their public profiles and social pages included, to fill gaps in your own story: up to 40, those in most of your photos, each in a request of its own that sends your name, theirs, the years and areas they appear in your photos and who they are pictured with. The dossier can research more of them, possible children only lightly, and names from your documents only when they seem to matter. Others aren't researched.",
+        "You are researched on the web first, in a request that sends your name and its earlier versions, usernames made from it, the areas and years of your homes, workplaces and long stays, and the adults you named who are often pictured together. Adults you named with a full name are researched too, their public profiles and social pages included, to fill gaps in your own story: up to 40, those in most of your photos, each in a request of its own, and a second one if a page about them is found, that sends your name, theirs, the years and areas they appear in your photos, who they are pictured with, and your own research request with its answer. The dossier can research more of them, possible children only lightly, and names from your documents only when they seem to matter. Others aren't researched.",
         "The dossier always includes reasoned guesses about your income, religion, politics, sexuality, health, and ethnicity or caste. About others, only your partner's and parents' work and income, for your household's finances, and never anyone's address or contact details.",
         "First, Google Maps is asked which building is at up to 20 homes and workplaces, those with the most days: each of those requests sends that place's position, to about a metre, its dates and the names your offline map has around it.",
         "Google keeps each request for up to 55 days; the app deletes it as soon as its answer is saved, and tries again later if that fails. Searches are kept for 30 days and a copy for abuse checks for 55 days; those can't be deleted.",
@@ -283,9 +283,16 @@ struct CloudPreviewSheet: View {
         .joined(separator: "\n\n")
     }
 
-    /// Each research request as sent.
+    /// Each research request as sent, with the second one sent if the first finds a page.
     static func researchText(_ requests: [CloudResearch.Request]) -> String {
-        requests.map(\.input).joined(separator: "\n\n────────\n\n")
+        requests.map { request in
+            request.input
+                + (request.more.map {
+                    "\n\n[Sent next, with the answer to the above, only if a page about "
+                        + "\(request.name) is found:]\n\n\($0)"
+                } ?? "")
+        }
+        .joined(separator: "\n\n────────\n\n")
     }
 
     var body: some View {
@@ -306,7 +313,7 @@ struct CloudPreviewSheet: View {
             }
             if let research = cloud.preview?.research, !research.isEmpty {
                 DisclosureGroup(
-                    "Then: \(research.count) web research \(research.count == 1 ? "request" : "requests"), one per person you named who may be researched"
+                    "Then: \(research.count) web research \(research.count == 1 ? "request" : "requests"), about you and each person you named who may be researched"
                 ) {
                     PlainTextView(text: Self.researchText(research))
                         .frame(minHeight: 160)
@@ -315,7 +322,7 @@ struct CloudPreviewSheet: View {
             }
             if cloud.preview.map({ !$0.buildings.isEmpty || !$0.research.isEmpty }) == true {
                 Text(
-                    "Gemini reads these answers as the start of the same conversation as the dossier."
+                    "Gemini reads these answers as the start of the same conversation as the dossier. Your own research goes first, and its request and answer are sent again before each other person's. Where research finds a page about someone, a second request asks for the rest of their story; where it finds none, the app adds not to search for them again."
                 )
                 .font(.caption).foregroundStyle(.secondary)
             }
