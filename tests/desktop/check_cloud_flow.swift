@@ -11,8 +11,13 @@ import Foundation
         try await spareStatements()
         try await noStatementsAskAgain()
         try await quitWhileWriting()
+        try await quitWhileWritingTheQuiz()
+        try await stoppingTheQuizKeepsTheDossier()
+        try await theQuizFollowsOnceTheRunIsShown()
         try await laterStepsWaitForTheKey()
         try await theOwnersYesWaitsForTheKey()
+        try await theKeyIsAskedForOnlyWhenNeeded()
+        try await aQuizNeverSentIsStillWanted()
         try await theKeyIsNeverSaved()
         try await failedDossierPaysAgainOnlyWithYes()
         try await failedResearchWaitsForYes()
@@ -102,8 +107,17 @@ import Foundation
         precondition(model.previewCurrent)
         precondition(model.preview?.text == Fixture.send)
         let shown = model.preview!.text
+        world.google.holdStatements = true
         model.createDossier()
         precondition(model.stage == .running(.dossier))
+        await until("the statements job") {
+            world.jobs.current(run: world.run, kind: .statements)?.state == .running
+        }
+        // The same click writes the quiz: the owner still sees one job going on, which, unlike
+        // the dossier, can be stopped.
+        precondition(model.stage == .running(.statements) && model.stoppable)
+        precondition(!model.createAgain() && !model.deleteDossier(), "Not while it is written")
+        world.google.holdStatements = false
         await settle(model)
 
         // Exactly the bytes shown were sent, with search, to the chosen model.
@@ -125,7 +139,7 @@ import Foundation
             world.google.requests.contains { $0.method == "DELETE" }, "Google's copy deleted")
 
         // The dossier and its notes.
-        precondition(model.stage == .dossier, "\(model.stage)")
+        precondition(model.stage == .quiz(answered: 0, of: 100), "\(model.stage)")
         let dossier = model.dossier!
         precondition(dossier.text == Fixture.dossier)
         precondition(dossier.sources.map(\.url) == ["https://example.org/lisbon"], "Only web links")
@@ -144,15 +158,6 @@ import Foundation
         precondition(world.google.started("dossier").count == 1 && model.preview != nil)
 
         // Statements: no search, the dossier as it came back, one request for replacements.
-        // The quiz, unlike the dossier, can be stopped while Google writes it.
-        world.google.hold = true
-        model.writeStatements()
-        await until("the statements job") {
-            world.jobs.current(run: world.run, kind: .statements)?.state == .running
-        }
-        precondition(model.stoppable, "Stop is offered for the quiz")
-        world.google.hold = false
-        await settle(model)
         let asked = world.google.started("statements")
         precondition(asked.count == 1 && asked[0].body["tools"] == nil, "No search for the quiz")
         let input = asked[0].body["input"] as! String
@@ -203,7 +208,8 @@ import Foundation
         await next.build()
         next.createDossier()
         await settle(next)
-        precondition(world.google.started("dossier").count == 2 && next.stage == .dossier)
+        precondition(world.google.started("dossier").count == 2)
+        precondition(next.stage == .quiz(answered: 0, of: 100), "\(next.stage)")
         // Delete removes everything, with what earlier versions kept.
         try Data("{}".utf8).write(to: folder.appendingPathComponent("setup.json"))
         await next.build()
@@ -221,8 +227,6 @@ import Foundation
         let model = try await ready(world)
         model.createDossier()
         await settle(model)
-        model.writeStatements()
-        await settle(model)
         precondition(world.google.started("replacements").isEmpty, "No second request")
         let quiz = model.quiz!
         precondition(quiz.statements.count == 100 && quiz.dropped == 0)
@@ -230,15 +234,14 @@ import Foundation
             quiz.statements.last?.text.contains("statement102") == true, "First 100 that pass")
     }
 
-    /// Both replies empty: no quiz of nothing is kept, and Continue asks Gemini afresh.
+    /// Both replies empty: no quiz of nothing is kept, and Write the quiz asks Gemini
+    /// afresh, only when the owner says so.
     @MainActor static func noStatementsAskAgain() async throws {
         let world = FlowWorld()
         defer { world.remove() }
         world.google.emptyStatements = true
         let model = try await ready(world)
         model.createDossier()
-        await settle(model)
-        model.writeStatements()
         await settle(model)
         precondition(model.quiz == nil && model.stage == .dossier, "\(model.stage)")
         precondition(model.notice?.contains("no statements") == true, "\(model.notice ?? "")")
@@ -273,7 +276,7 @@ import Foundation
         let relaunched = world.model()
         world.google.hold = false
         try await enterKeyAgain(relaunched, world)
-        precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
+        precondition(relaunched.stage == .quiz(answered: 0, of: 100), "\(relaunched.stage)")
         precondition(world.google.started("dossier").count == 1, "Not paid for twice")
         precondition(
             world.jobs.all().filter { $0.kind == .dossier && !$0.replaced }.count == 1,
@@ -308,7 +311,7 @@ import Foundation
         model.payAgain = nil
         model.answerPayAgain(question, true)
         await settle(model)
-        precondition(world.google.started("dossier").count == 2 && model.stage == .dossier)
+        precondition(world.google.started("dossier").count == 2 && model.stage == .quiz(answered: 0, of: 100))
         // The answers saved on the first try are reused: Google Maps is not asked again.
         precondition(world.google.started("building").count == 2)
         precondition(turns(world.google.started("dossier")[1]).count == 5)
@@ -343,7 +346,7 @@ import Foundation
         model.answerPayAgain(question, true)
         await settle(model)
         // R01's saved answer is reused; only R02, which failed, is asked again.
-        precondition(world.google.started("research").count == 3 && model.stage == .dossier)
+        precondition(world.google.started("research").count == 3 && model.stage == .quiz(answered: 0, of: 100))
         precondition(turns(world.google.started("dossier")[1]).count == 9)
     }
 
@@ -365,15 +368,17 @@ import Foundation
         await settle(model)
     }
 
-    /// Continue to the quiz after a relaunch asks for the key, then goes on by itself. A wrong
+    /// Write the quiz after a relaunch asks for the key, then goes on by itself. A wrong
     /// key leaves it waiting.
     @MainActor static func laterStepsWaitForTheKey() async throws {
         let world = FlowWorld()
         defer { world.remove() }
-        world.google.firstCount = 110
+        world.google.emptyStatements = true
         let first = try await ready(world)
         first.createDossier()
         await settle(first)
+        world.google.emptyStatements = false
+        world.google.firstCount = 110
         let model = world.model()
         model.prepare(run: world.run, offered: true)
         precondition(model.stage == .dossier && model.keyReason == nil)
@@ -381,10 +386,85 @@ import Foundation
         precondition(!model.running && model.keyReason?.contains("go on with your quiz") == true)
         let wrong = await model.useKey("wrong-key-0123456789abcdef")
         precondition(!wrong && model.keyReason != nil && model.activity == nil)
-        precondition(world.google.started("statements").isEmpty)
+        precondition(world.google.started("statements").count == 1, "Only the first try")
         await model.useKey(Fixture.key)
         await settle(model)
-        precondition(model.quiz != nil && world.google.started("statements").count == 1)
+        precondition(model.quiz != nil && world.google.started("statements").count == 2)
+    }
+
+    /// Stop ends only the quiz: the dossier is kept, and nothing is sent again unasked, by this
+    /// launch or a later one.
+    @MainActor static func stoppingTheQuizKeepsTheDossier() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.google.holdStatements = true
+        let model = try await ready(world)
+        model.createDossier()
+        await until("the statements job") {
+            world.jobs.current(run: world.run, kind: .statements)?.state == .running
+        }
+        model.stop()
+        await settle(model)
+        precondition(model.stage == .dossier && model.dossier != nil && model.quiz == nil)
+        model.prepare(run: world.run, offered: true)
+        let later = world.model()
+        later.prepare(run: world.run, offered: true)
+        precondition(later.stage == .dossier && later.keyReason == nil)
+        await later.useKey(Fixture.key)
+        await settle(later)
+        precondition(!model.running && later.stage == .dossier)
+        precondition(world.google.started("statements").count == 1)
+    }
+
+    /// Quitting while the quiz is written: the next launch picks up the same request.
+    @MainActor static func quitWhileWritingTheQuiz() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.google.holdStatements = true
+        let model = try await ready(world)
+        model.createDossier()
+        await until("the statements job") {
+            world.jobs.current(run: world.run, kind: .statements)?.state == .running
+        }
+        await model.detach()
+        world.google.holdStatements = false
+        let later = world.model()
+        later.prepare(run: world.run, offered: true)
+        precondition(later.keyReason?.contains("pick up your quiz") == true)
+        await later.useKey(Fixture.key)
+        await settle(later)
+        precondition(later.stage == .quiz(answered: 0, of: 100))
+        precondition(world.google.started("statements").count == 1, "Not paid for twice")
+    }
+
+    /// Another run is on screen when the dossier comes back: its quiz is written, without
+    /// another click, once the run is shown again, even by a later launch.
+    @MainActor static func theQuizFollowsOnceTheRunIsShown() async throws {
+        for relaunch in [false, true] {
+            let world = FlowWorld()
+            defer { world.remove() }
+            world.google.hold = true
+            var model = try await ready(world)
+            model.createDossier()
+            await until("the dossier job") { dossierRunning(world) }
+            model.prepare(run: try world.otherRun(), offered: true)
+            world.google.hold = false
+            await until("the dossier") { !model.busyElsewhere }
+            precondition(world.google.started("statements").isEmpty)
+            if relaunch {
+                await model.detach()
+                model = world.model()
+            }
+            model.prepare(run: world.run, offered: true)
+            if relaunch {
+                precondition(model.keyReason?.contains("go on with your quiz") == true)
+                await model.useKey(Fixture.key)
+            }
+            await settle(model)
+            precondition(model.stage == .quiz(answered: 0, of: 100), "\(model.stage)")
+            precondition(world.google.started("dossier").count == 1)
+            precondition(world.google.started("statements").count == 1)
+        }
     }
 
     /// The owner's yes to paying again, given after the key was forgotten, is kept until a key
@@ -403,7 +483,68 @@ import Foundation
         precondition(world.google.started("dossier").count == 1)
         await model.useKey(Fixture.key)
         await settle(model)
-        precondition(model.stage == .dossier && world.google.started("dossier").count == 2)
+        precondition(model.stage == .quiz(answered: 0, of: 100) && world.google.started("dossier").count == 2)
+    }
+
+    /// A finished dossier opened later needs no key, but there is a field for one after Use
+    /// another key, and while Google stores a copy only a key can delete.
+    @MainActor static func theKeyIsAskedForOnlyWhenNeeded() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        let model = try await ready(world)
+        model.createDossier()
+        await settle(model)
+        await until("the last delete") { world.jobs.all().allSatisfy(\.deletedAtGoogle) }
+        model.forgetKey()
+        precondition(!model.hasKey && model.asksForKey, "Another key can be entered")
+        await model.useKey(Fixture.key)
+        precondition(model.hasKey && model.quiz != nil)
+
+        let later = world.model()
+        later.prepare(run: world.run, offered: true)
+        precondition(!later.asksForKey && later.leftAtGoogle == 0, "Nothing needs a key")
+        let job = world.jobs.current(run: world.run, kind: .dossier)!
+        try world.jobs.update(job.ref) {
+            $0.deletedAtGoogle = false
+            $0.started = later.today()
+        }
+        later.prepare(run: world.run, offered: true)
+        precondition(later.asksForKey && later.leftAtGoogle == 1)
+        await later.useKey(Fixture.key)
+        await until("the delete") { world.jobs.all().allSatisfy(\.deletedAtGoogle) }
+        precondition(later.leftAtGoogle == 0)
+    }
+
+    /// The quiz could not be sent when the dossier came back: it still is, once, when it can
+    /// be. A dossier from before one click made both never sends one unasked.
+    @MainActor static func aQuizNeverSentIsStillWanted() async throws {
+        for wanted in [true, false] {
+            let world = FlowWorld()
+            defer { world.remove() }
+            let model = try await ready(world)
+            model.createDossier()
+            await settle(model)
+            // As if the app had quit after the dossier, before the quiz was recorded.
+            let cloud = world.run.appendingPathComponent("cloud")
+            for name in ["quiz.json", "statements.reply.json", "replacements.reply.json"] {
+                try FileManager.default.removeItem(at: cloud.appendingPathComponent(name))
+            }
+            try world.jobs.change { list in
+                list.removeAll { [.statements, .replacements].contains($0.kind) }
+            }
+            if !wanted {
+                try FileManager.default.removeItem(
+                    at: cloud.appendingPathComponent("sent/quiz.wanted"))
+            }
+            let before = world.google.started("statements").count
+            let later = world.model()
+            later.prepare(run: world.run, offered: true)
+            await later.useKey(Fixture.key)
+            await settle(later)
+            precondition(
+                world.google.started("statements").count == before + (wanted ? 1 : 0))
+            precondition((later.quiz != nil) == wanted)
+        }
     }
 
     /// No file the app writes holds the key.
@@ -413,8 +554,6 @@ import Foundation
         world.google.firstCount = 110
         let model = try await ready(world)
         model.createDossier()
-        await settle(model)
-        model.writeStatements()
         await settle(model)
         precondition(model.quiz != nil)
         let files = FileManager.default.enumerator(at: world.root, includingPropertiesForKeys: nil)!
@@ -710,7 +849,7 @@ import Foundation
         world.google.holdResearch = false
         let relaunched = world.model()
         try await enterKeyAgain(relaunched, world)
-        precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
+        precondition(relaunched.stage == .quiz(answered: 0, of: 100), "\(relaunched.stage)")
         precondition(world.google.started("research").count == 2, "Nobody is asked about twice")
         precondition(turns(world.google.started("dossier")[0]).count == 9, "Every answer")
     }
@@ -726,7 +865,7 @@ import Foundation
         precondition(asked.count == 2)
         let history = turns(world.google.started("dossier")[0])
         precondition(history.count == 3 && history[1].text.hasPrefix("S004"), "Only S004's answer")
-        precondition(model.stage == .dossier && model.dossier!.buildings.map(\.spot) == ["S004"])
+        precondition(model.stage == .quiz(answered: 0, of: 100) && model.dossier!.buildings.map(\.spot) == ["S004"])
         precondition(world.google.deletedJobs.contains("job1"), "The failed one is deleted")
     }
 
@@ -748,7 +887,7 @@ import Foundation
         world.google.holdBuildings = false
         let relaunched = world.model()
         try await enterKeyAgain(relaunched, world)
-        precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
+        precondition(relaunched.stage == .quiz(answered: 0, of: 100), "\(relaunched.stage)")
         precondition(world.google.started("building").count == 2, "S001 is not asked twice")
         precondition(turns(world.google.started("dossier")[0]).count == 5, "Both answers")
     }
@@ -766,7 +905,7 @@ import Foundation
         world.google.holdBuildings = false
         await settle(model)
         precondition(!world.google.requests.contains { $0.path.hasSuffix("/cancel") })
-        precondition(world.google.started("dossier").count == 1 && model.stage == .dossier)
+        precondition(world.google.started("dossier").count == 1 && model.stage == .quiz(answered: 0, of: 100))
     }
 
     /// A research request whose start was lost is left out, and later showings of the run
@@ -796,7 +935,7 @@ import Foundation
             await settle(relaunched)
             precondition(world.google.started("dossier").count == 1, "Nothing sent unasked")
             precondition(world.google.started("research").count == 1)
-            precondition(relaunched.stage == (dossierFails ? .ready : .dossier))
+            precondition(relaunched.stage == (dossierFails ? .ready : .quiz(answered: 0, of: 100)))
         }
     }
 
@@ -825,7 +964,7 @@ import Foundation
         let relaunched = world.model()
         try await enterKeyAgain(relaunched, world)
         precondition(relaunched.payAgain == nil, "The owner's yes is kept")
-        precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
+        precondition(relaunched.stage == .quiz(answered: 0, of: 100), "\(relaunched.stage)")
         precondition(world.google.started("dossier").count == 2)
         // S001 failed and is asked again once; S004's saved answer is reused.
         precondition(world.google.started("building").count == 3, "Nothing asked twice")
@@ -855,7 +994,7 @@ import Foundation
             "The other copy's jobs are not deleted")
         world.google.holdBuildings = false
         await settle(first)
-        precondition(first.stage == .dossier && first.dossier!.buildings.count == 2)
+        precondition(first.stage == .quiz(answered: 0, of: 100) && first.dossier!.buildings.count == 2)
         precondition(world.google.started("building").count == 2)
     }
 
@@ -887,18 +1026,15 @@ import Foundation
         let world = FlowWorld()
         defer { world.remove() }
         let model = try await ready(world)
-        model.createDossier()
-        await settle(model)
-        precondition(model.stage == .dossier)
         world.google.firstCount = 110
-        world.google.hold = true
-        model.writeStatements()
+        world.google.holdStatements = true
+        model.createDossier()
         await until("the statements job") {
             world.jobs.current(run: world.run, kind: .statements)?.state == .running
         }
         let other = try world.otherRun()
         model.prepare(run: other, offered: true)
-        world.google.hold = false
+        world.google.holdStatements = false
         await until("the statements") { !model.busyElsewhere }
         let quiz = { (run: URL) in run.appendingPathComponent("cloud/quiz.json").path }
         precondition(!FileManager.default.fileExists(atPath: quiz(other)), "Not in the other")

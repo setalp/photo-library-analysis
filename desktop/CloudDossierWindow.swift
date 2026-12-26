@@ -50,7 +50,7 @@ struct CloudDossierWindow: View {
             }
         } message: {
             Text(
-                "This deletes this dossier and the quiz, your answers included, from this Mac now. Sending again costs about \(cloud.dossier?.cost.map { String(format: "$%.0f", $0) } ?? CloudModel.dossierPriceRange) again."
+                "This deletes this dossier and the quiz, your answers included, from this Mac now. Creating both again costs about \(cloud.dossier?.cost.map { String(format: "$%.0f", $0) } ?? CloudModel.dossierPriceRange) for the dossier and \(CloudModel.quizPrice) for the quiz."
             )
         }
         .confirmationDialog(
@@ -106,9 +106,9 @@ struct CloudDossierWindow: View {
             .foregroundStyle(.secondary)
             // Gone once the job has ended at Google and only its result is being saved.
             if cloud.stoppable {
-                Button("Stop", role: .destructive) { cloud.stop() }
+                Button("Stop the quiz", role: .destructive) { cloud.stop() }
                     .help(
-                        "Cancels the job at Google and deletes its copy. Sending again costs again."
+                        "Cancels the quiz at Google and deletes its copy. Your dossier is kept. Writing the quiz later costs again."
                     )
             }
         }
@@ -151,11 +151,14 @@ struct CloudDossierWindow: View {
                     Button("Back to the dossier") { page = .dossier }
                 }
                 if page != .quiz, let quiz = cloud.quiz, !quiz.complete {
-                    Button("Continue the quiz") { page = .quiz }.buttonStyle(.borderedProminent)
+                    Button(quiz.answered == 0 ? "Start the quiz" : "Continue the quiz") {
+                        page = .quiz
+                    }
+                    .buttonStyle(.borderedProminent)
                 } else if page != .score, cloud.quiz?.complete == true {
                     Button("See my score") { page = .score }.buttonStyle(.borderedProminent)
                 } else if cloud.quiz == nil {
-                    Button("Continue to the quiz") {
+                    Button("Write the quiz") {
                         cloud.writeStatements()
                         page = .quiz
                     }
@@ -172,7 +175,11 @@ struct CloudDossierWindow: View {
     }
 
     private func choosePage() {
-        guard let quiz = cloud.quiz else { return }
+        // The dossier first; the quiz once it is begun.
+        guard let quiz = cloud.quiz, quiz.answered > 0 else {
+            page = .dossier
+            return
+        }
         page = quiz.complete ? .score : .quiz
     }
 }

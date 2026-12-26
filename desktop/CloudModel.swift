@@ -244,7 +244,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         var progressText: String {
             let writing = { (kind: CloudJob.Kind) in
                 kind == .dossier
-                    ? "Gemini is researching and writing your dossier" : "Writing your statements"
+                    ? "Gemini is researching and writing your dossier"
+                    : "Your dossier is done. Gemini is writing your quiz"
             }
             switch self {
             case .naming(let done, let of):
@@ -321,6 +322,16 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             ? "Enter your Gemini key to pick up \(what), already sent to Google."
             : "Enter your Gemini key to go on with \(what)."
     }
+    /// The owner let go of the key to enter another.
+    @Published private var keyForgotten = false
+    /// Ended requests whose copies Google still stores, counted while there is no key to
+    /// delete them with.
+    @Published private(set) var leftAtGoogle = 0
+    /// Whether the finish card shows the key or its field: not for a finished dossier opened
+    /// later, which needs no key, unless something waits for one.
+    var asksForKey: Bool {
+        dossier == nil || hasKey || keyForgotten || keyReason != nil || leftAtGoogle > 0
+    }
     @Published private(set) var activity: Activity?
     @Published var notice: String?
     @Published var payAgain: PayAgain?
@@ -395,7 +406,15 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     /// Google Maps requests, the owner and 40 people.
     nonisolated static let dossierPriceRange =
         "$\(dossierCost(buildings: 0, research: 0).low)–\(dossierCost(buildings: 20, research: 41).high)"
-    nonisolated static let quizPrice = "$1–4"
+    nonisolated static let quizCost = (low: 1, high: 4)
+    nonisolated static let quizPrice = "$\(quizCost.low)–\(quizCost.high)"
+    /// What the one click costs: the dossier and the quiz written after it.
+    var totalPrice: String {
+        let dossier = Self.dossierCost(
+            buildings: preview?.buildings.count ?? 0, research: preview?.research.count ?? 0)
+        let most = preview == nil ? Self.dossierCost(buildings: 20, research: 41) : dossier
+        return "$\(dossier.low + Self.quizCost.low)–\(most.high + Self.quizCost.high)"
+    }
     /// The price for this run's text once it is made, else the range.
     var dossierPrice: String {
         preview.map {
@@ -435,6 +454,13 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         guard self.offered else { return }
         // First, so nothing below keeps a failed delete from being tried again.
         cleanUpLater()
+        leftAtGoogle =
+            hasKey
+            ? 0
+            : jobs.all().filter {
+                $0.id != nil && !$0.deletedAtGoogle && $0.state != .running
+                    && today().timeIntervalSince($0.started) < 55 * 86_400
+            }.count
         legend = try? decode(CloudLegend.self, sentFile("legend.json"))
         loadDossier()
         quiz = try? JSONDecoder().decode(CloudQuiz.self, from: Data(contentsOf: file("quiz.json")))
@@ -482,6 +508,16 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         if dossier != nil && quiz == nil, jobs.current(run: run, kind: .statements)?.state == .done
         {
             settleStatements()
+        } else if dossier != nil && quiz == nil, let lastDossier,
+            FileManager.default.fileExists(atPath: quizWanted.path),
+            // In the list's order, oldest first: saved times are too coarse to compare.
+            !jobs.all().drop(while: { $0.ref != lastDossier.ref }).contains(where: {
+                $0.run == run.path && $0.kind == .statements
+            })
+        {
+            // The dossier is back and its quiz was never sent. Once it was, whatever became of
+            // it, another try is the owner's to ask for.
+            start(.statements, mayPayAgain: false)
         }
     }
 
@@ -495,6 +531,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             let checked = try GeminiKey.check(typed)
             try await gemini.checkKey(checked)
             key = checked
+            keyForgotten = false
+            leftAtGoogle = 0
         } catch {
             activity = nil
             notice = error.localizedDescription
@@ -520,6 +558,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     func forgetKey() {
         guard let old = key else { return }
         key = nil
+        keyForgotten = true
         let hash = CloudJob.keyHash(old)
         let left = jobs.all().filter { $0.keyHash == hash && $0.id != nil && !$0.deletedAtGoogle }
         guard !left.isEmpty else { return }
@@ -597,7 +636,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     // MARK: Sending
 
-    /// Sends exactly the text made for the preview. The preview's files become the run's
+    /// Sends exactly the text made for the preview; once the dossier is back, the quiz is
+    /// written without another click (`quizWanted`). The preview's files become the run's
     /// record of what was sent, so never while a dossier exists or its job runs or is done.
     func createDossier() {
         guard let run, offered, let preview, previewCurrent, hasKey, task == nil,
@@ -621,6 +661,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             try? FileManager.default.removeItem(at: sent)
             try FileManager.default.moveItem(
                 at: folder.appendingPathComponent("preview", isDirectory: true), to: sent)
+            try writePrivately(Data(), to: quizWanted)
             legend = preview.legend
             self.preview = nil
         } catch {
@@ -631,7 +672,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         start(.dossier, mayPayAgain: false)
     }
 
-    /// The owner's Continue to the quiz.
+    /// The owner's Write the quiz, for a dossier whose quiz failed, was stopped, or was never
+    /// asked for.
     func writeStatements() {
         guard dossier != nil, quiz == nil, task == nil else { return }
         forgetRefused(.statements)
@@ -779,7 +821,9 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         ended(run, key: key)
         guard run == self.run else { return }
         switch kind {
-        case .dossier: checkDossier(outcome.interaction)
+        case .dossier:
+            checkDossier(outcome.interaction)
+            resume()
         case .statements, .replacements: settleStatements()
         case .building, .research: break
         }
@@ -1293,7 +1337,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     /// Drops what breaks the rules; asks once for replacements (unless `mayAsk` is false,
     /// as after they failed); then the quiz, scored out of what is left. A reply that can't
     /// be read counts as no statements. With none left at all, no quiz is kept: both
-    /// replies give way, so Continue to the quiz asks Gemini afresh. For the run on screen,
+    /// replies give way, so Write the quiz asks Gemini afresh. For the run on screen,
     /// at once: nothing is awaited, so the owner can't open another run halfway.
     private func settleStatements(mayAsk: Bool = true) {
         guard let run, quiz == nil else { return }
@@ -1314,8 +1358,8 @@ struct CloudQuiz: Codable, Equatable, Sendable {
                     try? FileManager.default.removeItem(at: replyFile(kind))
                 }
                 notice =
-                    "Gemini wrote no statements that could be used. Continue to the quiz to ask "
-                    + "again, about \(Self.quizPrice)."
+                    "Gemini wrote no statements that could be used. Write the quiz asks again, "
+                    + "for about \(Self.quizPrice)."
                 return
             }
             kept = Array(kept.prefix(CloudChecks.wanted))
@@ -1457,6 +1501,9 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         (run ?? URL(fileURLWithPath: "/nonexistent")).appendingPathComponent("cloud/\(name)")
     }
     private func sentFile(_ name: String) -> URL { file("sent/\(name)") }
+    /// Left by the click that creates the dossier, which paid for its quiz too. A dossier from
+    /// before there was one click for both has none, so opening it never sends a quiz unasked.
+    private var quizWanted: URL { sentFile("quiz.wanted") }
     private func replyFile(_ kind: CloudJob.Kind) -> URL {
         file(CloudJobRunner.replyName(kind))
     }

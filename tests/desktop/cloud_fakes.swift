@@ -211,6 +211,8 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
     var holdBuildings = false
     /// Research requests stay "in_progress" while this is set.
     var holdResearch = false
+    /// Statements requests stay "in_progress" while this is set.
+    var holdStatements = false
     /// Spots whose Google Maps request fails.
     var failSpots = Set<String>()
     /// Research requests that find no page about the person.
@@ -346,6 +348,7 @@ final class FakeCloudGoogle: GeminiTransport, @unchecked Sendable {
                 switch kinds[id] {
                 case "building": holdBuildings
                 case "research": holdResearch
+                case "statements": hold || holdStatements
                 default: hold
                 }
             if held { return (Self.reply(id, "in_progress", ""), 200) }

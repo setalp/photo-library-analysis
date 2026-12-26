@@ -5,7 +5,7 @@ lists what the optional AI dossier sends, to whom, and what is kept.
 
 When a run finishes with you marked as its owner, the app offers a longer dossier
 written by Google's Gemini, which researches you and the people around you on the
-web and tells your life as a story, followed by a quiz of 100 statements about you. It is off until you add your own Gemini API key, on a
+web and tells your life as a story, with a quiz of 100 statements about you. It is off until you add your own Gemini API key, on a
 Google project with billing enabled; the key is the only thing you enter. It is
 never saved: the app keeps it in memory until you quit, asks for it again next time,
 and sends it only to Google, in a request header. Each dossier
@@ -13,7 +13,9 @@ costs about $3–6, plus about $0.25 for each person researched (up to 40) and l
 than $0.10 for each Google Maps request (up to 20): about $10–20 when 40 people are
 researched. Each quiz costs about $1–4. Both are billed to that project, and the app
 shows the estimate for your library before anything is sent. Nothing is sent until you press **Create my
-dossier**, which shows the cost; **See exactly what will be sent…** shows the text word for
+dossier and quiz**, which shows the cost of both. The quiz is a request of its own, sent
+by itself as soon as the dossier is back: the same text and the dossier. If it fails, or you
+stop it, you keep the dossier, and **Write the quiz** tries again; **See exactly what will be sent…** shows the text word for
 word first. What that text holds:
 
 - **No photos.** No photo, face crop or thumbnail leaves your Mac.
@@ -65,7 +67,8 @@ word first. What that text holds:
   only your partner's and parents' work and income are estimated, for your
   household's finances; never anyone's address or contact details.
 - **What Google keeps.** The app deletes each stored request as soon as its result
-  is saved; one it could not delete then is tried again later. Otherwise Google
+  is saved; one it could not delete then is tried again while the app has
+  your key, or when you next enter the same key. Otherwise Google
   keeps it for up to 55 days.
   Google keeps search requests for 30 days and a copy for abuse checks for 55
   days; these can't be deleted.

@@ -14,11 +14,14 @@ struct CloudFinishCard: View {
             case .hidden:
                 EmptyView()
             case .needsKey:
-                Text(
-                    "Next, Gemini can research and write a longer dossier about you, then quiz you on it. It uses your own Gemini key. No photo leaves this Mac."
-                )
-                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                .frame(maxWidth: 440)
+                // Not when one is already being written and only waits for the key.
+                if cloud.keyReason == nil {
+                    Text(
+                        "Next, Gemini can research and write a longer dossier about you, then quiz you on it. It uses your own Gemini key. No photo leaves this Mac."
+                    )
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+                }
             case .ready:
                 Button("Continue") { openWindow(id: "cloud-setup") }
                     .buttonStyle(.borderedProminent).controlSize(.large)
@@ -35,8 +38,11 @@ struct CloudFinishCard: View {
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .keyboardShortcut(.defaultAction)
                 if case .quiz(let answered, let total) = cloud.stage {
-                    Text("\(answered) of \(total) answered").font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        answered == 0
+                            ? "Your quiz is ready too" : "\(answered) of \(total) answered"
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
                 }
             }
             // Asked in the dossier window, which may be closed when the question comes up.
@@ -45,11 +51,14 @@ struct CloudFinishCard: View {
                     .frame(maxWidth: 440)
                 Button("Show") { openWindow(id: "cloud-dossier") }
             }
-            // Also after a dossier exists, so a key Google refuses can be replaced; a finished
-            // one opened later needs no key until something waits for it.
-            if cloud.stage != .hidden && !cloud.running
-                && (cloud.dossier == nil || cloud.hasKey || cloud.keyReason != nil)
-            {
+            // Also after a dossier exists, so a key Google refuses can be replaced.
+            if cloud.stage != .hidden && !cloud.running && cloud.asksForKey {
+                if cloud.leftAtGoogle > 0 && cloud.keyReason == nil {
+                    Text(
+                        "Google still stores \(cloud.leftAtGoogle) \(cloud.leftAtGoogle == 1 ? "request" : "requests"). Enter the key used for them to delete them."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                }
                 CloudKeyRow(cloud: cloud) {
                     if cloud.stage == .ready { openWindow(id: "cloud-setup") }
                 }
@@ -65,7 +74,7 @@ struct CloudFinishCard: View {
 
     private var openTitle: String {
         switch cloud.stage {
-        case .quiz: "Continue the quiz"
+        case .quiz(let answered, _) where answered > 0: "Continue the quiz"
         case .scored: "See my score"
         default: "Open my dossier"
         }
@@ -184,7 +193,7 @@ struct CloudSetupView: View {
             }
             .font(.callout)
             Text(
-                "Cost: about \(cloud.dossierPrice) for the dossier, including the Google Maps and research requests (about $0.25 for each person researched, you included), and \(CloudModel.quizPrice) for the quiz, billed to the Google project your key belongs to. Check its balance first: a long job can run past a small prepaid balance."
+                "Cost: about \(cloud.totalPrice) in all: \(cloud.dossierPrice) for the dossier, including the Google Maps and research requests (about $0.25 for each person researched, you included), and \(CloudModel.quizPrice) for the quiz, which is written as soon as the dossier is done. Both are billed to the Google project your key belongs to. Check its balance first: a long job can run past a small prepaid balance."
             )
             .font(.callout.weight(.medium))
             if let preview = cloud.preview {
@@ -204,6 +213,7 @@ struct CloudSetupView: View {
         "You are researched on the web first, in a request that sends your name and its earlier versions, usernames made from it, the areas and years of your homes, workplaces and long stays, and the adults you named who are often pictured together. Adults you named with a full name are researched too, their public profiles and social pages included, to fill gaps in your own story: up to 40, those in most of your photos, each in a request of its own, and a second one if a page about them is found, that sends your name, theirs, the years and areas they appear in your photos, who they are pictured with, and your own research request with its answer. The dossier can research more of them, possible children only lightly, and names from your documents only when they seem to matter. Others aren't researched.",
         "The dossier always includes reasoned guesses about your income, religion, politics, sexuality, health, and ethnicity or caste. About others, only your partner's and parents' work and income, for your household's finances, and never anyone's address or contact details.",
         "First, Google Maps is asked which building is at up to 20 homes and workplaces, those with the most days: each of those requests sends that place's position, to about a metre, its dates and the names your offline map has around it.",
+        "Once the dossier is written, it is sent back to Gemini with the same text, to write your quiz.",
         "Google keeps each request for up to 55 days; the app deletes it as soon as its answer is saved. If that fails, it tries again while it has your key, or when you next enter the same key. Searches are kept for 30 days and a copy for abuse checks for 55 days; those can't be deleted.",
         "Google's terms bar using other people's personal data without the consent the law requires. Other people's names are sent, and named people are researched.",
     ]
@@ -227,7 +237,7 @@ struct CloudSetupView: View {
             }
             .controlSize(.large)
             .disabled(cloud.activity != nil)
-            Button("Create my dossier · about \(cloud.dossierPrice)", action: create)
+            Button("Create my dossier and quiz · about \(cloud.totalPrice)", action: create)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
@@ -328,6 +338,10 @@ struct CloudPreviewSheet: View {
                 )
                 .font(.caption).foregroundStyle(.secondary)
             }
+            Text(
+                "Once the dossier is back, the quiz is a request of its own: the evidence below again, the dossier, and instructions to write \(CloudChecks.asked) statements. If too few pass the app's checks, one more request asks for replacements."
+            )
+            .font(.caption).foregroundStyle(.secondary)
             PlainTextView(text: cloud.preview?.text ?? "")
                 .frame(minHeight: 300, idealHeight: 420)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))

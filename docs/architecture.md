@@ -199,7 +199,12 @@ someone else of the same name for them. A request that fails leaves
 that person out; quitting lets each request already sent end as it would leave it
 alone. Once the pack is sent there is no Stop until the dossier is back: Google
 Maps, research and the dossier run to the end, and only a request still running
-at Google is carried on when the run is shown again and the key entered. The quiz can be stopped. The research replies' search links are shown with the
+at Google is carried on when the run is shown again and the key entered. The quiz follows the
+dossier without another click, as a job of its own: the click that creates the dossier
+leaves `sent/quiz.wanted`, and the job list shows whether its quiz was sent, so a quit or a switch to another
+run in between only delays it, and a dossier without that file never sends a quiz unasked.
+The window shows the dossier once the quiz has ended too, however it ended. The quiz can be
+stopped, and only the owner's Write the quiz sends another. The research replies' search links are shown with the
 dossier's, as Google requires. `scripts/evaluation/cloud_scores.py` compares the
 dossiers made on a Mac by numbers only (searches, cost, labels left in, the
 quiz's True shares by type and topic).
