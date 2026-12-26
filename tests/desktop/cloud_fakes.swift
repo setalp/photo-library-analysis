@@ -578,7 +578,6 @@ struct FlowWorld {
     let jobs: CloudJobList
     let engine = FakeCloudEngine()
     let google = FakeCloudGoogle()
-    let keys = MemoryKeyStore()
 
     init() {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -597,7 +596,7 @@ struct FlowWorld {
 
     @MainActor func model() -> CloudModel {
         let model = CloudModel(
-            engine: engine, keys: keys,
+            engine: engine,
             gemini: GeminiClient(
                 base: URL(string: "http://127.0.0.1:9/v1beta")!, transport: google),
             jobs: jobs)
@@ -608,26 +607,6 @@ struct FlowWorld {
     }
 
     func remove() { try? FileManager.default.removeItem(at: root) }
-}
-
-/// The key, kept in memory instead of the Keychain. Counts how often it is read.
-final class MemoryKeyStore: KeyStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var key: String?
-    private var count = 0
-    var loads: Int { lock.withLock { count } }
-
-    func load() throws -> String? {
-        lock.withLock {
-            count += 1
-            return key
-        }
-    }
-    func save(_ key: String) throws {
-        let key = try KeyStoreProblem.check(key)
-        lock.withLock { self.key = key }
-    }
-    func delete() throws { lock.withLock { key = nil } }
 }
 
 func permissions(_ url: URL) -> Int {

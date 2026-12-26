@@ -19,7 +19,7 @@ import SwiftUI
 
         cloud.prepare(run: world.run, offered: true)
         try await render(card(), 860, 300, out, "1-finish-needs-key")
-        _ = await cloud.saveKey(Fixture.key)
+        _ = await cloud.useKey(Fixture.key)
         try await render(card(), 860, 300, out, "2-finish-ready")
 
         await cloud.build()

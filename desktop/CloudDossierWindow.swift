@@ -19,6 +19,11 @@ struct CloudDossierWindow: View {
         VStack(spacing: 0) {
             content
             Divider()
+            // Something waits for the key: a step just asked for, or a job from before a quit.
+            if cloud.keyReason != nil {
+                VStack(spacing: 8) { CloudKeyRow(cloud: cloud) }.padding(.vertical, 12)
+                Divider()
+            }
             bar.padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(minWidth: 760, minHeight: 560)
@@ -57,7 +62,7 @@ struct CloudDossierWindow: View {
             }
         } message: {
             Text(
-                "This removes from this Mac the dossier, the quiz and your answers, and the text that was sent or prepared for sending. A list of the requests sent stays, without their text, so Google's copies can still be deleted: each is deleted once its result is saved, and a delete that failed is tried again later. The local report is not touched."
+                "This removes from this Mac the dossier, the quiz and your answers, and the text that was sent or prepared for sending. A list of the requests sent stays, without their text, so Google's copies can still be deleted: each is deleted once its result is saved, and a delete that failed is tried again while the app has your key, or when you next enter the same key. The local report is not touched."
             )
         }
     }
@@ -96,7 +101,7 @@ struct CloudDossierWindow: View {
                     .foregroundStyle(.orange)
             }
             Text(
-                "You can close this window. The app keeps going, and picks the same job up again if you quit."
+                "You can close this window. The app keeps going. If you quit, it picks the same job up again once you enter your key."
             )
             .foregroundStyle(.secondary)
             // Gone once the job has ended at Google and only its result is being saved.

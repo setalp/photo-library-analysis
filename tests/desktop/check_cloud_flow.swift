@@ -11,6 +11,9 @@ import Foundation
         try await spareStatements()
         try await noStatementsAskAgain()
         try await quitWhileWriting()
+        try await laterStepsWaitForTheKey()
+        try await theOwnersYesWaitsForTheKey()
+        try await theKeyIsNeverSaved()
         try await failedDossierPaysAgainOnlyWithYes()
         try await failedResearchWaitsForYes()
         try await blockedDossier()
@@ -44,7 +47,6 @@ import Foundation
         let model = world.model()
         model.prepare(run: world.run, offered: false)
         precondition(model.stage == .hidden, "No owner or another version: nothing offered")
-        precondition(world.keys.loads == 0, "The Keychain is not read for a run not offered")
         await model.build()
         precondition(world.engine.calls.isEmpty && model.preview == nil, "Nothing read")
         model.prepare(run: nil, offered: true)
@@ -67,17 +69,16 @@ import Foundation
         model.prepare(run: world.run, offered: true)
 
         // The key: a pasting mistake, a wrong key, then the right one.
-        let malformed = await model.saveKey("not a key")
+        let malformed = await model.useKey("not a key")
         precondition(!malformed)
         precondition(world.google.requests.isEmpty, "A malformed key is never sent")
-        let wrong = await model.saveKey("wrong-key-0123456789abcdef")
+        let wrong = await model.useKey("wrong-key-0123456789abcdef")
         precondition(!wrong)
         precondition(model.notice != nil, "A wrong key is explained")
-        let kept = try world.keys.load()
-        precondition(kept == nil, "A refused key is not saved")
-        let right = await model.saveKey("  \(Fixture.key)\n")
+        precondition(!model.hasKey, "A refused key is not kept")
+        let right = await model.useKey("  \(Fixture.key)\n")
         precondition(right)
-        precondition(model.stage == .ready && model.keySaved)
+        precondition(model.stage == .ready && model.hasKey)
         let check = world.google.requests.last!
         precondition(check.body["store"] as? Bool == false, "The key check is never stored")
         precondition(
@@ -179,6 +180,7 @@ import Foundation
         later.prepare(run: world.run, offered: true)
         precondition(later.quiz?.answered == 7 && later.quiz?.resumePage == 1)
         precondition(later.stage == .quiz(answered: 7, of: 100))
+        precondition(!later.hasKey && later.keyReason == nil, "The quiz needs no key")
         precondition(later.dossier?.text == Fixture.dossier, "The dossier is read back too")
         for i in 7..<100 { later.answer(i, i % 10 == 0 ? .no : .yes) }
         precondition(later.stage == .scored)
@@ -192,10 +194,12 @@ import Foundation
 
         // Create again deletes the dossier and the quiz at once; nothing is reused.
         precondition(later.createAgain())
-        precondition(later.stage == .ready && later.dossier == nil && later.quiz == nil)
+        precondition(later.stage == .needsKey && later.dossier == nil && later.quiz == nil)
         let next = world.model()
         next.prepare(run: world.run, offered: true)
-        precondition(next.stage == .ready, "Nothing old comes back: \(next.stage)")
+        precondition(next.stage == .needsKey, "Nothing old comes back: \(next.stage)")
+        await next.useKey(Fixture.key)
+        precondition(next.stage == .ready)
         await next.build()
         next.createDossier()
         await settle(next)
@@ -268,8 +272,7 @@ import Foundation
         model = nil
         let relaunched = world.model()
         world.google.hold = false
-        relaunched.prepare(run: world.run, offered: true)
-        await settle(relaunched)
+        try await enterKeyAgain(relaunched, world)
         precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
         precondition(world.google.started("dossier").count == 1, "Not paid for twice")
         precondition(
@@ -344,11 +347,92 @@ import Foundation
         precondition(turns(world.google.started("dossier")[1]).count == 9)
     }
 
+    /// A launch after a quit has no key: it says what waits for it and sends Google nothing,
+    /// however often the run's status is read, until the key is entered.
+    @MainActor static func enterKeyAgain(_ model: CloudModel, _ world: FlowWorld) async throws {
+        let before = world.google.requests.count
+        for _ in 0..<3 { model.prepare(run: world.run, offered: true) }
+        try await Task.sleep(for: .milliseconds(30))
+        precondition(!model.running && !model.hasKey && model.stage == .needsKey)
+        // Sent already, or still to be sent after the research it waits for.
+        let what = dossierRunning(world) ? "pick up your dossier" : "go on with your dossier"
+        precondition(
+            model.keyReason?.contains(what) == true,
+            "\(String(describing: model.keyReason))")
+        precondition(world.google.requests.count == before, "Nothing goes to Google without it")
+        await model.useKey(Fixture.key)
+        precondition(model.keyReason == nil && model.running, "Picked up once it is entered")
+        await settle(model)
+    }
+
+    /// Continue to the quiz after a relaunch asks for the key, then goes on by itself. A wrong
+    /// key leaves it waiting.
+    @MainActor static func laterStepsWaitForTheKey() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.google.firstCount = 110
+        let first = try await ready(world)
+        first.createDossier()
+        await settle(first)
+        let model = world.model()
+        model.prepare(run: world.run, offered: true)
+        precondition(model.stage == .dossier && model.keyReason == nil)
+        model.writeStatements()
+        precondition(!model.running && model.keyReason?.contains("go on with your quiz") == true)
+        let wrong = await model.useKey("wrong-key-0123456789abcdef")
+        precondition(!wrong && model.keyReason != nil && model.activity == nil)
+        precondition(world.google.started("statements").isEmpty)
+        await model.useKey(Fixture.key)
+        await settle(model)
+        precondition(model.quiz != nil && world.google.started("statements").count == 1)
+    }
+
+    /// The owner's yes to paying again, given after the key was forgotten, is kept until a key
+    /// is entered.
+    @MainActor static func theOwnersYesWaitsForTheKey() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.google.failDossier = true
+        let model = try await ready(world)
+        model.createDossier()
+        await settle(model)
+        world.google.failDossier = false
+        model.forgetKey()
+        model.answerPayAgain(model.payAgain!, true)
+        precondition(!model.running && model.keyReason != nil)
+        precondition(world.google.started("dossier").count == 1)
+        await model.useKey(Fixture.key)
+        await settle(model)
+        precondition(model.stage == .dossier && world.google.started("dossier").count == 2)
+    }
+
+    /// No file the app writes holds the key.
+    @MainActor static func theKeyIsNeverSaved() async throws {
+        let world = FlowWorld()
+        defer { world.remove() }
+        world.google.firstCount = 110
+        let model = try await ready(world)
+        model.createDossier()
+        await settle(model)
+        model.writeStatements()
+        await settle(model)
+        precondition(model.quiz != nil)
+        let files = FileManager.default.enumerator(at: world.root, includingPropertiesForKeys: nil)!
+            .compactMap { $0 as? URL }.filter { !$0.hasDirectoryPath }
+        precondition(files.count > 5, "\(files.count)")
+        for file in files {
+            let saved = try Data(contentsOf: file)
+            precondition(
+                saved.range(of: Data(Fixture.key.utf8)) == nil,
+                "The key is in \(file.lastPathComponent)")
+        }
+    }
+
     /// A model with the key and the text to send ready.
     @MainActor static func ready(_ world: FlowWorld, run: URL? = nil) async throws -> CloudModel {
-        try world.keys.save(Fixture.key)
         let model = world.model()
         model.prepare(run: run ?? world.run, offered: true)
+        await model.useKey(Fixture.key)
         await model.build()
         return model
     }
@@ -625,8 +709,7 @@ import Foundation
         model = nil
         world.google.holdResearch = false
         let relaunched = world.model()
-        relaunched.prepare(run: world.run, offered: true)
-        await settle(relaunched)
+        try await enterKeyAgain(relaunched, world)
         precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
         precondition(world.google.started("research").count == 2, "Nobody is asked about twice")
         precondition(turns(world.google.started("dossier")[0]).count == 9, "Every answer")
@@ -664,8 +747,7 @@ import Foundation
         model = nil
         world.google.holdBuildings = false
         let relaunched = world.model()
-        relaunched.prepare(run: world.run, offered: true)
-        await settle(relaunched)
+        try await enterKeyAgain(relaunched, world)
         precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
         precondition(world.google.started("building").count == 2, "S001 is not asked twice")
         precondition(turns(world.google.started("dossier")[0]).count == 5, "Both answers")
@@ -709,6 +791,8 @@ import Foundation
             world.google.failDossier = false
             let relaunched = world.model()
             relaunched.prepare(run: world.run, offered: true)
+            precondition(relaunched.keyReason == nil, "Nothing waits for the key")
+            await relaunched.useKey(Fixture.key)
             await settle(relaunched)
             precondition(world.google.started("dossier").count == 1, "Nothing sent unasked")
             precondition(world.google.started("research").count == 1)
@@ -739,8 +823,7 @@ import Foundation
         model = nil
         world.google.holdBuildings = false
         let relaunched = world.model()
-        relaunched.prepare(run: world.run, offered: true)
-        await settle(relaunched)
+        try await enterKeyAgain(relaunched, world)
         precondition(relaunched.payAgain == nil, "The owner's yes is kept")
         precondition(relaunched.stage == .dossier, "\(relaunched.stage)")
         precondition(world.google.started("dossier").count == 2)
@@ -762,6 +845,7 @@ import Foundation
         await until("Google Maps") { naming(world) && first.activity == .naming(done: 0, of: 2) }
         let second = world.model()
         second.prepare(run: world.run, offered: true)
+        await second.useKey(Fixture.key)
         await settle(second)
         precondition(
             second.notice?.contains("Another copy") == true,
@@ -889,7 +973,7 @@ import Foundation
             "\(String(describing: model.notice))")
         world.google.hold = false
         await settle(model)
-        precondition(model.dossier != nil && !model.keySaved)
+        precondition(model.dossier != nil && !model.hasKey)
         precondition(
             world.google.deletedJobs.isSuperset(of: ["job1", "job2", "job3"]),
             "Deleted with the job's own key: \(world.google.deletedJobs)")

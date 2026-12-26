@@ -45,11 +45,12 @@ struct CloudFinishCard: View {
                     .frame(maxWidth: 440)
                 Button("Show") { openWindow(id: "cloud-dossier") }
             }
-            // Also after a dossier exists, so a key Google refuses can be replaced.
-            if cloud.stage != .hidden && !cloud.running {
-                CloudKeyRow(
-                    cloud: cloud, action: cloud.stage == .needsKey ? "Continue" : "Save key"
-                ) {
+            // Also after a dossier exists, so a key Google refuses can be replaced; a finished
+            // one opened later needs no key until something waits for it.
+            if cloud.stage != .hidden && !cloud.running
+                && (cloud.dossier == nil || cloud.hasKey || cloud.keyReason != nil)
+            {
+                CloudKeyRow(cloud: cloud) {
                     if cloud.stage == .ready { openWindow(id: "cloud-setup") }
                 }
             }
@@ -71,28 +72,29 @@ struct CloudFinishCard: View {
     }
 }
 
-/// The saved Gemini key, or a field for one, checked with a tiny request before it is saved.
+/// A field for the Gemini key, checked with a tiny request before it is used, or a note that
+/// the app has it until it quits.
 struct CloudKeyRow: View {
     @ObservedObject var cloud: CloudModel
-    var action = "Save key"
-    var saved: () -> Void = {}
+    var accepted: () -> Void = {}
     @State private var key = ""
 
     var body: some View {
-        if cloud.keySaved {
+        if cloud.hasKey {
             HStack(spacing: 6) {
-                Text("Gemini key saved in your Keychain.")
+                Text("Gemini key entered. It is not saved, so the app asks again after you quit.")
                 Button("Use another key") { cloud.forgetKey() }.buttonStyle(.link)
             }
             .font(.caption).foregroundStyle(.secondary)
         } else {
+            if let reason = cloud.keyReason { Text(reason).font(.callout) }
             HStack {
                 SecureField("Gemini API key", text: $key)
                     .textFieldStyle(.roundedBorder).frame(width: 300)
-                    .onSubmit(save)
-                Button(action, action: save)
+                    .onSubmit(use)
+                Button("Continue", action: use)
                     .buttonStyle(.borderedProminent)
-                    .disabled(!canSave)
+                    .disabled(!canUse)
             }
             .controlSize(.large)
             if cloud.activity == .checkingKey {
@@ -101,16 +103,16 @@ struct CloudKeyRow: View {
         }
     }
 
-    private var canSave: Bool { !key.isEmpty && cloud.activity == nil }
+    private var canUse: Bool { !key.isEmpty && cloud.activity == nil }
 
-    private func save() {
+    private func use() {
         // Return in the field skips the button, and with it the button's disabled state.
-        guard canSave else { return }
+        guard canUse else { return }
         let typed = key
         Task {
-            if await cloud.saveKey(typed) {
+            if await cloud.useKey(typed) {
                 key = ""
-                saved()
+                accepted()
             }
         }
     }
@@ -202,7 +204,7 @@ struct CloudSetupView: View {
         "You are researched on the web first, in a request that sends your name and its earlier versions, usernames made from it, the areas and years of your homes, workplaces and long stays, and the adults you named who are often pictured together. Adults you named with a full name are researched too, their public profiles and social pages included, to fill gaps in your own story: up to 40, those in most of your photos, each in a request of its own, and a second one if a page about them is found, that sends your name, theirs, the years and areas they appear in your photos, who they are pictured with, and your own research request with its answer. The dossier can research more of them, possible children only lightly, and names from your documents only when they seem to matter. Others aren't researched.",
         "The dossier always includes reasoned guesses about your income, religion, politics, sexuality, health, and ethnicity or caste. About others, only your partner's and parents' work and income, for your household's finances, and never anyone's address or contact details.",
         "First, Google Maps is asked which building is at up to 20 homes and workplaces, those with the most days: each of those requests sends that place's position, to about a metre, its dates and the names your offline map has around it.",
-        "Google keeps each request for up to 55 days; the app deletes it as soon as its answer is saved, and tries again later if that fails. Searches are kept for 30 days and a copy for abuse checks for 55 days; those can't be deleted.",
+        "Google keeps each request for up to 55 days; the app deletes it as soon as its answer is saved. If that fails, it tries again while it has your key, or when you next enter the same key. Searches are kept for 30 days and a copy for abuse checks for 55 days; those can't be deleted.",
         "Google's terms bar using other people's personal data without the consent the law requires. Other people's names are sent, and named people are researched.",
     ]
 
@@ -241,7 +243,7 @@ struct CloudSetupView: View {
         if cloud.busyElsewhere {
             return "Another run's AI dossier is being made; this one can start once it ends."
         }
-        if !cloud.keySaved { return "Add your Gemini key first." }
+        if !cloud.hasKey { return "Add your Gemini key first." }
         if cloud.activity == .building {
             return "Reading your report; on a large library this takes a minute or two…"
         }

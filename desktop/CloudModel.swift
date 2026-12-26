@@ -299,7 +299,28 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     @Published private(set) var run: URL?
     @Published private(set) var offered = false
-    @Published private(set) var keySaved = false
+    /// The owner's Gemini key, in memory only until the app quits: never saved, so each launch
+    /// asks for it again.
+    @Published private var key: String?
+    var hasKey: Bool { key != nil }
+    /// What goes on once the key is entered: a job left at Google by an earlier launch, or a
+    /// step the owner asked for.
+    @Published private var pending: Pending?
+    private struct Pending {
+        let run: URL
+        let kind: CloudJob.Kind
+        let mayPayAgain: Bool
+        let resume: Bool
+        let body: Data?
+    }
+    /// Why the key is asked for, while something waits for it.
+    var keyReason: String? {
+        guard let pending else { return nil }
+        let what = pending.kind == .dossier ? "your dossier" : "your quiz"
+        return pending.resume
+            ? "Enter your Gemini key to pick up \(what), already sent to Google."
+            : "Enter your Gemini key to go on with \(what)."
+    }
     @Published private(set) var activity: Activity?
     @Published var notice: String?
     @Published var payAgain: PayAgain?
@@ -317,7 +338,6 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     @Published private var taskRun: URL?
 
     let engine: any EngineCalling
-    let keys: any KeyStore
     let gemini: GeminiClient
     let jobs: CloudJobList
     var clock: any CloudClock = SystemClock()
@@ -335,11 +355,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     }
 
     init(
-        engine: any EngineCalling, keys: any KeyStore = KeychainStore(),
-        gemini: GeminiClient = GeminiClient(), jobs: CloudJobList = CloudJobList()
+        engine: any EngineCalling, gemini: GeminiClient = GeminiClient(),
+        jobs: CloudJobList = CloudJobList()
     ) {
         self.engine = engine
-        self.keys = keys
         self.gemini = gemini
         self.jobs = jobs
     }
@@ -392,7 +411,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
                 ? .scored : .quiz(answered: quiz.answered, of: quiz.statements.count)
         }
         if dossier != nil { return .dossier }
-        return keySaved ? .ready : .needsKey
+        return hasKey ? .ready : .needsKey
     }
 
     // MARK: Run
@@ -409,12 +428,11 @@ struct CloudQuiz: Codable, Equatable, Sendable {
             blocked = false
             notice = nil
             payAgain = nil
+            pending = nil
             activity = running ? activity : nil
         }
         self.offered = offered && run != nil
-        // The Keychain is read only for a run the dossier is offered for.
         guard self.offered else { return }
-        refreshKey()
         // First, so nothing below keeps a failed delete from being tried again.
         cleanUpLater()
         legend = try? decode(CloudLegend.self, sentFile("legend.json"))
@@ -425,9 +443,10 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     /// Picks up what this run left waiting: Google Maps requests sent before a dossier, a job
     /// still running at Google, a request that may have started, or statements still to
-    /// check. Called when the run is shown, and when another run's job frees the task slot.
+    /// check. Called when the run is shown, when the key is entered, and when another run's job
+    /// frees the task slot; not while something already waits for the key.
     private func resume() {
-        guard offered, let run, task == nil, !leaving.value else { return }
+        guard offered, let run, task == nil, pending == nil, !leaving.value else { return }
         // Quit while Google Maps was naming buildings or people were being researched: carry
         // on, then send the dossier. A request older than the last dossier try is not one it
         // waits for, nor one whose start was lost, which was left out.
@@ -468,35 +487,39 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     // MARK: Key
 
-    func refreshKey() {
-        keySaved = ((try? keys.load()) ?? nil) != nil
-    }
-
-    /// Checks the key with a tiny request holding no personal data, then saves it.
-    @discardableResult func saveKey(_ typed: String) async -> Bool {
+    /// Checks the key with a tiny request holding no personal data, keeps it until the app
+    /// quits, and goes on with what waited for it.
+    @discardableResult func useKey(_ typed: String) async -> Bool {
         activity = .checkingKey
-        defer { activity = nil }
         do {
-            let key = try KeyStoreProblem.check(typed)
-            try await gemini.checkKey(key)
-            try keys.save(key)
-            keySaved = true
-            notice = nil
-            cleanUpLater()
-            return true
+            let checked = try GeminiKey.check(typed)
+            try await gemini.checkKey(checked)
+            key = checked
         } catch {
+            activity = nil
             notice = error.localizedDescription
             return false
         }
+        activity = nil
+        notice = nil
+        cleanUpLater()
+        let waiting = pending
+        pending = nil
+        if let waiting, waiting.run == run {
+            start(
+                waiting.kind, mayPayAgain: waiting.mayPayAgain, resume: waiting.resume,
+                body: waiting.body)
+        } else {
+            resume()
+        }
+        return true
     }
 
     /// Only the key a request was sent with can delete Google's copy, so the owner is told
     /// what is left that only the forgotten key can delete.
     func forgetKey() {
-        let old = (try? keys.load()) ?? nil
-        try? keys.delete()
-        refreshKey()
-        guard let old else { return }
+        guard let old = key else { return }
+        key = nil
         let hash = CloudJob.keyHash(old)
         let left = jobs.all().filter { $0.keyHash == hash && $0.id != nil && !$0.deletedAtGoogle }
         guard !left.isEmpty else { return }
@@ -577,7 +600,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
     /// Sends exactly the text made for the preview. The preview's files become the run's
     /// record of what was sent, so never while a dossier exists or its job runs or is done.
     func createDossier() {
-        guard let run, offered, let preview, previewCurrent, keySaved, task == nil,
+        guard let run, offered, let preview, previewCurrent, hasKey, task == nil,
             dossier == nil
         else { return }
         switch jobs.current(run: run, kind: .dossier)?.state {
@@ -641,23 +664,16 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         try? jobs.update(job.ref) { $0.replaced = true }
     }
 
-    /// `resume` picks up a job already running at Google; no new request can be sent.
+    /// `resume` picks up a job already running at Google; no new request can be sent. Without
+    /// the key, it waits for it (`pending`).
     private func start(
         _ kind: CloudJob.Kind, mayPayAgain: Bool, resume: Bool = false, body ready: Data? = nil
     ) {
         // Nothing new is sent while the app quits.
         guard let run, task == nil, !leaving.value else { return }
-        let key: String
-        do {
-            guard let saved = try keys.load() else {
-                keySaved = false
-                notice = "Add your Gemini key first."
-                return
-            }
-            key = saved
-        } catch {
-            keySaved = false
-            notice = error.localizedDescription
+        guard let key else {
+            pending = Pending(
+                run: run, kind: kind, mayPayAgain: mayPayAgain, resume: resume, body: ready)
             return
         }
         let body: Data
@@ -1372,7 +1388,7 @@ struct CloudQuiz: Codable, Equatable, Sendable {
 
     /// Deletes the dossier and the quiz from this Mac now, answers included, so setup can
     /// send again; what was sent stays. Google's copies are deleted, and a delete that failed
-    /// is tried again later. False, deleting nothing, while this run is busy or another copy
+    /// is tried again while the app has the key. False, deleting nothing, while this run is busy or another copy
     /// of the app works on it.
     @discardableResult func createAgain() -> Bool {
         guard let run, let lock = startOver(run) else { return false }
@@ -1421,14 +1437,15 @@ struct CloudQuiz: Codable, Equatable, Sendable {
         blocked = false
         notice = nil
         payAgain = nil
+        pending = nil
         cleanUpLater()
         return lock
     }
 
     /// Deletes in the background what Google still stores for any run: with the key a job
-    /// was just sent with, or else the saved one.
+    /// was just sent with, or else the one entered.
     private func cleanUpLater(key: String? = nil) {
-        guard let key = key ?? ((try? keys.load()) ?? nil) else { return }
+        guard let key = key ?? self.key else { return }
         let runner = runner()
         Task.detached { _ = await runner.cleanUp(key: key) }
     }

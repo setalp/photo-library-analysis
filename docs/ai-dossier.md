@@ -6,8 +6,9 @@ lists what the optional AI dossier sends, to whom, and what is kept.
 When a run finishes with you marked as its owner, the app offers a longer dossier
 written by Google's Gemini, which researches you and the people around you on the
 web and tells your life as a story, followed by a quiz of 100 statements about you. It is off until you add your own Gemini API key, on a
-Google project with billing enabled; the key is the only thing you enter. It stays
-in your Keychain and is sent only to Google, in a request header. Each dossier
+Google project with billing enabled; the key is the only thing you enter. It is
+never saved: the app keeps it in memory until you quit, asks for it again next time,
+and sends it only to Google, in a request header. Each dossier
 costs about $3–6, plus about $0.25 for each person researched (up to 40) and less
 than $0.10 for each Google Maps request (up to 20): about $10–20 when 40 people are
 researched. Each quiz costs about $1–4. Both are billed to that project, and the app

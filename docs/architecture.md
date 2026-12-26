@@ -146,14 +146,15 @@ workplace before or after it, nor by more than a year, so visits to an old home
 after a move do not stretch it.
 
 The app does all networking. `GeminiClient` talks only to Google's Interactions
-API; the key lives in the Keychain (`KeychainStore`) and goes only in a request
-header. `CloudJobs` saves "starting" before each paid request and the job number
+API; the key is kept in memory until the app quits, never saved, and goes only in a
+request header. A job left at Google by a quit waits for the key to be entered again. `CloudJobs` saves "starting" before each paid request and the job number
 after it, keeps a job list outside the runs, and holds a lock per run, so quitting
 or a second app copy never loses a job or pays twice without asking. `CloudModel`
 is owned by the app, not a window; `CloudChecks` checks replies for labels and
 the statement rules. Results are saved with owner-only permissions
 in the run's `cloud` folder, and Google's stored copy is deleted once saved; a
-delete that fails is noted on the job and tried again later.
+delete that fails is noted on the job and tried again while the app has the key it was
+sent with, or when that key is next entered.
 
 Building names come from Google Maps, which Gemini cannot use in the same request
 as Google Search. The engine writes one request per home and workplace, for the
@@ -198,7 +199,7 @@ someone else of the same name for them. A request that fails leaves
 that person out; quitting lets each request already sent end as it would leave it
 alone. Once the pack is sent there is no Stop until the dossier is back: Google
 Maps, research and the dossier run to the end, and only a request still running
-at Google is carried on when the run is shown again. The quiz can be stopped. The research replies' search links are shown with the
+at Google is carried on when the run is shown again and the key entered. The quiz can be stopped. The research replies' search links are shown with the
 dossier's, as Google requires. `scripts/evaluation/cloud_scores.py` compares the
 dossiers made on a Mac by numbers only (searches, cost, labels left in, the
 quiz's True shares by type and topic).

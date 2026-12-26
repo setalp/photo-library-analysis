@@ -180,6 +180,26 @@ struct GeminiInteraction: Sendable, Equatable {
     }
 }
 
+/// The shape of a Gemini key. The app keeps the key in memory only and sends it only to
+/// Google, in a request header: never to the engine, a log, a file or the Keychain.
+enum GeminiKey {
+    struct NotLikeAKey: LocalizedError {
+        var errorDescription: String? {
+            "That does not look like a Gemini key. Nothing was sent."
+        }
+    }
+
+    /// Keys are letters, digits and a few marks; anything else is a pasting mistake.
+    static func check(_ key: String) throws -> String {
+        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet.alphanumerics.union(.init(charactersIn: "._-"))
+        guard (20...400).contains(key.count), key.unicodeScalars.allSatisfy(allowed.contains),
+            key.allSatisfy(\.isASCII)
+        else { throw NotLikeAKey() }
+        return key
+    }
+}
+
 /// Google's Interactions API: key check, start, poll, cancel and delete.
 struct GeminiClient: Sendable {
     static let google = URL(string: "https://generativelanguage.googleapis.com/v1beta")!
